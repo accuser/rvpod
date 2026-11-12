@@ -12,6 +12,8 @@
 #   SPIKE      the Spike binary (default: spike on PATH)
 #   SPIKE_ISA  the ISA string for Spike (default: what rvpod implements)
 #   MAX_STEPS  rvpod's step budget (default: 5000000)
+#   SPIKE_TIMEOUT  seconds before Spike is stopped (default: 60); a test
+#              that never writes tohost would otherwise run forever
 
 set -euo pipefail
 
@@ -23,6 +25,11 @@ ELF=$1
 SPIKE=${SPIKE:-spike}
 SPIKE_ISA=${SPIKE_ISA:-rv64imac_zicsr_zifencei_zicntr}
 MAX_STEPS=${MAX_STEPS:-5000000}
+SPIKE_TIMEOUT=${SPIKE_TIMEOUT:-60}
+if ! command -v "$SPIKE" > /dev/null; then
+  echo "$0: Spike not found (\`$SPIKE\`); install it or set SPIKE" >&2
+  exit 69
+fi
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
@@ -36,7 +43,14 @@ normalise() {
        }'
 }
 
-"$SPIKE" --isa="$SPIKE_ISA" --log-commits "$ELF" 2> "$WORK/spike.raw" || true
+# Spike's exit status is ignored: a failing test is exactly what we are
+# here to compare. Only a missing binary (checked above) or a timeout matters.
+spike_status=0
+timeout "$SPIKE_TIMEOUT" "$SPIKE" --isa="$SPIKE_ISA" --log-commits "$ELF" \
+  2> "$WORK/spike.raw" || spike_status=$?
+if [ "$spike_status" -eq 124 ]; then
+  echo "$0: Spike ran for more than ${SPIKE_TIMEOUT}s; comparing what it logged" >&2
+fi
 cargo run -q --release -p rvpod-cli --manifest-path "$ROOT/Cargo.toml" -- \
   run "$ELF" --trace --max-steps "$MAX_STEPS" > "$WORK/rvpod.raw" 2> "$WORK/rvpod.err" || true
 

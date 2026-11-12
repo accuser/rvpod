@@ -17,9 +17,14 @@
 //! # Time
 //!
 //! `mtime` advances by one tick per step, so time is deterministic: the
-//! same program sees the same clock on every run. When the hart executes
-//! `WFI`, the machine skips ahead to the next timer deadline instead of
-//! spinning. The device tree advertises a 10 MHz timebase.
+//! same program sees the same clock on every run. The device tree
+//! advertises a 10 MHz timebase.
+//!
+//! When the hart executes `WFI` with nothing pending, the machine either
+//! skips straight to the next timer deadline (the default, for tests and
+//! batch runs), or, with [`Machine::pace_idle`] set, returns
+//! [`Outcome::Waiting`] so an interactive host can sleep for that long, or
+//! until input arrives, and then call [`Machine::advance_time`].
 
 #![cfg_attr(not(test), no_std)]
 
@@ -57,6 +62,11 @@ pub enum Outcome {
     /// The hart is in `WFI` with nothing that can wake it except console
     /// input. Call [`Machine::console_input`] and run again.
     Idle,
+    /// The hart is in `WFI` and the next timer deadline is `ticks` away.
+    /// Only returned when [`Machine::pace_idle`] is set: the host waits
+    /// (for at most that long, or until input arrives), then calls
+    /// [`Machine::advance_time`] and runs again.
+    Waiting { ticks: u64 },
     /// A trap reached M-mode while the SBI is served by the host, so there
     /// is no firmware to handle it. Always a bug in rvpod or the guest.
     MachineTrap(Trap),
@@ -99,6 +109,10 @@ impl From<ElfError> for LoadError {
 #[derive(Debug)]
 pub struct Machine {
     pub hart: Hart,
+    /// When set, an idle `WFI` returns [`Outcome::Waiting`] instead of
+    /// skipping time ahead, so an interactive host can sleep rather than
+    /// spin and keep guest time close to wall time while idle.
+    pub pace_idle: bool,
     bus: SystemBus,
     /// The deadline set through the SBI timer call, in `mtime` ticks.
     sbi_timer: u64,
@@ -114,6 +128,7 @@ impl Machine {
     pub fn new(ram_size: usize) -> Self {
         Self {
             hart: Hart::new(RAM_BASE),
+            pace_idle: false,
             bus: SystemBus::new(ram_size),
             sbi_timer: u64::MAX,
             external_mip: 0,
@@ -217,8 +232,10 @@ impl Machine {
                     Outcome::UnsupportedHostCall { value }
                 };
             }
-            if core::mem::take(&mut self.hart.waiting) && !self.skip_idle_time() {
-                return Outcome::Idle;
+            if core::mem::take(&mut self.hart.waiting)
+                && let Some(outcome) = self.idle()
+            {
+                return outcome;
             }
         }
         Outcome::StepLimit
@@ -245,24 +262,37 @@ impl Machine {
         }
     }
 
-    /// The hart executed `WFI`. Unless an interrupt is already pending, skips
-    /// time forward to the next timer deadline. Returns `false` if there is
-    /// no deadline, so only console input can wake the hart.
-    fn skip_idle_time(&mut self) -> bool {
+    /// Moves the platform timer forward by `ticks`, for a host that waited
+    /// after [`Outcome::Waiting`].
+    pub fn advance_time(&mut self, ticks: u64) {
+        self.bus.mtime = self.bus.mtime.saturating_add(ticks);
+    }
+
+    /// The hart executed `WFI`. Returns `None` to keep running: an interrupt
+    /// is already pending, or time was skipped to the next deadline.
+    /// Otherwise tells the host to wait.
+    fn idle(&mut self) -> Option<Outcome> {
         self.update_interrupts();
         let csr = &self.hart.csr;
         if csr.mip() & csr.mie != 0 {
-            return true;
+            return None;
         }
         let mut deadline = self.bus.clint.mtimecmp.min(self.sbi_timer);
         if csr.sstc() {
             deadline = deadline.min(csr.stimecmp);
         }
         if deadline == u64::MAX {
-            return false;
+            return Some(Outcome::Idle);
         }
-        self.bus.mtime = self.bus.mtime.max(deadline);
-        true
+        let ticks = deadline.saturating_sub(self.bus.mtime);
+        if ticks == 0 {
+            return None;
+        }
+        if self.pace_idle {
+            return Some(Outcome::Waiting { ticks });
+        }
+        self.bus.mtime = deadline;
+        None
     }
 
     /// Services an `ECALL` from S-mode as the SBI.
@@ -301,7 +331,13 @@ struct SbiHost<'a> {
 
 impl rvpod_sbi::Host for SbiHost<'_> {
     fn set_timer(&mut self, deadline: u64) {
-        *self.sbi_timer = deadline;
+        // With Sstc on, STIP follows stimecmp, so program that (as OpenSBI
+        // does); otherwise raise STIP ourselves when the deadline passes.
+        if self.hart.csr.sstc() {
+            self.hart.csr.stimecmp = deadline;
+        } else {
+            *self.sbi_timer = deadline;
+        }
         self.hart.csr.mip_sw &= !(1 << irq::STI);
     }
 
@@ -377,5 +413,60 @@ mod tests {
         // With no deadline at all, the machine reports that it is idle.
         machine.bus.clint.mtimecmp = u64::MAX;
         assert_eq!(machine.run(1, |_| {}), Outcome::Idle);
+    }
+
+    #[test]
+    fn paced_wfi_hands_the_wait_to_the_host() {
+        let mut machine = Machine::new(4096);
+        machine.pace_idle = true;
+        // wfi; wfi
+        machine
+            .load_raw(RAM_BASE, &[0x73, 0x00, 0x50, 0x10, 0x73, 0x00, 0x50, 0x10])
+            .unwrap();
+        machine.bus.clint.mtimecmp = 1_000;
+        assert_eq!(machine.run(10, |_| {}), Outcome::Waiting { ticks: 999 });
+        assert_eq!(machine.time(), 1);
+        machine.advance_time(999);
+        assert_eq!(machine.time(), 1_000);
+    }
+
+    /// `ECALL` with the SBI TIME extension's `set_timer` from S-mode.
+    fn sbi_set_timer(machine: &mut Machine, deadline: u64) {
+        // ecall
+        machine
+            .load_raw(RAM_BASE, &[0x73, 0x00, 0x00, 0x00])
+            .unwrap();
+        let hart = &mut machine.hart;
+        hart.pc = RAM_BASE;
+        hart.privilege = Privilege::Supervisor;
+        hart.sbi_in_host = true;
+        hart.x[17] = rvpod_sbi::eid::TIME;
+        hart.x[16] = 0;
+        hart.x[10] = deadline;
+        machine.run(1, |_| {});
+        assert_eq!(machine.hart.x[10], 0, "set_timer succeeds");
+    }
+
+    #[test]
+    fn sbi_set_timer_raises_stip_without_sstc() {
+        let mut machine = Machine::new(4096);
+        sbi_set_timer(&mut machine, 100);
+        machine.bus.mtime = 100;
+        machine.update_interrupts();
+        assert_ne!(machine.hart.csr.mip() & (1 << irq::STI), 0);
+    }
+
+    #[test]
+    fn sbi_set_timer_programs_stimecmp_with_sstc() {
+        let mut machine = Machine::new(4096);
+        machine.hart.csr.menvcfg |= rvpod_core::csr::MENVCFG_STCE;
+        sbi_set_timer(&mut machine, 100);
+        assert_eq!(machine.hart.csr.stimecmp, 100);
+        machine.bus.mtime = 99;
+        machine.update_interrupts();
+        assert_eq!(machine.hart.csr.mip() & (1 << irq::STI), 0);
+        machine.bus.mtime = 100;
+        machine.update_interrupts();
+        assert_ne!(machine.hart.csr.mip() & (1 << irq::STI), 0);
     }
 }

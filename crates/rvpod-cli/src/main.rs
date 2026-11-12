@@ -20,6 +20,7 @@ use std::io::{self, BufWriter, Read, Write};
 use std::process::ExitCode;
 use std::sync::mpsc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use rvpod_core::Stop;
 use rvpod_machine::{LinuxImage, Machine, Outcome};
@@ -70,6 +71,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     }
     if parsed.file.is_empty() {
         return Err("missing file".into());
+    }
+    if parsed.exit_on.as_deref() == Some("") {
+        return Err("--exit-on needs non-empty text".into());
     }
     Ok(parsed)
 }
@@ -158,6 +162,9 @@ fn run_linux(args: &Args) -> Result<ExitCode, String> {
     let cmdline = args.append.as_deref().unwrap_or(DEFAULT_CMDLINE);
 
     let mut machine = Machine::new(args.ram_mib.unwrap_or(256) << 20);
+    // Sleep through idle time instead of skipping it, so an idle guest
+    // costs no host CPU and its clock keeps pace with the wall clock.
+    machine.pace_idle = true;
     machine
         .boot_linux(&LinuxImage {
             kernel: &kernel,
@@ -170,7 +177,7 @@ fn run_linux(args: &Args) -> Result<ExitCode, String> {
     let mut stdout = io::stdout().lock();
     let mut seen = Vec::new();
     let mut budget = args.max_steps.unwrap_or(u64::MAX);
-    let started = std::time::Instant::now();
+    let started = Instant::now();
 
     let code = loop {
         let before = machine.hart.instret;
@@ -207,6 +214,28 @@ fn run_linux(args: &Args) -> Result<ExitCode, String> {
                     break ExitCode::from(5);
                 };
                 machine.console_input(&bytes);
+            }
+            Outcome::Waiting { ticks } => {
+                // Wait for the timer deadline in real time, waking early for
+                // input. Once stdin closes, `recv_timeout` returns at once,
+                // so sleep instead to keep the guest paced.
+                let hz = f64::from(rvpod_machine::TIMEBASE_HZ);
+                #[allow(clippy::cast_precision_loss)] // sub-tick precision is irrelevant
+                let wait = Duration::from_secs_f64(ticks as f64 / hz);
+                let started_waiting = Instant::now();
+                match input.recv_timeout(wait) {
+                    Ok(bytes) => {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let waited = (started_waiting.elapsed().as_secs_f64() * hz) as u64;
+                        machine.advance_time(waited.min(ticks));
+                        machine.console_input(&bytes);
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => machine.advance_time(ticks),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        thread::sleep(wait);
+                        machine.advance_time(ticks);
+                    }
+                }
             }
             Outcome::Reset(kind) => {
                 eprintln!("\nrvpod: guest requested {kind:?}");

@@ -8,10 +8,10 @@ use alloc::vec::Vec;
 use rvpod_core::csr::{MENVCFG_STCE, mstatus};
 use rvpod_core::{Privilege, irq};
 
-use crate::bus::{CLINT_BASE, PLIC_BASE, RAM_BASE, UART_BASE, UART_IRQ};
+use crate::bus::{PLIC_BASE, RAM_BASE, UART_BASE, UART_IRQ};
 use crate::fdt::Fdt;
 use crate::{LoadError, Machine};
-use rvpod_devices::{clint, plic, uart};
+use rvpod_devices::{plic, uart};
 
 /// The timebase advertised in the device tree: `mtime` ticks per second.
 pub const TIMEBASE_HZ: u32 = 10_000_000;
@@ -74,29 +74,49 @@ impl Machine {
         if kernel.len() < IMAGE_HEADER_SIZE {
             return Err(LoadError::NotLinuxImage);
         }
-        let text_offset = if &kernel[IMAGE_MAGIC2_OFFSET..IMAGE_MAGIC2_OFFSET + 4] == IMAGE_MAGIC2 {
-            u64::from_le_bytes(kernel[8..16].try_into().expect("8 bytes"))
+        let field = |at: usize| u64::from_le_bytes(kernel[at..at + 8].try_into().expect("8 bytes"));
+        let has_header = &kernel[IMAGE_MAGIC2_OFFSET..IMAGE_MAGIC2_OFFSET + 4] == IMAGE_MAGIC2;
+        let (text_offset, image_size) = if has_header {
+            (field(8), field(16))
         } else {
-            DEFAULT_TEXT_OFFSET
+            (DEFAULT_TEXT_OFFSET, 0)
         };
         let kernel_addr = RAM_BASE + text_offset;
-        self.load_raw(kernel_addr, kernel)?;
+        // The kernel occupies more than the file once BSS is counted; the
+        // header's image_size covers it.
+        let kernel_end = kernel_addr.saturating_add((kernel.len() as u64).max(image_size));
 
         // The initramfs goes at the top of RAM, the device tree below it.
+        // Everything is placed and checked before any byte is written.
         let ram_end = RAM_BASE + self.bus.ram.len() as u64;
-        let initrd = image.initrd.map(|initrd| {
-            let start = (ram_end - initrd.len() as u64) & !(PAGE - 1);
-            (start, start + initrd.len() as u64, initrd)
-        });
+        let too_big = |len: usize| LoadError::OutsideRam {
+            addr: RAM_BASE,
+            len: len as u64,
+        };
+        let initrd = match image.initrd {
+            Some(initrd) => {
+                let start = ram_end
+                    .checked_sub(initrd.len() as u64)
+                    .ok_or(too_big(initrd.len()))?
+                    & !(PAGE - 1);
+                Some((start, start + initrd.len() as u64, initrd))
+            }
+            None => None,
+        };
         let dtb = self.device_tree(image.cmdline, initrd.map(|(start, end, _)| (start, end)));
         let below = initrd.map_or(ram_end, |(start, _, _)| start);
-        let dtb_addr = below.saturating_sub(dtb.len() as u64) & !(PAGE - 1);
-        if dtb_addr < kernel_addr + kernel.len() as u64 {
+        let dtb_addr = below
+            .checked_sub(dtb.len() as u64)
+            .ok_or(too_big(dtb.len()))?
+            & !(PAGE - 1);
+        if kernel_end > ram_end || dtb_addr < kernel_end {
             return Err(LoadError::OutsideRam {
-                addr: dtb_addr,
-                len: dtb.len() as u64,
+                addr: kernel_addr,
+                len: kernel_end - kernel_addr,
             });
         }
+
+        self.load_raw(kernel_addr, kernel)?;
         if let Some((start, _, bytes)) = initrd {
             self.load_raw(start, bytes)?;
         }
@@ -180,19 +200,9 @@ impl Machine {
         fdt.prop_str("compatible", "simple-bus");
         fdt.prop_empty("ranges");
 
-        fdt.begin_node(&format!("clint@{CLINT_BASE:x}"));
-        fdt.prop_strs("compatible", &["sifive,clint0", "riscv,clint0"]);
-        fdt.prop_cells("reg", &reg(CLINT_BASE, clint::SIZE));
-        fdt.prop_cells(
-            "interrupts-extended",
-            &[
-                PHANDLE_CPU_INTC,
-                irq::MSI as u32,
-                PHANDLE_CPU_INTC,
-                irq::MTI as u32,
-            ],
-        );
-        fdt.end_node();
+        // No CLINT node: an S-mode guest takes its timer from Sstc or the
+        // SBI, and with no PMP to fence it off, a guest driving the CLINT
+        // would raise M-mode interrupts that nothing can take.
 
         fdt.begin_node(&format!("plic@{PLIC_BASE:x}"));
         fdt.prop_strs("compatible", &["sifive,plic-1.0.0", "riscv,plic0"]);
@@ -267,6 +277,26 @@ mod tests {
         let initrd_start = (RAM_BASE + (64 << 20) - 5000) & !(PAGE - 1);
         assert_eq!(machine.bus.ram[at(initrd_start)], 7);
         assert!(dtb < initrd_start);
+    }
+
+    #[test]
+    fn checks_the_kernel_footprint_before_writing_anything() {
+        // A 4 KiB file whose image_size claims 30 MiB of BSS, in 32 MiB of
+        // RAM with a 2 MiB initramfs: the initramfs would land in the BSS.
+        let mut kernel = fake_kernel();
+        kernel[16..24].copy_from_slice(&(30u64 << 20).to_le_bytes());
+        let initrd = alloc::vec![1u8; 2 << 20];
+        let mut machine = Machine::new(32 << 20);
+        let image = LinuxImage {
+            kernel: &kernel,
+            initrd: Some(&initrd),
+            cmdline: "",
+        };
+        assert!(matches!(
+            machine.boot_linux(&image),
+            Err(LoadError::OutsideRam { .. })
+        ));
+        assert!(machine.bus.ram.iter().all(|&b| b == 0), "nothing written");
     }
 
     #[test]

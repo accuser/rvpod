@@ -7,19 +7,24 @@
 #
 #   sudo apt-get install gcc-riscv64-linux-gnu bc flex bison libelf-dev cpio rsync
 #
+# The kernel source and build trees live in .guest-build/ (git-ignored),
+# outside target/ so CI's Rust cache does not pick them up. Only the
+# outputs go in target/linux/.
+#
 # Environment:
 #   CROSS_COMPILE   toolchain prefix (default: riscv64-linux-gnu-)
-#   LINUX_VERSION   kernel release to build (default below)
 
 set -euo pipefail
 
-LINUX_VERSION=${LINUX_VERSION:-6.18.63}
+# Pinned from https://cdn.kernel.org/pub/linux/kernel/v6.x/sha256sums.asc
+LINUX_VERSION=6.18.63
+LINUX_SHA256=81764a545072d160748beff4d9de2e7d95aa9f16e8261110288f067a2cc61d71
 LINUX_URL=https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$LINUX_VERSION.tar.xz
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-SRC=$ROOT/target/guest-src
+SRC=$ROOT/.guest-build/src
 KERNEL_SRC=$SRC/linux-$LINUX_VERSION
-KERNEL_BUILD=$ROOT/target/linux-build
+KERNEL_BUILD=$ROOT/.guest-build/linux
 OUT=$ROOT/target/linux
 CROSS_COMPILE=${CROSS_COMPILE:-riscv64-linux-gnu-}
 JOBS=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
@@ -27,8 +32,19 @@ JOBS=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
 mkdir -p "$SRC" "$KERNEL_BUILD" "$OUT"
 
 if [ ! -d "$KERNEL_SRC" ]; then
-  echo "fetching Linux $LINUX_VERSION"
-  curl -sSL "$LINUX_URL" | tar xJ -C "$SRC"
+  tarball=$SRC/linux-$LINUX_VERSION.tar.xz
+  if ! echo "$LINUX_SHA256  $tarball" | sha256sum -c --quiet 2>/dev/null; then
+    echo "fetching Linux $LINUX_VERSION"
+    curl -sSL --fail -o "$tarball.part" "$LINUX_URL"
+    mv "$tarball.part" "$tarball"
+    echo "$LINUX_SHA256  $tarball" | sha256sum -c --quiet
+  fi
+  # Extract beside the final location and rename, so an interrupted
+  # extraction never leaves a tree that looks complete.
+  rm -rf "$KERNEL_SRC.part"
+  mkdir "$KERNEL_SRC.part"
+  tar xJf "$tarball" -C "$KERNEL_SRC.part" --strip-components=1
+  mv "$KERNEL_SRC.part" "$KERNEL_SRC"
 fi
 
 kmake() {
