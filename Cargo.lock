@@ -17,9 +17,6 @@ version = "0.0.1"
 [[package]]
 name = "rvpod-devices"
 version = "0.0.1"
-dependencies = [
- "rvpod-core",
-]
 
 [[package]]
 name = "rvpod-machine"
@@ -33,6 +30,3 @@ dependencies = [
 [[package]]
 name = "rvpod-sbi"
 version = "0.0.1"
-dependencies = [
- "rvpod-core",
-]

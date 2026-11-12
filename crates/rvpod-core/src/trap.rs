@@ -138,9 +138,13 @@ impl fmt::Display for Trap {
             15 => "trap_store_page_fault",
             _ => "trap_unknown",
         };
-        // Two lines, as Spike prints them.
-        writeln!(f, "core   0: exception {name}, epc {:#018x}", self.pc)?;
-        write!(f, "core   0:           tval {:#018x}", self.tval)
+        // As Spike's `-l` log prints them: the tval line only for causes
+        // that carry a tval, which excludes ECALL.
+        write!(f, "core   0: exception {name}, epc {:#018x}", self.pc)?;
+        if !matches!(self.cause, 8 | 9 | 11) {
+            write!(f, "\ncore   0:           tval {:#018x}", self.tval)?;
+        }
+        Ok(())
     }
 }
 
@@ -150,7 +154,19 @@ mod tests {
     use alloc::string::ToString;
 
     #[test]
-    fn traps_print_as_two_lines() {
+    fn traps_print_like_spike() {
+        let illegal = Trap {
+            privilege: Privilege::User,
+            target: Privilege::Machine,
+            pc: 0x8000_00e0,
+            cause: 2,
+            tval: 0x7444_5073,
+        };
+        assert_eq!(
+            illegal.to_string(),
+            "core   0: exception trap_illegal_instruction, epc 0x00000000800000e0\n\
+             core   0:           tval 0x0000000074445073"
+        );
         let trap = Trap {
             privilege: Privilege::User,
             target: Privilege::Machine,
@@ -160,8 +176,7 @@ mod tests {
         };
         assert_eq!(
             trap.to_string(),
-            "core   0: exception trap_user_ecall, epc 0x0000000080000048\n\
-             core   0:           tval 0x0000000000000000"
+            "core   0: exception trap_user_ecall, epc 0x0000000080000048"
         );
     }
 }

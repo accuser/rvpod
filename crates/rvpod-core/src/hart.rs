@@ -27,6 +27,13 @@ pub struct Hart {
     /// When set, `EBREAK` stops the hart and returns control to the host
     /// instead of trapping. A debugging aid for hand-written test programs.
     pub ebreak_halts: bool,
+    /// When set, `ECALL` from S-mode stops the hart with
+    /// [`Stop::SupervisorCall`] so the host can service it as the SBI,
+    /// instead of trapping to M-mode firmware.
+    pub sbi_in_host: bool,
+    /// Set when `WFI` retires; the host may then let time pass until an
+    /// interrupt is due. The host clears it.
+    pub waiting: bool,
     /// The physical address reserved by the last `LR`, if the reservation
     /// still holds.
     reservation: Option<u64>,
@@ -41,6 +48,10 @@ pub enum Stop {
     /// `EBREAK` executed while [`Hart::ebreak_halts`] is set. `pc` points at
     /// the `EBREAK`.
     Breakpoint { pc: u64 },
+    /// `ECALL` from S-mode while [`Hart::sbi_in_host`] is set. The host
+    /// services the call from `a0`–`a7` and then calls
+    /// [`Hart::complete_supervisor_call`].
+    SupervisorCall { pc: u64 },
 }
 
 /// What one retired instruction did, for tracing and lock-step comparison.
@@ -79,6 +90,8 @@ impl Hart {
             csr: Csrs::default(),
             instret: 0,
             ebreak_halts: false,
+            sbi_in_host: false,
+            waiting: false,
             reservation: None,
             cache: DecodeCache::new(),
             tlb: Tlb::new(),
@@ -89,6 +102,22 @@ impl Hart {
     /// after writing guest memory behind the hart's back.
     pub fn flush_decode_cache(&mut self) {
         self.cache.flush();
+    }
+
+    /// Discards every cached address translation.
+    pub fn flush_tlb(&mut self) {
+        self.tlb.flush();
+    }
+
+    /// Finishes an `ECALL` the host serviced as the SBI: writes the result
+    /// to `a0`/`a1` and moves past the instruction, which then counts as
+    /// retired.
+    pub fn complete_supervisor_call(&mut self, a0: u64, a1: u64) {
+        self.x[10] = a0;
+        self.x[11] = a1;
+        self.pc = self.pc.wrapping_add(4);
+        self.instret += 1;
+        self.csr.retire();
     }
 
     /// Fetches, decodes and executes one instruction, or takes a trap.
@@ -109,6 +138,9 @@ impl Hart {
             Ok(fetched) => fetched,
             Err(exception) => return Ok(Event::Trap(self.take_exception(exception, pc))),
         };
+        if decoded.op == Op::Ecall && privilege == Privilege::Supervisor && self.sbi_in_host {
+            return Err(Stop::SupervisorCall { pc });
+        }
 
         match self.execute(bus, pc, raw, decoded) {
             Ok(effect) => {
@@ -579,14 +611,16 @@ impl Hart {
                     next_pc: self.csr.sepc,
                 }
             }
-            // No device can raise an interrupt yet, so WFI completes at once.
-            // U-mode may never wait, and S-mode may not while TW is set.
+            // WFI retires at once and tells the host the hart is idle, so it
+            // can skip ahead to the next interrupt. U-mode may never wait,
+            // and S-mode may not while TW is set.
             Op::Wfi => {
                 if privilege == Privilege::User
                     || (privilege == Privilege::Supervisor && status & mstatus::TW != 0)
                 {
                     return Err(illegal);
                 }
+                self.waiting = true;
                 advance
             }
             Op::Illegal => return Err(illegal),
