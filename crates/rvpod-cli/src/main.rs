@@ -17,7 +17,8 @@
 //! virtio-blk disk (`/dev/vda`, `/dev/vdb`, ... in order), read-only with
 //! `,ro`. The guest also gets a virtio-rng device fed from the host's
 //! entropy. `--exit-on` stops as soon as the console prints the given
-//! text, for automated boot tests.
+//! text, for automated boot tests and image builds; if the guest powers off
+//! first, the exit status is 6.
 
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
@@ -329,6 +330,12 @@ fn run_linux(args: &Args) -> Result<ExitCode, String> {
             }
             Outcome::Reset(kind) => {
                 eprintln!("\nrvpod: guest requested {kind:?}");
+                // With --exit-on, shutting down before the marker appeared
+                // means whatever was being waited for did not happen.
+                if args.exit_on.is_some() {
+                    eprintln!("rvpod: the --exit-on text never appeared");
+                    break ExitCode::from(6);
+                }
                 break ExitCode::SUCCESS;
             }
             other => {

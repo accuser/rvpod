@@ -1,0 +1,36 @@
+#!/bin/sh
+# Runs once, as PID 1, inside rvpod while scripts/build-rootfs.sh builds the
+# root filesystem: installs the packages staged in /var/cache/rvpod with
+# Alpine's own apk, so their install scripts run and apk's database records
+# them, then removes the staging area and powers off. The build deletes
+# this script afterwards; it cannot delete itself while it runs, or the
+# root filesystem could not be remounted read-only.
+#
+# The packages were verified against Alpine's signatures on the host
+# (scripts/alpine-lock.py) and against their pinned hashes when they were
+# downloaded, so apk is told to trust them; there is no network here.
+
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+fail() {
+    echo "rvpod: provisioning failed: $1"
+    poweroff -f
+}
+trap 'fail "a command failed"' EXIT
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mountpoint -q /dev || mount -t devtmpfs devtmpfs /dev
+
+echo "rvpod: installing $(ls /var/cache/rvpod/*.apk | wc -l) packages"
+apk add --no-network --allow-untrusted --no-progress --quiet \
+    --repositories-file /dev/null /var/cache/rvpod/*.apk
+rm -rf /var/cache/rvpod
+
+# Leave the filesystem clean: the build checks it with e2fsck.
+sync
+mount -o remount,ro /
+trap - EXIT
+echo "rvpod: provisioning complete"
+poweroff -f
