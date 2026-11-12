@@ -4,12 +4,12 @@ A riscv64 system emulator in Rust that compiles to WebAssembly, boots a
 minimal Linux kernel in a browser tab, and runs unmodified riscv64 OCI
 containers with `crun` — entirely client-side.
 
-> **Status: phase 3 (floating point) complete.** The hart runs RV64IMAFDC
-> in M, S and U mode with interrupts and Sv39, on a board with a CLINT, PLIC
-> and 16550 UART, and the SBI is served from Rust. F and D are computed in
-> software and pass Berkeley TestFloat. A Linux 6.18 kernel boots natively to
-> an Alpine busybox shell, and `python3` runs from the initramfs. Next is
-> phase 4: virtio and booting Alpine from disk.
+> **Status: phase 4 (storage) in progress.** The hart runs RV64IMAFDC in M,
+> S and U mode with interrupts and Sv39, on a board with a CLINT, PLIC,
+> 16550 UART and virtio-mmio block and entropy devices; the SBI is served
+> from Rust. F and D are computed in software and pass Berkeley TestFloat. A
+> Linux 6.18 kernel boots natively to an Alpine busybox shell, runs
+> `python3`, and mounts ext4 disks. Next: booting Alpine from disk.
 
 ## Roadmap
 
@@ -31,7 +31,7 @@ containers with `crun` — entirely client-side.
 | Crate | Responsibility |
 | --- | --- |
 | `rvpod-core` | Hart state, decoder, interpreter, CSRs, traps, interrupts, the Sv39 MMU and soft-float (`fpu`). `no_std`. |
-| `rvpod-devices` | CLINT, PLIC and 16550 UART; virtio devices from phase 4. |
+| `rvpod-devices` | CLINT, PLIC, 16550 UART, and the virtio-mmio transport with block and entropy devices. |
 | `rvpod-sbi` | The SBI 2.0 calls a Linux guest needs, served in Rust instead of M-mode firmware. |
 | `rvpod-machine` | The board: RAM, memory map, timer and interrupt wiring, ELF loading, Linux boot and the device tree. |
 | `rvpod-cli` | The native `rvpod` runner: bare-metal programs with tracing, and Linux with a console. |
@@ -97,15 +97,18 @@ CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime run --dir=$PWD::$PWD" \
 
 ```sh
 # Debian or Ubuntu
-sudo apt-get install gcc-riscv64-linux-gnu bc flex bison libelf-dev cpio
+sudo apt-get install gcc-riscv64-linux-gnu bc flex bison libelf-dev cpio e2fsprogs
 
-bash scripts/build-linux.sh     # kernel Image and initramfs in target/linux/
+bash scripts/build-linux.sh     # kernel Image, initramfs and a test disk in target/linux/
 cargo run --release -p rvpod-cli -- linux target/linux/Image \
-  --initrd target/linux/initramfs.cpio
+  --initrd target/linux/initramfs.cpio --disk target/linux/test-disk.ext4
 ```
 
 The guest console is connected to the terminal, and the guest gets 512 MiB
-of RAM unless `--ram-mib` says otherwise. The initramfs is Alpine's
+of RAM unless `--ram-mib` says otherwise. Each `--disk FILE` attaches a
+virtio-blk disk (`/dev/vda`, `/dev/vdb`, ...; add `,ro` for read-only), and
+a virtio-rng device always feeds the guest entropy from the host; try
+`mount /dev/vda /mnt`. The initramfs is Alpine's
 riscv64 minirootfs plus `python3` and its dependencies, and `/init`
 (`guest/init`) starts a busybox shell; try `cat /proc/cpuinfo`, `python3`,
 and `poweroff -f` to finish. The Alpine files are pinned by SHA-256 in

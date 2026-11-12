@@ -1,8 +1,9 @@
 //! Boots the Linux guest (Alpine's busybox and python3) and talks to its
-//! shell.
+//! shell, with a virtio-blk disk and a virtio-rng entropy source attached.
 //!
 //! Build the guest first with `scripts/build-linux.sh`, which writes
-//! `target/linux/Image` and `target/linux/initramfs.cpio`. If they are
+//! `target/linux/Image`, `target/linux/initramfs.cpio` and
+//! `target/linux/test-disk.ext4`. If they are
 //! missing the test prints a note and passes, so `cargo test` works without
 //! a RISC-V toolchain, unless `RVPOD_REQUIRE_LINUX` is set (as CI sets it),
 //! in which case a missing guest fails the test.
@@ -19,6 +20,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use rvpod_devices::virtio::{Block, Entropy, MemoryDisk, Rng};
 use rvpod_machine::{LinuxImage, Machine, Outcome, Reset};
 
 const RAM_SIZE: usize = 512 << 20;
@@ -35,6 +37,22 @@ fn guest_dir() -> PathBuf {
         || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/linux"),
         PathBuf::from,
     )
+}
+
+/// A deterministic stand-in for host entropy: good enough to seed the
+/// guest's generator in a test, and it keeps the run reproducible.
+struct Counter(u64);
+
+impl Entropy for Counter {
+    fn fill(&mut self, buf: &mut [u8]) {
+        for b in buf {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            *b = (self.0 >> 56) as u8;
+        }
+    }
 }
 
 /// Runs until the console has printed `text` since the last call, or fails.
@@ -65,9 +83,10 @@ fn run_until(machine: &mut Machine, console: &mut String, text: &str) {
 #[test]
 fn boots_to_a_shell_and_powers_off() {
     let dir = guest_dir();
-    let (Ok(kernel), Ok(initrd)) = (
+    let (Ok(kernel), Ok(initrd), Ok(disk)) = (
         fs::read(dir.join("Image")),
         fs::read(dir.join("initramfs.cpio")),
+        fs::read(dir.join("test-disk.ext4")),
     ) else {
         assert!(
             std::env::var_os("RVPOD_REQUIRE_LINUX").is_none(),
@@ -82,6 +101,16 @@ fn boots_to_a_shell_and_powers_off() {
     };
 
     let mut machine = Machine::new(RAM_SIZE);
+    machine
+        .add_virtio(Box::new(Block::new(
+            Box::new(MemoryDisk(disk)),
+            false,
+            "test",
+        )))
+        .unwrap();
+    machine
+        .add_virtio(Box::new(Rng::new(Box::new(Counter(1)))))
+        .unwrap();
     machine
         .boot_linux(&LinuxImage {
             kernel: &kernel,
@@ -109,6 +138,22 @@ fn boots_to_a_shell_and_powers_off() {
         b"python3 -c 'import math; print(\"py\", math.fsum([0.1] * 10), 2 ** 0.5)'\n",
     );
     run_until(&mut machine, &mut console, "\npy 1.0 1.4142135623730951");
+    run_until(&mut machine, &mut console, PROMPT);
+
+    // virtio-rng feeds the kernel's hardware RNG.
+    machine.console_input(b"cat /sys/class/misc/hw_random/rng_current\n");
+    run_until(&mut machine, &mut console, "\nvirtio_rng.0");
+    run_until(&mut machine, &mut console, PROMPT);
+
+    // virtio-blk: read the ext4 disk, write to it, and read the write back
+    // after a remount, so it went through the device and not just the cache.
+    machine.console_input(b"mount /dev/vda /mnt && cat /mnt/hello.txt\n");
+    run_until(&mut machine, &mut console, "\nhello from the disk");
+    run_until(&mut machine, &mut console, PROMPT);
+    machine.console_input(
+        b"echo written > /mnt/new.txt && umount /mnt && mount -o ro /dev/vda /mnt && cat /mnt/new.txt\n",
+    );
+    run_until(&mut machine, &mut console, "\nwritten");
     run_until(&mut machine, &mut console, PROMPT);
 
     machine.console_input(b"poweroff -f\n");

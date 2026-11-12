@@ -8,10 +8,10 @@ use alloc::vec::Vec;
 use rvpod_core::csr::{MENVCFG_STCE, mstatus};
 use rvpod_core::{Privilege, irq};
 
-use crate::bus::{PLIC_BASE, RAM_BASE, UART_BASE, UART_IRQ};
+use crate::bus::{PLIC_BASE, RAM_BASE, UART_BASE, UART_IRQ, VIRTIO_BASE, VIRTIO_IRQ};
 use crate::fdt::Fdt;
 use crate::{LoadError, Machine};
-use rvpod_devices::{plic, uart};
+use rvpod_devices::{plic, uart, virtio};
 
 /// The timebase advertised in the device tree: `mtime` ticks per second.
 pub const TIMEBASE_HZ: u32 = 10_000_000;
@@ -142,7 +142,8 @@ impl Machine {
     }
 
     /// Builds the device tree for this machine.
-    fn device_tree(&self, cmdline: &str, initrd: Option<(u64, u64)>) -> Vec<u8> {
+    pub(crate) fn device_tree(&self, cmdline: &str, initrd: Option<(u64, u64)>) -> Vec<u8> {
+        let virtio_slots = self.bus.virtio.len();
         let ram_size = self.bus.ram.len() as u64;
         let reg = |base: u64, size: u64| {
             [
@@ -233,6 +234,16 @@ impl Machine {
         fdt.prop_u32("interrupts", UART_IRQ as u32);
         fdt.prop_u32("interrupt-parent", PHANDLE_PLIC);
         fdt.end_node();
+
+        for slot in 0..virtio_slots {
+            let base = VIRTIO_BASE + slot as u64 * virtio::SIZE;
+            fdt.begin_node(&format!("virtio_mmio@{base:x}"));
+            fdt.prop_str("compatible", "virtio,mmio");
+            fdt.prop_cells("reg", &reg(base, virtio::SIZE));
+            fdt.prop_u32("interrupts", (VIRTIO_IRQ + slot) as u32);
+            fdt.prop_u32("interrupt-parent", PHANDLE_PLIC);
+            fdt.end_node();
+        }
 
         fdt.end_node(); // soc
         fdt.end_node(); // root

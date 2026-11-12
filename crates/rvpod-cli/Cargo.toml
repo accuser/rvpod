@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 rvpod-core.workspace = true
+rvpod-devices.workspace = true
 rvpod-machine.workspace = true
 
 [lints]
