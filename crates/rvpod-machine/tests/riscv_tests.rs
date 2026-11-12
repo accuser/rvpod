@@ -45,6 +45,7 @@ fn describe(outcome: Outcome) -> String {
         Outcome::UnsupportedHostCall { value } => format!("unsupported HTIF call {value:#x}"),
         Outcome::Stopped(stop) => format!("{stop:x?}"),
         Outcome::StepLimit => format!("no result after {MAX_STEPS} steps"),
+        other => format!("{other:?}"),
     }
 }
 

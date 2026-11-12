@@ -2,60 +2,80 @@
 //!
 //! ```text
 //! rvpod run <elf> [--trace] [--halt-on-ebreak] [--max-steps N] [--ram-mib N]
+//! rvpod linux <Image> [--initrd FILE] [--append CMDLINE] [--exit-on TEXT]
+//!                     [--max-steps N] [--ram-mib N]
 //! ```
 //!
-//! `--trace` prints each retired instruction and trap to stdout in the
-//! style of Spike's `--log-commits` output. An exact match with Spike is not
-//! yet verified; lock-step comparison arrives in phase 2.
-//! `--halt-on-ebreak` stops at `EBREAK` instead of trapping, which suits
-//! hand-written test programs with no trap handler.
+//! `run` loads a bare-metal ELF program (such as a `riscv-tests` binary)
+//! and runs it until it reports through HTIF `tohost`. `--trace` prints each
+//! retired instruction to stdout in the format of Spike's `--log-commits`
+//! output, and each trap as Spike's `-l` log prints it; `--halt-on-ebreak` stops at `EBREAK` instead of
+//! trapping, which suits hand-written programs with no trap handler.
+//!
+//! `linux` boots a kernel `Image` with an optional initramfs and connects
+//! the guest console to the terminal. `--exit-on` stops as soon as the
+//! console prints the given text, for automated boot tests.
 
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::process::ExitCode;
+use std::sync::mpsc;
+use std::thread;
 
 use rvpod_core::Stop;
-use rvpod_machine::{Machine, Outcome};
+use rvpod_machine::{LinuxImage, Machine, Outcome};
 
-const USAGE: &str =
-    "usage: rvpod run <elf> [--trace] [--halt-on-ebreak] [--max-steps N] [--ram-mib N]";
+const USAGE: &str = "usage:
+  rvpod run <elf> [--trace] [--halt-on-ebreak] [--max-steps N] [--ram-mib N]
+  rvpod linux <Image> [--initrd FILE] [--append CMDLINE] [--exit-on TEXT] [--max-steps N] [--ram-mib N]";
 
-struct RunArgs {
-    elf: String,
+const DEFAULT_CMDLINE: &str = "console=ttyS0 earlycon=sbi";
+/// Steps between console flushes and input polls in `linux` mode.
+const LINUX_SLICE: u64 = 200_000;
+
+#[derive(Default)]
+struct Args {
+    command: String,
+    file: String,
     trace: bool,
     halt_on_ebreak: bool,
-    max_steps: u64,
-    ram_mib: usize,
+    initrd: Option<String>,
+    append: Option<String>,
+    exit_on: Option<String>,
+    max_steps: Option<u64>,
+    ram_mib: Option<usize>,
 }
 
-fn parse_args(mut args: impl Iterator<Item = String>) -> Result<RunArgs, String> {
-    match args.next().as_deref() {
-        Some("run") => {}
-        Some(other) => return Err(format!("unknown command `{other}`")),
-        None => return Err("missing command".into()),
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
+    let command = args.next().ok_or("missing command")?;
+    if command != "run" && command != "linux" {
+        return Err(format!("unknown command `{command}`"));
     }
-
-    let mut run = RunArgs {
-        elf: String::new(),
-        trace: false,
-        halt_on_ebreak: false,
-        max_steps: 10_000_000,
-        ram_mib: 128,
+    let mut parsed = Args {
+        command,
+        ..Args::default()
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--trace" => run.trace = true,
-            "--halt-on-ebreak" => run.halt_on_ebreak = true,
-            "--max-steps" => run.max_steps = number(args.next(), "--max-steps")?,
-            "--ram-mib" => run.ram_mib = number(args.next(), "--ram-mib")?,
+            "--trace" => parsed.trace = true,
+            "--halt-on-ebreak" => parsed.halt_on_ebreak = true,
+            "--initrd" => parsed.initrd = Some(value(args.next(), "--initrd")?),
+            "--append" => parsed.append = Some(value(args.next(), "--append")?),
+            "--exit-on" => parsed.exit_on = Some(value(args.next(), "--exit-on")?),
+            "--max-steps" => parsed.max_steps = Some(number(args.next(), "--max-steps")?),
+            "--ram-mib" => parsed.ram_mib = Some(number(args.next(), "--ram-mib")?),
             flag if flag.starts_with("--") => return Err(format!("unknown option `{flag}`")),
-            _ if run.elf.is_empty() => run.elf = arg,
+            _ if parsed.file.is_empty() => parsed.file = arg,
             _ => return Err(format!("unexpected argument `{arg}`")),
         }
     }
-    if run.elf.is_empty() {
-        return Err("missing ELF file".into());
+    if parsed.file.is_empty() {
+        return Err("missing file".into());
     }
-    Ok(run)
+    Ok(parsed)
+}
+
+fn value(value: Option<String>, flag: &str) -> Result<String, String> {
+    value.ok_or_else(|| format!("{flag} needs a value"))
 }
 
 fn number<T: std::str::FromStr>(value: Option<String>, flag: &str) -> Result<T, String> {
@@ -64,16 +84,20 @@ fn number<T: std::str::FromStr>(value: Option<String>, flag: &str) -> Result<T, 
         .ok_or_else(|| format!("{flag} needs a number"))
 }
 
-fn run(args: &RunArgs) -> Result<ExitCode, String> {
-    let image = std::fs::read(&args.elf).map_err(|e| format!("{}: {e}", args.elf))?;
-    let mut machine = Machine::new(args.ram_mib << 20);
+fn read(path: &str) -> Result<Vec<u8>, String> {
+    std::fs::read(path).map_err(|e| format!("{path}: {e}"))
+}
+
+fn run_elf(args: &Args) -> Result<ExitCode, String> {
+    let image = read(&args.file)?;
+    let mut machine = Machine::new(args.ram_mib.unwrap_or(128) << 20);
     machine.hart.ebreak_halts = args.halt_on_ebreak;
     machine
         .load_elf(&image)
-        .map_err(|e| format!("{}: {e}", args.elf))?;
+        .map_err(|e| format!("{}: {e}", args.file))?;
 
     let mut out = BufWriter::new(io::stdout().lock());
-    let outcome = machine.run(args.max_steps, |event| {
+    let outcome = machine.run(args.max_steps.unwrap_or(10_000_000), |event| {
         if args.trace {
             // A closed pipe (e.g. `| head`) just ends the trace early.
             let _ = writeln!(out, "{event}");
@@ -97,10 +121,6 @@ fn run(args: &RunArgs) -> Result<ExitCode, String> {
             summary(format!("exited with code {code}"));
             ExitCode::from(u8::try_from(code).unwrap_or(u8::MAX).max(1))
         }
-        Outcome::UnsupportedHostCall { value } => {
-            summary(format!("unsupported HTIF call {value:#x}"));
-            ExitCode::from(2)
-        }
         Outcome::Stopped(Stop::Breakpoint { .. }) => {
             summary("stopped at EBREAK".into());
             ExitCode::SUCCESS
@@ -109,11 +129,118 @@ fn run(args: &RunArgs) -> Result<ExitCode, String> {
             summary("step limit reached".into());
             ExitCode::from(4)
         }
+        other => {
+            summary(format!("stopped: {other:?}"));
+            ExitCode::from(2)
+        }
     })
 }
 
+/// Reads stdin on a thread, so the machine can poll for input between
+/// slices without blocking.
+fn spawn_stdin_reader() -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut stdin = io::stdin();
+        let mut buf = [0u8; 256];
+        while let Ok(n) = stdin.read(&mut buf) {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+fn run_linux(args: &Args) -> Result<ExitCode, String> {
+    let kernel = read(&args.file)?;
+    let initrd = args.initrd.as_deref().map(read).transpose()?;
+    let cmdline = args.append.as_deref().unwrap_or(DEFAULT_CMDLINE);
+
+    let mut machine = Machine::new(args.ram_mib.unwrap_or(256) << 20);
+    machine
+        .boot_linux(&LinuxImage {
+            kernel: &kernel,
+            initrd: initrd.as_deref(),
+            cmdline,
+        })
+        .map_err(|e| format!("{}: {e}", args.file))?;
+
+    let input = spawn_stdin_reader();
+    let mut stdout = io::stdout().lock();
+    let mut seen = Vec::new();
+    let mut budget = args.max_steps.unwrap_or(u64::MAX);
+    let started = std::time::Instant::now();
+
+    let code = loop {
+        let before = machine.hart.instret;
+        let outcome = machine.run(LINUX_SLICE.min(budget), |_| {});
+        budget = budget.saturating_sub(machine.hart.instret - before);
+
+        let output = machine.console_output();
+        if !output.is_empty() {
+            let _ = stdout.write_all(&output);
+            let _ = stdout.flush();
+            if let Some(marker) = &args.exit_on {
+                seen.extend_from_slice(&output);
+                if seen.windows(marker.len()).any(|w| w == marker.as_bytes()) {
+                    break ExitCode::SUCCESS;
+                }
+                // Keep only enough history to match a marker split across slices.
+                let keep = seen.len().saturating_sub(marker.len());
+                seen.drain(..keep);
+            }
+        }
+        while let Ok(bytes) = input.try_recv() {
+            machine.console_input(&bytes);
+        }
+
+        match outcome {
+            Outcome::StepLimit if budget == 0 => {
+                eprintln!("\nrvpod: step limit reached");
+                break ExitCode::from(4);
+            }
+            Outcome::StepLimit => {}
+            Outcome::Idle => {
+                let Ok(bytes) = input.recv() else {
+                    eprintln!("\nrvpod: guest is idle and stdin is closed");
+                    break ExitCode::from(5);
+                };
+                machine.console_input(&bytes);
+            }
+            Outcome::Reset(kind) => {
+                eprintln!("\nrvpod: guest requested {kind:?}");
+                break ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!(
+                    "\nrvpod: stopped: {other:?} at pc {:#018x}",
+                    machine.hart.pc
+                );
+                break ExitCode::from(3);
+            }
+        }
+    };
+
+    #[allow(clippy::cast_precision_loss)] // statistics only
+    let (instructions, ticks) = (machine.hart.instret as f64, machine.time() as f64);
+    let seconds = started.elapsed().as_secs_f64();
+    let instret = machine.hart.instret;
+    eprintln!(
+        "rvpod: {instret} instructions in {seconds:.2} s ({:.1} MIPS), guest time {:.2} s",
+        instructions / seconds / 1e6,
+        ticks / f64::from(rvpod_machine::TIMEBASE_HZ),
+    );
+    Ok(code)
+}
+
 fn main() -> ExitCode {
-    match parse_args(std::env::args().skip(1)).and_then(|args| run(&args)) {
+    let result =
+        parse_args(std::env::args().skip(1)).and_then(|args| match args.command.as_str() {
+            "linux" => run_linux(&args),
+            _ => run_elf(&args),
+        });
+    match result {
         Ok(code) => code,
         Err(message) => {
             eprintln!("rvpod: {message}\n{USAGE}");

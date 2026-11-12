@@ -1,28 +1,45 @@
 //! The rvpod board: RAM, the physical memory map, devices and boot.
 //!
-//! # Status
+//! # Memory map
 //!
-//! The board is a single hart and RAM at [`RAM_BASE`], plus the HTIF
-//! `tohost` convention that `riscv-tests` and other bare-metal test programs
-//! use to report their result. The CLINT, PLIC, UART, virtio devices and the
-//! device tree arrive in phases 2 and 4.
+//! | Region   | Base          | Size          |
+//! | -------- | ------------- | ------------- |
+//! | CLINT    | `0x0200_0000` | 64 KiB        |
+//! | PLIC     | `0x0c00_0000` | 4 MiB         |
+//! | UART0    | `0x1000_0000` | 256 B, IRQ 10 |
+//! | RAM      | `0x8000_0000` | configurable  |
+//!
+//! Bare-metal programs (such as `riscv-tests`) are loaded with
+//! [`Machine::load_elf`] and report through the HTIF `tohost` word. A Linux
+//! kernel is started with [`Machine::boot_linux`], which builds the device
+//! tree and serves the SBI from Rust instead of running M-mode firmware.
+//!
+//! # Time
+//!
+//! `mtime` advances by one tick per step, so time is deterministic: the
+//! same program sees the same clock on every run. When the hart executes
+//! `WFI`, the machine skips ahead to the next timer deadline instead of
+//! spinning. The device tree advertises a 10 MHz timebase.
 
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
 
+mod bus;
 pub mod elf;
+pub mod fdt;
+mod linux;
 
-use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use rvpod_core::{Bus, BusFault, Event, Hart, Size, Stop};
+pub use bus::{CLINT_BASE, PLIC_BASE, RAM_BASE, UART_BASE, UART_IRQ};
+pub use linux::{LinuxImage, TIMEBASE_HZ};
+use rvpod_core::{Event, Hart, Privilege, Stop, Trap, irq};
+pub use rvpod_sbi::Reset;
 
+use crate::bus::SystemBus;
 use crate::elf::{Elf, ElfError};
-
-/// Where RAM starts in the physical memory map (as on QEMU `virt`).
-pub const RAM_BASE: u64 = 0x8000_0000;
 
 /// How a run ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +52,14 @@ pub enum Outcome {
     UnsupportedHostCall { value: u64 },
     /// The hart returned control to the host (see [`Hart::ebreak_halts`]).
     Stopped(Stop),
+    /// The guest asked the SBI to shut down or reboot.
+    Reset(Reset),
+    /// The hart is in `WFI` with nothing that can wake it except console
+    /// input. Call [`Machine::console_input`] and run again.
+    Idle,
+    /// A trap reached M-mode while the SBI is served by the host, so there
+    /// is no firmware to handle it. Always a bug in rvpod or the guest.
+    MachineTrap(Trap),
     /// The step budget ran out first.
     StepLimit,
 }
@@ -43,6 +68,8 @@ pub enum Outcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadError {
     Elf(ElfError),
+    /// The kernel image is too small to be a RISC-V Linux `Image`.
+    NotLinuxImage,
     /// Part of the image falls outside RAM.
     OutsideRam {
         addr: u64,
@@ -54,6 +81,7 @@ impl fmt::Display for LoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             LoadError::Elf(e) => e.fmt(f),
+            LoadError::NotLinuxImage => f.write_str("not a RISC-V Linux kernel Image"),
             LoadError::OutsideRam { addr, len } => {
                 write!(f, "{len} bytes at {addr:#018x} fall outside RAM")
             }
@@ -67,50 +95,16 @@ impl From<ElfError> for LoadError {
     }
 }
 
-/// Physical address space: RAM plus the HTIF `tohost` word.
-#[derive(Debug)]
-struct SystemBus {
-    ram: Vec<u8>,
-    tohost: Option<u64>,
-    host_request: Option<u64>,
-}
-
-impl SystemBus {
-    /// The RAM byte range for an access, if it lies wholly inside RAM.
-    fn ram_range(&self, addr: u64, len: usize) -> Option<core::ops::Range<usize>> {
-        let start = usize::try_from(addr.checked_sub(RAM_BASE)?).ok()?;
-        let end = start.checked_add(len)?;
-        (end <= self.ram.len()).then_some(start..end)
-    }
-}
-
-impl Bus for SystemBus {
-    fn load(&mut self, addr: u64, size: Size) -> Result<u64, BusFault> {
-        let range = self
-            .ram_range(addr, size.bytes())
-            .ok_or(BusFault { addr })?;
-        let mut buf = [0u8; 8];
-        buf[..size.bytes()].copy_from_slice(&self.ram[range]);
-        Ok(u64::from_le_bytes(buf))
-    }
-
-    fn store(&mut self, addr: u64, size: Size, value: u64) -> Result<(), BusFault> {
-        let range = self
-            .ram_range(addr, size.bytes())
-            .ok_or(BusFault { addr })?;
-        self.ram[range].copy_from_slice(&value.to_le_bytes()[..size.bytes()]);
-        if Some(addr) == self.tohost && value != 0 {
-            self.host_request = Some(value);
-        }
-        Ok(())
-    }
-}
-
 /// A complete rvpod machine.
 #[derive(Debug)]
 pub struct Machine {
     pub hart: Hart,
     bus: SystemBus,
+    /// The deadline set through the SBI timer call, in `mtime` ticks.
+    sbi_timer: u64,
+    /// External interrupt lines from the PLIC, as `mip` bits.
+    external_mip: u64,
+    reset: Option<Reset>,
 }
 
 impl Machine {
@@ -120,12 +114,17 @@ impl Machine {
     pub fn new(ram_size: usize) -> Self {
         Self {
             hart: Hart::new(RAM_BASE),
-            bus: SystemBus {
-                ram: vec![0; ram_size],
-                tohost: None,
-                host_request: None,
-            },
+            bus: SystemBus::new(ram_size),
+            sbi_timer: u64::MAX,
+            external_mip: 0,
+            reset: None,
         }
+    }
+
+    /// The current platform time, in ticks of [`TIMEBASE_HZ`].
+    #[must_use]
+    pub fn time(&self) -> u64 {
+        self.bus.mtime
     }
 
     /// Copies `bytes` into RAM at physical address `addr`.
@@ -154,17 +153,15 @@ impl Machine {
     pub fn load_elf(&mut self, bytes: &[u8]) -> Result<(), LoadError> {
         let elf = Elf::parse(bytes)?;
         for segment in &elf.segments {
-            let mem_len = usize::try_from(segment.mem_size).map_err(|_| LoadError::OutsideRam {
+            let outside = LoadError::OutsideRam {
                 addr: segment.paddr,
                 len: segment.mem_size,
-            })?;
+            };
+            let mem_len = usize::try_from(segment.mem_size).map_err(|_| outside)?;
             let range = self
                 .bus
                 .ram_range(segment.paddr, mem_len.max(segment.data.len()))
-                .ok_or(LoadError::OutsideRam {
-                    addr: segment.paddr,
-                    len: segment.mem_size,
-                })?;
+                .ok_or(outside)?;
             let ram = &mut self.bus.ram[range];
             ram[..segment.data.len()].copy_from_slice(segment.data);
             ram[segment.data.len()..].fill(0);
@@ -175,15 +172,44 @@ impl Machine {
         Ok(())
     }
 
-    /// Runs until the program exits, the hart stops, or `max_steps` steps
-    /// (retired instructions plus traps) have run. `on_event` sees every
-    /// step, for tracing.
+    /// Takes the bytes the guest has written to its console (the UART and
+    /// the SBI debug console) since the last call.
+    pub fn console_output(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.bus.uart.output)
+    }
+
+    /// Queues bytes for the guest to read from its console.
+    pub fn console_input(&mut self, bytes: &[u8]) {
+        self.bus.uart.push(bytes);
+        self.bus.irq_dirty = true;
+    }
+
+    /// Runs until the program exits or stops, the guest resets or idles with
+    /// nothing to wake it, or `max_steps` steps (retired instructions plus
+    /// traps) have run. `on_event` sees every step, for tracing.
     pub fn run(&mut self, max_steps: u64, mut on_event: impl FnMut(&Event)) -> Outcome {
         for _ in 0..max_steps {
+            self.update_interrupts();
             match self.hart.step(&mut self.bus) {
-                Ok(event) => on_event(&event),
+                Ok(event) => {
+                    on_event(&event);
+                    if let Event::Trap(trap) = event
+                        && self.hart.sbi_in_host
+                        && trap.target == Privilege::Machine
+                    {
+                        return Outcome::MachineTrap(trap);
+                    }
+                }
+                Err(Stop::SupervisorCall { .. }) => {
+                    self.supervisor_call();
+                    if let Some(reset) = self.reset.take() {
+                        return Outcome::Reset(reset);
+                    }
+                }
                 Err(stop) => return Outcome::Stopped(stop),
             }
+            self.bus.mtime = self.bus.mtime.wrapping_add(1);
+
             if let Some(value) = self.bus.host_request.take() {
                 return if value & 1 == 1 {
                     Outcome::Exited { code: value >> 1 }
@@ -191,8 +217,133 @@ impl Machine {
                     Outcome::UnsupportedHostCall { value }
                 };
             }
+            if core::mem::take(&mut self.hart.waiting) && !self.skip_idle_time() {
+                return Outcome::Idle;
+            }
         }
         Outcome::StepLimit
+    }
+
+    /// Drives the hart's `time` and device interrupt lines.
+    fn update_interrupts(&mut self) {
+        let mtime = self.bus.mtime;
+        let csr = &mut self.hart.csr;
+        csr.time = mtime;
+
+        if core::mem::take(&mut self.bus.irq_dirty) {
+            let plic = &mut self.bus.plic;
+            plic.set_level(UART_IRQ, self.bus.uart.interrupt());
+            self.external_mip =
+                u64::from(plic.interrupt(0)) << irq::MEI | u64::from(plic.interrupt(1)) << irq::SEI;
+        }
+        let clint = &self.bus.clint;
+        csr.mip_hw = self.external_mip
+            | u64::from(clint.msip) << irq::MSI
+            | u64::from(clint.mtip(mtime)) << irq::MTI;
+        if mtime >= self.sbi_timer {
+            csr.mip_sw |= 1 << irq::STI;
+        }
+    }
+
+    /// The hart executed `WFI`. Unless an interrupt is already pending, skips
+    /// time forward to the next timer deadline. Returns `false` if there is
+    /// no deadline, so only console input can wake the hart.
+    fn skip_idle_time(&mut self) -> bool {
+        self.update_interrupts();
+        let csr = &self.hart.csr;
+        if csr.mip() & csr.mie != 0 {
+            return true;
+        }
+        let mut deadline = self.bus.clint.mtimecmp.min(self.sbi_timer);
+        if csr.sstc() {
+            deadline = deadline.min(csr.stimecmp);
+        }
+        if deadline == u64::MAX {
+            return false;
+        }
+        self.bus.mtime = self.bus.mtime.max(deadline);
+        true
+    }
+
+    /// Services an `ECALL` from S-mode as the SBI.
+    fn supervisor_call(&mut self) {
+        let x = &self.hart.x;
+        let call = rvpod_sbi::Call {
+            eid: x[17],
+            fid: x[16],
+            args: [x[10], x[11], x[12], x[13], x[14], x[15]],
+        };
+        let original_a1 = x[11];
+        let mut host = SbiHost {
+            hart: &mut self.hart,
+            bus: &mut self.bus,
+            sbi_timer: &mut self.sbi_timer,
+            reset: &mut self.reset,
+        };
+        let ret = rvpod_sbi::handle(call, &mut host);
+        // Legacy (v0.1) calls return only a0 and leave a1 alone.
+        let a1 = if call.eid < 0x10 {
+            original_a1
+        } else {
+            ret.value
+        };
+        self.hart.complete_supervisor_call(ret.error as u64, a1);
+    }
+}
+
+/// The machine as the SBI sees it.
+struct SbiHost<'a> {
+    hart: &'a mut Hart,
+    bus: &'a mut SystemBus,
+    sbi_timer: &'a mut u64,
+    reset: &'a mut Option<Reset>,
+}
+
+impl rvpod_sbi::Host for SbiHost<'_> {
+    fn set_timer(&mut self, deadline: u64) {
+        *self.sbi_timer = deadline;
+        self.hart.csr.mip_sw &= !(1 << irq::STI);
+    }
+
+    fn console_write(&mut self, bytes: &[u8]) {
+        self.bus.uart.output.extend_from_slice(bytes);
+    }
+
+    fn console_read(&mut self) -> Option<u8> {
+        self.bus.uart.pop_input()
+    }
+
+    fn read_physical(&mut self, addr: u64, buf: &mut [u8]) -> bool {
+        let Some(range) = self.bus.ram_range(addr, buf.len()) else {
+            return false;
+        };
+        buf.copy_from_slice(&self.bus.ram[range]);
+        true
+    }
+
+    fn write_physical(&mut self, addr: u64, buf: &[u8]) -> bool {
+        let Some(range) = self.bus.ram_range(addr, buf.len()) else {
+            return false;
+        };
+        self.bus.ram[range].copy_from_slice(buf);
+        self.hart.flush_decode_cache();
+        true
+    }
+
+    fn send_ipi(&mut self) {
+        self.hart.csr.mip_sw |= 1 << irq::SSI;
+    }
+
+    fn flush_tlb(&mut self) {
+        self.hart.flush_tlb();
+    }
+
+    fn flush_icache(&mut self) {
+        self.hart.flush_decode_cache();
+    }
+
+    fn reset(&mut self, kind: Reset, _reason: u64) {
+        *self.reset = Some(kind);
     }
 }
 
@@ -201,27 +352,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tohost_exit_codes() {
-        let mut machine = Machine::new(64);
-        machine.bus.tohost = Some(RAM_BASE + 32);
-
-        machine.bus.store(RAM_BASE + 32, Size::Word, 1).unwrap();
-        assert_eq!(machine.bus.host_request.take(), Some(1));
-        machine.bus.store(RAM_BASE + 32, Size::Word, 0).unwrap();
-        assert_eq!(machine.bus.host_request, None);
-    }
-
-    #[test]
-    fn accesses_outside_ram_fault() {
+    fn load_raw_rejects_images_outside_ram() {
         let mut machine = Machine::new(16);
-        assert!(machine.bus.load(RAM_BASE + 12, Size::Word).is_ok());
-        assert_eq!(
-            machine.bus.load(RAM_BASE + 13, Size::Word),
-            Err(BusFault {
-                addr: RAM_BASE + 13
-            })
-        );
-        assert_eq!(machine.bus.load(0, Size::Byte), Err(BusFault { addr: 0 }));
         assert_eq!(
             machine.load_raw(RAM_BASE + 8, &[0; 9]),
             Err(LoadError::OutsideRam {
@@ -229,5 +361,21 @@ mod tests {
                 len: 9
             })
         );
+    }
+
+    #[test]
+    fn wfi_skips_to_the_timer_deadline() {
+        let mut machine = Machine::new(4096);
+        // wfi; wfi
+        machine
+            .load_raw(RAM_BASE, &[0x73, 0x00, 0x50, 0x10, 0x73, 0x00, 0x50, 0x10])
+            .unwrap();
+        machine.bus.clint.mtimecmp = 1_000_000;
+        assert_eq!(machine.run(1, |_| {}), Outcome::StepLimit);
+        assert_eq!(machine.time(), 1_000_000);
+
+        // With no deadline at all, the machine reports that it is idle.
+        machine.bus.clint.mtimecmp = u64::MAX;
+        assert_eq!(machine.run(1, |_| {}), Outcome::Idle);
     }
 }

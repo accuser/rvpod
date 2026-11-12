@@ -5,9 +5,9 @@
 //! Machine, supervisor and user mode. Implements the machine and supervisor
 //! trap CSRs, trap delegation, `satp` (Bare and Sv39), the counters
 //! (`cycle`, `instret`) with `mcounteren`/`scounteren`, `menvcfg`/`senvcfg`,
-//! and PMP registers that read as zero (no PMP entries). `time` and Sstc's
-//! `stimecmp` arrive with the CLINT in phase 2b. Any other address is
-//! illegal.
+//! `time` (driven by the host from the platform timer), Sstc's `stimecmp`,
+//! and PMP registers that read as zero (no PMP entries). Any other address
+//! is illegal.
 
 use crate::mmu::{SATP_MODE_BARE, SATP_MODE_SV39};
 use crate::trace::Privilege;
@@ -25,6 +25,7 @@ pub mod addr {
     pub const SCAUSE: u16 = 0x142;
     pub const STVAL: u16 = 0x143;
     pub const SIP: u16 = 0x144;
+    pub const STIMECMP: u16 = 0x14d;
     pub const SATP: u16 = 0x180;
 
     pub const CYCLE: u16 = 0xc00;
@@ -118,7 +119,10 @@ const MIP_WRITABLE: u64 = SUPERVISOR_INTERRUPTS;
 /// Delegable exceptions: all but ECALL from M (11) and the reserved 10 and 14.
 const MEDELEG_WRITABLE: u64 = 0xb3ff;
 const COUNTEREN_WRITABLE: u64 = 0b111; // CY, TM, IR
-const ENVCFG_WRITABLE: u64 = 1; // FIOM
+const SENVCFG_WRITABLE: u64 = 1; // FIOM
+/// `menvcfg.STCE`: enables Sstc's `stimecmp`.
+pub const MENVCFG_STCE: u64 = 1 << 63;
+const MENVCFG_WRITABLE: u64 = 1 | MENVCFG_STCE; // FIOM, STCE
 /// `satp` fields: MODE (63:60), ASID (59:44), PPN (43:0).
 const SATP_WRITABLE: u64 = 0xf << 60 | 0xffff << 44 | ((1 << 44) - 1);
 
@@ -154,6 +158,11 @@ pub struct Csrs {
     pub scause: u64,
     pub stval: u64,
     pub satp: u64,
+    /// Sstc's supervisor timer compare value.
+    pub stimecmp: u64,
+    /// The platform timer (`mtime`), which the host keeps current. Read
+    /// through the `time` CSR and compared against `stimecmp`.
+    pub time: u64,
     pub mcycle: u64,
     pub minstret: u64,
     /// Set when the current instruction wrote `mcycle`, so the written value
@@ -188,6 +197,8 @@ impl Default for Csrs {
             scause: 0,
             stval: 0,
             satp: 0,
+            stimecmp: u64::MAX,
+            time: 0,
             mcycle: 0,
             minstret: 0,
             mcycle_written: false,
@@ -202,51 +213,50 @@ pub const fn is_read_only(csr: u16) -> bool {
     (csr >> 10) & 0b11 == 0b11
 }
 
-/// Returns `true` if `csr` names a CSR this hart implements. `time` arrives
-/// with the CLINT in phase 2b.
+/// Returns `true` if `csr` names a CSR this hart implements.
 #[must_use]
 pub const fn exists(csr: u16) -> bool {
-    csr != TIME
-        && matches!(
-            csr,
-            SSTATUS
-                | SIE
-                | STVEC
-                | SCOUNTEREN
-                | SENVCFG
-                | SSCRATCH
-                | SEPC
-                | SCAUSE
-                | STVAL
-                | SIP
-                | SATP
-                | CYCLE..=HPMCOUNTER31
-                | MSTATUS
-                | MISA
-                | MEDELEG
-                | MIDELEG
-                | MIE
-                | MTVEC
-                | MCOUNTEREN
-                | MENVCFG
-                | MSCRATCH
-                | MEPC
-                | MCAUSE
-                | MTVAL
-                | MCYCLE
-                | MINSTRET
-                | MIP
-                | MCOUNTINHIBIT
-                | MHPMEVENT3..=MHPMEVENT31
-                | MHPMCOUNTER3..=MHPMCOUNTER31
-                | PMPCFG0..=PMPCFG15
-                | PMPADDR0..=PMPADDR63
-                | MVENDORID
-                | MARCHID
-                | MIMPID
-                | MHARTID
-                | MCONFIGPTR
-        )
+    matches!(
+        csr,
+        SSTATUS
+            | STIMECMP
+            | SIE
+            | STVEC
+            | SCOUNTEREN
+            | SENVCFG
+            | SSCRATCH
+            | SEPC
+            | SCAUSE
+            | STVAL
+            | SIP
+            | SATP
+            | CYCLE..=HPMCOUNTER31
+            | MSTATUS
+            | MISA
+            | MEDELEG
+            | MIDELEG
+            | MIE
+            | MTVEC
+            | MCOUNTEREN
+            | MENVCFG
+            | MSCRATCH
+            | MEPC
+            | MCAUSE
+            | MTVAL
+            | MCYCLE
+            | MINSTRET
+            | MIP
+            | MCOUNTINHIBIT
+            | MHPMEVENT3..=MHPMEVENT31
+            | MHPMCOUNTER3..=MHPMCOUNTER31
+            | PMPCFG0..=PMPCFG15
+            | PMPADDR0..=PMPADDR63
+            | MVENDORID
+            | MARCHID
+            | MIMPID
+            | MHARTID
+            | MCONFIGPTR
+    )
 }
 
 /// Decodes a 2-bit `MPP`-style field into a privilege level.
@@ -278,7 +288,23 @@ impl Csrs {
     /// The full value of `mip`.
     #[must_use]
     pub const fn mip(&self) -> u64 {
-        self.mip_sw | self.mip_hw
+        let mip = self.mip_sw | self.mip_hw;
+        if self.sstc() {
+            let stip = if self.time >= self.stimecmp {
+                1 << irq::STI
+            } else {
+                0
+            };
+            (mip & !(1 << irq::STI)) | stip
+        } else {
+            mip
+        }
+    }
+
+    /// Whether Sstc is enabled (`menvcfg.STCE`).
+    #[must_use]
+    pub const fn sstc(&self) -> bool {
+        self.menvcfg & MENVCFG_STCE != 0
     }
 
     /// Checks that `privilege` may access `csr` at all, without reading it.
@@ -287,10 +313,13 @@ impl Csrs {
     /// [`IllegalCsr`] if the CSR does not exist, needs a higher privilege, or
     /// is `satp` accessed from S-mode while `mstatus.TVM` is set.
     pub const fn check_access(&self, csr: u16, privilege: Privilege) -> Result<(), IllegalCsr> {
-        let tvm = csr == SATP
-            && privilege as u8 == Privilege::Supervisor as u8
-            && self.mstatus & mstatus::TVM != 0;
-        if (privilege as u16) < (csr >> 8) & 0b11 || !exists(csr) || tvm {
+        let supervisor = privilege as u8 == Privilege::Supervisor as u8;
+        let tvm = csr == SATP && supervisor && self.mstatus & mstatus::TVM != 0;
+        // S-mode reaches stimecmp only when M-mode enables Sstc and lets it
+        // see time (mcounteren.TM).
+        let stimecmp_blocked =
+            csr == STIMECMP && supervisor && (!self.sstc() || self.mcounteren & 0b10 == 0);
+        if (privilege as u16) < (csr >> 8) & 0b11 || !exists(csr) || tvm || stimecmp_blocked {
             Err(IllegalCsr)
         } else {
             Ok(())
@@ -317,6 +346,7 @@ impl Csrs {
                 }
                 match csr {
                     CYCLE => self.mcycle,
+                    TIME => self.time,
                     INSTRET => self.minstret,
                     _ => 0,
                 }
@@ -332,6 +362,7 @@ impl Csrs {
             STVAL => self.stval,
             SIP => self.mip() & self.mideleg,
             SATP => self.satp,
+            STIMECMP => self.stimecmp,
             MSTATUS => self.mstatus,
             MISA => MISA_VALUE,
             MEDELEG => self.medeleg,
@@ -392,7 +423,16 @@ impl Csrs {
             MEDELEG => self.medeleg = value & MEDELEG_WRITABLE,
             MIDELEG => self.mideleg = value & SUPERVISOR_INTERRUPTS,
             MIE => self.mie = value & INTERRUPTS,
-            MIP => self.mip_sw = value & MIP_WRITABLE,
+            MIP => {
+                // With Sstc, STIP follows stimecmp and is not writable.
+                let writable = if self.sstc() {
+                    MIP_WRITABLE & !(1 << irq::STI)
+                } else {
+                    MIP_WRITABLE
+                };
+                self.mip_sw = (self.mip_sw & !writable) | (value & writable);
+            }
+            STIMECMP => self.stimecmp = value,
             SIE => self.mie = (self.mie & !self.mideleg) | (value & self.mideleg & INTERRUPTS),
             SIP => {
                 // Only SSIP is writable through sip, and only when delegated.
@@ -404,8 +444,8 @@ impl Csrs {
             STVEC => self.stvec = legal_tvec(value),
             MCOUNTEREN => self.mcounteren = value & COUNTEREN_WRITABLE,
             SCOUNTEREN => self.scounteren = value & COUNTEREN_WRITABLE,
-            MENVCFG => self.menvcfg = value & ENVCFG_WRITABLE,
-            SENVCFG => self.senvcfg = value & ENVCFG_WRITABLE,
+            MENVCFG => self.menvcfg = value & MENVCFG_WRITABLE,
+            SENVCFG => self.senvcfg = value & SENVCFG_WRITABLE,
             MSCRATCH => self.mscratch = value,
             SSCRATCH => self.sscratch = value,
             // With the C extension, only bit 0 is always zero.
@@ -532,6 +572,29 @@ mod tests {
     }
 
     #[test]
+    fn time_and_sstc() {
+        let mut csrs = Csrs {
+            time: 1000,
+            ..Csrs::default()
+        };
+        assert_eq!(csrs.read(TIME, Privilege::Machine), Ok(1000));
+        assert_eq!(csrs.read(TIME, Privilege::Supervisor), Err(IllegalCsr));
+        csrs.write(MCOUNTEREN, 0b010);
+        assert_eq!(csrs.read(TIME, Privilege::Supervisor), Ok(1000));
+
+        // stimecmp needs STCE before S-mode can touch it.
+        assert_eq!(csrs.read(STIMECMP, Privilege::Supervisor), Err(IllegalCsr));
+        csrs.write(MENVCFG, MENVCFG_STCE);
+        csrs.write(STIMECMP, 2000);
+        assert_eq!(csrs.mip() & (1 << irq::STI), 0);
+        csrs.time = 2000;
+        assert_ne!(csrs.mip() & (1 << irq::STI), 0);
+        // Software cannot clear STIP while Sstc drives it.
+        csrs.write(MIP, 0);
+        assert_ne!(csrs.mip() & (1 << irq::STI), 0);
+    }
+
+    #[test]
     fn writing_one_counter_does_not_stop_the_other() {
         let mut csrs = Csrs::default();
         csrs.write(MCYCLE, 100);
@@ -560,7 +623,6 @@ mod tests {
     fn unknown_and_absent_csrs_are_illegal() {
         let csrs = Csrs::default();
         assert_eq!(csrs.read(0x744, Privilege::Machine), Err(IllegalCsr)); // mnstatus
-        assert_eq!(csrs.read(TIME, Privilege::Machine), Err(IllegalCsr));
         assert!(is_read_only(MHARTID));
         assert!(!is_read_only(MSTATUS));
     }

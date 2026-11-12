@@ -1,10 +1,9 @@
 //! The instruction trace format.
 //!
-//! Each retired instruction is printed as one line in the style of Spike's
-//! `--log-commits` output, with the aim that a trace from rvpod and a trace
-//! from Spike can be compared line by line. The match has not yet been
-//! checked against a real Spike log; that happens when lock-step comparison
-//! lands in phase 2.
+//! Each retired instruction is printed as one line in the format of Spike's
+//! `--log-commits` output, so the register-write lines of an rvpod trace
+//! and a Spike commit log can be compared line by line. Checked against
+//! Spike built from riscv-isa-sim master in November 2026.
 //!
 //! ```text
 //! core   0: 3 0x0000000080000000 (0x00000297) x5  0x0000000080000000
@@ -12,15 +11,16 @@
 //!
 //! Fields: hart, privilege level (0 = U, 1 = S, 3 = M), pc, raw instruction
 //! (four hex digits for a compressed instruction), then the destination
-//! register write if there was one. A trap prints as two lines:
+//! register write if there was one. Spike also appends memory addresses and
+//! CSR writes (`mem 0x…`, `c773_mtvec 0x…`), which rvpod does not trace yet.
+//!
+//! Traps are printed as Spike's `-l` instruction log prints them (its commit
+//! log omits them), with the `tval` line only for causes that have one:
 //!
 //! ```text
-//! core   0: exception trap_user_ecall, epc 0x0000000080000048
-//! core   0:           tval 0x0000000000000000
+//! core   0: exception trap_illegal_instruction, epc 0x00000000800000e0
+//! core   0:           tval 0x0000000074445073
 //! ```
-//!
-//! Memory and CSR writes are not traced yet; they will be added for
-//! lock-step comparison against Spike in phase 2.
 
 use core::fmt;
 
