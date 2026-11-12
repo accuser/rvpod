@@ -1,0 +1,17 @@
+#!/bin/sh
+# PID 1 for the rvpod guest, run by Alpine's busybox: mounts the
+# pseudo-filesystems and starts a shell on the console. `poweroff -f` powers
+# the machine off through the SBI.
+
+export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+export HOME=/root
+export PS1='rvpod# '
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+
+echo "rvpod: init running on Linux $(uname -r)"
+cd /root
+# A new session with the console as its controlling terminal, so ^C works.
+exec setsid -c /bin/sh
