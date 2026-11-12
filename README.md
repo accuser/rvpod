@@ -125,7 +125,7 @@ commented out until phase 8.
 The guest console is connected to the terminal, and the guest gets 512 MiB
 of RAM unless `--ram-mib` says otherwise. Each `--disk FILE` attaches a
 virtio-blk disk (`/dev/vda`, `/dev/vdb`, ...; add `,ro` for read-only), and
-a virtio-rng device always feeds the guest entropy from the host; try
+a virtio-rng device feeds the guest entropy from the host's `/dev/urandom`; try
 `mount /dev/vda /mnt`. The initramfs is Alpine's
 riscv64 minirootfs plus `python3` and its dependencies, and `/init`
 (`guest/init`) starts a busybox shell; try `cat /proc/cpuinfo`, `python3`,

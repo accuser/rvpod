@@ -16,9 +16,10 @@
 //! the guest console to the terminal. Each `--disk` attaches a file as a
 //! virtio-blk disk (`/dev/vda`, `/dev/vdb`, ... in order), read-only with
 //! `,ro`. The guest also gets a virtio-rng device fed from the host's
-//! entropy. `--exit-on` stops as soon as the console prints the given
-//! text, for automated boot tests and image builds; if the guest powers off
-//! first, the exit status is 6.
+//! `/dev/urandom` (with a warning if that cannot be opened). `--exit-on`
+//! stops as soon as the console prints the given text, for automated boot
+//! tests and image builds; if the guest powers off first, the exit status
+//! is 6.
 
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
@@ -202,12 +203,10 @@ impl Disk for FileDisk {
 struct OsEntropy(File);
 
 impl Entropy for OsEntropy {
-    fn fill(&mut self, buf: &mut [u8]) {
-        // Never hand out predictable bytes as entropy.
-        assert!(
-            self.0.read_exact(buf).is_ok(),
-            "rvpod: reading /dev/urandom failed"
-        );
+    fn fill(&mut self, buf: &mut [u8]) -> bool {
+        // A failed read hands the guest nothing rather than stopping the
+        // emulator; the guest's driver asks again later.
+        self.0.read_exact(buf).is_ok()
     }
 }
 
@@ -237,10 +236,13 @@ fn attach_devices(machine: &mut Machine, args: &Args) -> Result<(), String> {
             .add_virtio(Box::new(Block::new(Box::new(disk), *read_only, &id)))
             .map_err(|e| e.to_string())?;
     }
-    if let Ok(urandom) = File::open("/dev/urandom") {
-        machine
-            .add_virtio(Box::new(Rng::new(Box::new(OsEntropy(urandom)))))
-            .map_err(|e| e.to_string())?;
+    match File::open("/dev/urandom") {
+        Ok(urandom) => {
+            machine
+                .add_virtio(Box::new(Rng::new(Box::new(OsEntropy(urandom)))))
+                .map_err(|e| e.to_string())?;
+        }
+        Err(e) => eprintln!("rvpod: no virtio-rng device: /dev/urandom: {e}"),
     }
     Ok(())
 }
