@@ -11,7 +11,9 @@
 //!
 //! Fields: hart, privilege level (0 = U, 1 = S, 3 = M), pc, raw instruction
 //! (four hex digits for a compressed instruction), then the destination
-//! register write if there was one. Spike also appends memory addresses and
+//! register write if there was one: `xN` for an integer register, `fN` for
+//! a floating-point one (64 bits, so single-precision values show their
+//! NaN box). Spike also appends memory addresses and
 //! CSR writes (`mem 0x…`, `c773_mtvec 0x…`), which rvpod does not trace yet.
 //!
 //! Traps are printed as Spike's `-l` instruction log prints them (its commit
@@ -46,6 +48,9 @@ impl fmt::Display for Retired {
         if let Some((rd, value)) = self.rd {
             write!(f, " x{rd:<2} {value:#018x}")?;
         }
+        if let Some((fd, value)) = self.fd {
+            write!(f, " f{fd:<2} {value:#018x}")?;
+        }
         Ok(())
     }
 }
@@ -71,6 +76,7 @@ mod tests {
             raw: 0x0000_0297,
             len: 4,
             rd: Some((5, 0x8000_0000)),
+            fd: None,
         };
         assert_eq!(
             retired.to_string(),
@@ -86,6 +92,7 @@ mod tests {
             raw: 0x6785_0513,
             len: 4,
             rd: Some((10, 1)),
+            fd: None,
         };
         assert!(with_write.to_string().ends_with(" x10 0x0000000000000001"));
 
@@ -95,6 +102,7 @@ mod tests {
             raw: 0x0001,
             len: 2,
             rd: None,
+            fd: None,
         };
         assert_eq!(
             compressed.to_string(),

@@ -3,12 +3,33 @@
 use crate::bus::{Bus, Size};
 use crate::cache::DecodeCache;
 use crate::csr::{Csrs, IllegalCsr, is_read_only, mstatus};
-use crate::decode::{AluOp, AmoOp, BranchOp, CsrOp, CsrSrc, Decoded, LoadOp, Op, decode, is_32bit};
+use crate::decode::{
+    AluOp, AmoOp, BranchOp, CsrOp, CsrSrc, Decoded, FpOp, LoadOp, Op, decode, is_32bit,
+};
+use crate::fpu::{self, Double, Format, Rounding, Single};
 use crate::mmu::{self, Access, Context, SATP_MODE_SV39, Tlb};
 use crate::trace::Privilege;
 use crate::trap::{Exception, INTERRUPT, Trap, irq};
 
 const PAGE_SIZE: u64 = 4096;
+
+/// The upper half of a NaN-boxed single-precision value.
+const NAN_BOX: u64 = 0xffff_ffff_0000_0000;
+
+/// NaN-boxes a single-precision value for a 64-bit `f` register.
+const fn nan_box(single: u64) -> u64 {
+    NAN_BOX | (single & 0xffff_ffff)
+}
+
+/// Reads a single-precision value from a 64-bit `f` register. A value that
+/// is not properly NaN-boxed reads as the canonical NaN.
+const fn unbox(reg: u64) -> u64 {
+    if reg & NAN_BOX == NAN_BOX {
+        reg & 0xffff_ffff
+    } else {
+        Single::CANONICAL_NAN
+    }
+}
 
 /// Interrupts destined for the same privilege level, highest priority first.
 const INTERRUPT_PRIORITY: [u64; 6] = [irq::MEI, irq::MSI, irq::MTI, irq::SEI, irq::SSI, irq::STI];
@@ -18,6 +39,8 @@ const INTERRUPT_PRIORITY: [u64; 6] = [irq::MEI, irq::MSI, irq::MTI, irq::SEI, ir
 pub struct Hart {
     /// Integer registers. `x[0]` is always zero.
     pub x: [u64; 32],
+    /// Floating-point registers. Single-precision values are NaN-boxed.
+    pub f: [u64; 32],
     pub pc: u64,
     pub privilege: Privilege,
     pub csr: Csrs,
@@ -64,6 +87,8 @@ pub struct Retired {
     /// Destination register and the value written, if any. Writes to `x0`
     /// are not reported, matching Spike's commit log.
     pub rd: Option<(u8, u64)>,
+    /// Floating-point destination register and the value written, if any.
+    pub fd: Option<(u8, u64)>,
 }
 
 /// The result of one step: an instruction retired, or a trap was taken.
@@ -74,8 +99,12 @@ pub enum Event {
 }
 
 /// What executing an instruction did, before it is committed.
+#[derive(Clone, Copy)]
 struct Effect {
     rd: Option<(u8, u64)>,
+    fd: Option<(u8, u64)>,
+    /// Floating-point exception flags to accrue into `fflags`.
+    fflags: u8,
     next_pc: u64,
 }
 
@@ -85,6 +114,7 @@ impl Hart {
     pub fn new(pc: u64) -> Self {
         Self {
             x: [0; 32],
+            f: [0; 32],
             pc,
             privilege: Privilege::Machine,
             csr: Csrs::default(),
@@ -147,6 +177,14 @@ impl Hart {
                 if let Some((rd, value)) = effect.rd {
                     self.x[usize::from(rd)] = value;
                 }
+                if let Some((fd, value)) = effect.fd {
+                    self.f[usize::from(fd)] = value;
+                    self.csr.set_fp_dirty();
+                }
+                if effect.fflags != 0 {
+                    self.csr.fflags |= effect.fflags;
+                    self.csr.set_fp_dirty();
+                }
                 self.pc = effect.next_pc;
                 self.instret += 1;
                 self.csr.retire();
@@ -156,6 +194,7 @@ impl Hart {
                     raw,
                     len: decoded.len,
                     rd: effect.rd,
+                    fd: effect.fd,
                 }))
             }
             Err(Exception::Breakpoint) if self.ebreak_halts => {
@@ -431,13 +470,15 @@ impl Hart {
         decoded: Decoded,
     ) -> Result<Effect, Exception> {
         let next = pc.wrapping_add(u64::from(decoded.len));
-        let write = |rd: u8, value: u64| Effect {
-            rd: (rd != 0).then_some((rd, value)),
-            next_pc: next,
-        };
         let advance = Effect {
             rd: None,
+            fd: None,
+            fflags: 0,
             next_pc: next,
+        };
+        let write = |rd: u8, value: u64| Effect {
+            rd: (rd != 0).then_some((rd, value)),
+            ..advance
         };
         let illegal = Exception::IllegalInstruction { raw };
         let privilege = self.privilege;
@@ -473,12 +514,12 @@ impl Hart {
                     BranchOp::Geu => a >= b,
                 };
                 Effect {
-                    rd: None,
                     next_pc: if taken {
                         pc.wrapping_add(offset as u64)
                     } else {
                         next
                     },
+                    ..advance
                 }
             }
             Op::Load {
@@ -587,8 +628,8 @@ impl Hart {
                 }
                 self.return_to(target);
                 Effect {
-                    rd: None,
                     next_pc: self.csr.mepc,
+                    ..advance
                 }
             }
             Op::Sret => {
@@ -607,8 +648,8 @@ impl Hart {
                 }
                 self.return_to(target);
                 Effect {
-                    rd: None,
                     next_pc: self.csr.sepc,
+                    ..advance
                 }
             }
             // WFI retires at once and tells the host the hart is idle, so it
@@ -622,6 +663,75 @@ impl Hart {
                 }
                 self.waiting = true;
                 advance
+            }
+            Op::FpLoad {
+                double,
+                rd,
+                rs1,
+                offset,
+            } => {
+                if !self.csr.fp_enabled() {
+                    return Err(illegal);
+                }
+                let addr = self.reg(rs1).wrapping_add(offset as u64);
+                let size = if double { Size::Double } else { Size::Word };
+                let value = self.load(bus, addr, size, Access::Load)?;
+                Effect {
+                    fd: Some((rd, if double { value } else { nan_box(value) })),
+                    ..advance
+                }
+            }
+            Op::FpStore {
+                double,
+                rs1,
+                rs2,
+                offset,
+            } => {
+                if !self.csr.fp_enabled() {
+                    return Err(illegal);
+                }
+                // The raw register bits: FSW stores the low half whether or
+                // not the value is properly boxed.
+                let addr = self.reg(rs1).wrapping_add(offset as u64);
+                let size = if double { Size::Double } else { Size::Word };
+                self.store(bus, addr, size, self.f[usize::from(rs2)])?;
+                advance
+            }
+            Op::Fp {
+                op,
+                double,
+                rd,
+                rs1,
+                rs2,
+                rs3,
+                rm,
+            } => {
+                if !self.csr.fp_enabled() {
+                    return Err(illegal);
+                }
+                let rm = if op.rounds() {
+                    let rm = if rm == 7 { self.csr.frm } else { rm };
+                    Rounding::from_bits(rm).ok_or(illegal)?
+                } else {
+                    Rounding::NearestEven // unused
+                };
+                let operands = FpOperands {
+                    f1: self.f[usize::from(rs1)],
+                    f2: self.f[usize::from(rs2)],
+                    f3: self.f[usize::from(rs3)],
+                    x1: self.reg(rs1),
+                };
+                let (result, fflags) = if double {
+                    fp_execute::<Double>(op, operands, rm)
+                } else {
+                    fp_execute::<Single>(op, operands, rm)
+                };
+                let mut effect = Effect { fflags, ..advance };
+                match result {
+                    FpResult::Int(value) => effect.rd = (rd != 0).then_some((rd, value)),
+                    FpResult::Float(value) => effect.fd = Some((rd, value)),
+                }
+                effect
             }
             Op::Illegal => return Err(illegal),
         })
@@ -706,6 +816,95 @@ impl Hart {
                 Ok(old)
             }
         }
+    }
+}
+
+/// The register values a floating-point operation may read.
+#[derive(Clone, Copy)]
+struct FpOperands {
+    /// `f[rs1]`, `f[rs2]` and `f[rs3]`, raw (still NaN-boxed).
+    f1: u64,
+    f2: u64,
+    f3: u64,
+    /// `x[rs1]`, for moves and conversions from integers.
+    x1: u64,
+}
+
+/// Where a floating-point result goes.
+enum FpResult {
+    /// To `x[rd]`.
+    Int(u64),
+    /// To `f[rd]`, already NaN-boxed.
+    Float(u64),
+}
+
+/// The format a value in an `f` register is read and written in.
+trait RegisterFormat: Format {
+    /// The other format, the source of a `Convert`.
+    type Other: RegisterFormat;
+    fn read(reg: u64) -> u64;
+    fn write(value: u64) -> u64;
+}
+
+impl RegisterFormat for Single {
+    type Other = Double;
+    fn read(reg: u64) -> u64 {
+        unbox(reg)
+    }
+    fn write(value: u64) -> u64 {
+        nan_box(value)
+    }
+}
+
+impl RegisterFormat for Double {
+    type Other = Single;
+    fn read(reg: u64) -> u64 {
+        reg
+    }
+    fn write(value: u64) -> u64 {
+        value
+    }
+}
+
+/// Executes a floating-point operation in format `F`, returning the
+/// result and the exception flags it raised.
+fn fp_execute<F: RegisterFormat>(op: FpOp, v: FpOperands, rm: Rounding) -> (FpResult, u8) {
+    let (a, b, c) = (F::read(v.f1), F::read(v.f2), F::read(v.f3));
+    let float = |(value, flags): (u64, u8)| (FpResult::Float(F::write(value)), flags);
+    let boolean = |(value, flags): (bool, u8)| (FpResult::Int(u64::from(value)), flags);
+    match op {
+        FpOp::MulAdd => float(fpu::mul_add::<F>(a, b, c, false, false, rm)),
+        FpOp::MulSub => float(fpu::mul_add::<F>(a, b, c, false, true, rm)),
+        FpOp::NegMulSub => float(fpu::mul_add::<F>(a, b, c, true, false, rm)),
+        FpOp::NegMulAdd => float(fpu::mul_add::<F>(a, b, c, true, true, rm)),
+        FpOp::Add => float(fpu::add::<F>(a, b, rm)),
+        FpOp::Sub => float(fpu::sub::<F>(a, b, rm)),
+        FpOp::Mul => float(fpu::mul::<F>(a, b, rm)),
+        FpOp::Div => float(fpu::div::<F>(a, b, rm)),
+        FpOp::Sqrt => float(fpu::sqrt::<F>(a, rm)),
+        FpOp::SignInject(kind) => float((fpu::sign_inject::<F>(a, b, kind), 0)),
+        FpOp::Min => float(fpu::min_max::<F>(a, b, false)),
+        FpOp::Max => float(fpu::min_max::<F>(a, b, true)),
+        FpOp::Convert => float(fpu::convert::<F::Other, F>(F::Other::read(v.f1), rm)),
+        FpOp::ToInt(int) => {
+            let (value, flags) = fpu::to_int::<F>(a, int, rm);
+            (FpResult::Int(value), flags)
+        }
+        FpOp::FromInt(int) => float(fpu::from_int::<F>(v.x1, int, rm)),
+        FpOp::Eq => boolean(fpu::eq::<F>(a, b)),
+        FpOp::Lt => boolean(fpu::lt::<F>(a, b)),
+        FpOp::Le => boolean(fpu::le::<F>(a, b)),
+        FpOp::Class => (FpResult::Int(fpu::classify::<F>(a)), 0),
+        // FMV.X.W moves the low 32 bits as they are, boxed or not.
+        FpOp::MoveToInt => {
+            let raw = if F::BITS == 32 {
+                i64::from(v.f1 as i32) as u64
+            } else {
+                v.f1
+            };
+            (FpResult::Int(raw), 0)
+        }
+        FpOp::MoveFromInt => (FpResult::Float(F::write(v.x1)), 0),
     }
 }
 
@@ -845,6 +1044,117 @@ mod tests {
         );
         assert_eq!(hart.instret, 2);
         assert_eq!(hart.csr.minstret, 2);
+    }
+
+    // fadd.s f1, f2, f3 with rm = RNE, dynamic, and the reserved 5.
+    const FADD_S: u32 = 0x0031_00d3;
+    const FADD_S_DYN: u32 = 0x0031_70d3;
+    const FADD_S_RM5: u32 = 0x0031_50d3;
+    const ONE_S: u64 = 0x3f80_0000;
+
+    fn fp_hart() -> Hart {
+        let mut hart = Hart::new(0);
+        hart.csr.mstatus |= 1 << 13; // FS = Initial
+        hart
+    }
+
+    fn trap_cause(event: Event) -> u64 {
+        match event {
+            Event::Trap(t) => t.cause,
+            Event::Retired(r) => panic!("expected a trap, retired {r}"),
+        }
+    }
+
+    #[test]
+    fn fp_instructions_and_csrs_are_illegal_while_fs_is_off() {
+        let mut hart = Hart::new(0);
+        assert_eq!(
+            trap_cause(hart.step(&mut Flat::with_program(&[FADD_S])).unwrap()),
+            2
+        );
+        // csrr a0, fflags
+        let mut hart = Hart::new(0);
+        assert_eq!(
+            trap_cause(hart.step(&mut Flat::with_program(&[0x0010_2573])).unwrap()),
+            2
+        );
+        // flw f1, 64(x0)
+        let mut hart = Hart::new(0);
+        assert_eq!(
+            trap_cause(hart.step(&mut Flat::with_program(&[0x0400_2087])).unwrap()),
+            2
+        );
+    }
+
+    #[test]
+    fn fp_writes_mark_fs_dirty_and_set_sd() {
+        let mut hart = fp_hart();
+        hart.f[2] = nan_box(ONE_S);
+        hart.f[3] = nan_box(ONE_S);
+        let r = retired(hart.step(&mut Flat::with_program(&[FADD_S])).unwrap());
+        assert_eq!(r.fd, Some((1, nan_box(0x4000_0000))));
+        assert_eq!(hart.csr.mstatus & mstatus::FS, mstatus::FS_DIRTY);
+        let read = |csr| hart.csr.read(csr, Privilege::Machine).unwrap();
+        assert_ne!(read(crate::csr::addr::MSTATUS) & mstatus::SD, 0);
+        assert_ne!(read(crate::csr::addr::SSTATUS) & mstatus::SD, 0);
+        assert_eq!(hart.csr.fflags, 0);
+    }
+
+    #[test]
+    fn an_improperly_boxed_single_reads_as_the_canonical_nan() {
+        let mut hart = fp_hart();
+        hart.f[2] = ONE_S; // upper half not all ones
+        hart.f[3] = nan_box(ONE_S);
+        let r = retired(hart.step(&mut Flat::with_program(&[FADD_S])).unwrap());
+        assert_eq!(r.fd, Some((1, nan_box(Single::CANONICAL_NAN))));
+        assert_eq!(hart.csr.fflags, 0, "a quiet NaN raises nothing");
+    }
+
+    #[test]
+    fn fmv_x_w_moves_raw_bits_and_flw_boxes() {
+        // fmv.x.w a0, f1: the low half, sign-extended, boxed or not.
+        let mut hart = fp_hart();
+        hart.f[1] = 0x1234_5678_8000_0001;
+        let r = retired(hart.step(&mut Flat::with_program(&[0xe000_8553])).unwrap());
+        assert_eq!(r.rd, Some((10, 0xffff_ffff_8000_0001)));
+        // flw f1, 64(x0)
+        let mut bus = Flat::with_program(&[0x0400_2087]);
+        bus.store(64, Size::Word, ONE_S).unwrap();
+        let mut hart = fp_hart();
+        let r = retired(hart.step(&mut bus).unwrap());
+        assert_eq!(r.fd, Some((1, nan_box(ONE_S))));
+    }
+
+    #[test]
+    fn reserved_rounding_modes_are_illegal_and_flags_accrue() {
+        let mut hart = fp_hart();
+        assert_eq!(
+            trap_cause(hart.step(&mut Flat::with_program(&[FADD_S_RM5])).unwrap()),
+            2
+        );
+
+        let mut hart = fp_hart();
+        hart.csr.frm = 5;
+        assert_eq!(
+            trap_cause(hart.step(&mut Flat::with_program(&[FADD_S_DYN])).unwrap()),
+            2
+        );
+
+        // 1 + 2^-30 is inexact in single precision; rounding up (frm = RUP)
+        // gives the next value above 1.
+        let mut hart = fp_hart();
+        hart.csr.frm = 3;
+        hart.f[2] = nan_box(ONE_S);
+        hart.f[3] = nan_box(0x3080_0000); // 2^-30
+        let r = retired(hart.step(&mut Flat::with_program(&[FADD_S_DYN])).unwrap());
+        assert_eq!(r.fd, Some((1, nan_box(ONE_S + 1))));
+        assert_eq!(hart.csr.fflags, fpu::flags::NX);
+        assert_eq!(
+            hart.csr
+                .read(crate::csr::addr::FCSR, Privilege::User)
+                .unwrap(),
+            3 << 5 | 1
+        );
     }
 
     #[test]

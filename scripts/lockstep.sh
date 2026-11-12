@@ -8,6 +8,14 @@
 # Spike's boot ROM (below 0x80000000) and its memory and CSR annotations are
 # dropped, as are rvpod's trap lines, which Spike's commit log does not have.
 #
+# Known, legal differences:
+#   -v tests   Spike implements Svade: the first access to a page whose PTE
+#              has A (or D) clear raises a page fault, and the test's handler
+#              sets the bit. rvpod updates A and D in hardware, so it skips
+#              that fault and its handler. The logs agree up to that point.
+#   lrsc       Spike interleaves harts every 5,000 instructions and drops the
+#              reservation at each boundary, so an SC can fail on Spike alone.
+#
 # Environment:
 #   SPIKE      the Spike binary (default: spike on PATH)
 #   SPIKE_ISA  the ISA string for Spike (default: what rvpod implements)
@@ -23,7 +31,7 @@ if [ $# -ne 1 ]; then
 fi
 ELF=$1
 SPIKE=${SPIKE:-spike}
-SPIKE_ISA=${SPIKE_ISA:-rv64imac_zicsr_zifencei_zicntr}
+SPIKE_ISA=${SPIKE_ISA:-rv64imafdc_zicsr_zifencei_zicntr}
 MAX_STEPS=${MAX_STEPS:-5000000}
 SPIKE_TIMEOUT=${SPIKE_TIMEOUT:-60}
 if ! command -v "$SPIKE" > /dev/null; then
@@ -34,11 +42,15 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
-# Keep "P PC (RAW)" and, if present, "xN VALUE".
+# Keep "P PC (RAW)" and, if present, the register write "xN VALUE" or
+# "fN VALUE".
 normalise() {
   awk '$1 == "core" && $3 ~ /^[0-3]$/ && $4 >= "0x0000000080000000" {
          line = $3 " " $4 " " $5
-         if ($6 ~ /^x[0-9]+$/) line = line " " $6 " " $7
+         # Spike may list CSR writes (c1_fflags ...) and memory accesses
+         # around the register write; keep only the register write.
+         for (i = 6; i < NF; i++)
+           if ($i ~ /^[xf][0-9]+$/) { line = line " " $i " " $(i + 1); break }
          print line
        }'
 }

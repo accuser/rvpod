@@ -39,9 +39,11 @@ const MEDELEG: u64 = 1 << 0
     | 1 << 13
     | 1 << 15;
 
-/// The `ISA` the device tree advertises: what the hart implements, minus F
-/// and D until phase 3.
-const ISA_EXTENSIONS: [&str; 8] = ["i", "m", "a", "c", "zicsr", "zifencei", "zicntr", "sstc"];
+/// The ISA extensions the device tree advertises: everything the hart
+/// implements.
+const ISA_EXTENSIONS: [&str; 10] = [
+    "i", "m", "a", "f", "d", "c", "zicsr", "zifencei", "zicntr", "sstc",
+];
 
 const PHANDLE_CPU_INTC: u32 = 1;
 const PHANDLE_PLIC: u32 = 2;
@@ -181,7 +183,7 @@ impl Machine {
         fdt.prop_u32("reg", 0);
         fdt.prop_str("status", "okay");
         fdt.prop_str("compatible", "riscv");
-        fdt.prop_str("riscv,isa", "rv64imac_zicsr_zifencei_zicntr_sstc");
+        fdt.prop_str("riscv,isa", "rv64imafdc_zicsr_zifencei_zicntr_sstc");
         fdt.prop_str("riscv,isa-base", "rv64i");
         fdt.prop_strs("riscv,isa-extensions", &ISA_EXTENSIONS);
         fdt.prop_str("mmu-type", "riscv,sv39");

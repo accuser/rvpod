@@ -6,8 +6,9 @@
 //! trap CSRs, trap delegation, `satp` (Bare and Sv39), the counters
 //! (`cycle`, `instret`) with `mcounteren`/`scounteren`, `menvcfg`/`senvcfg`,
 //! `time` (driven by the host from the platform timer), Sstc's `stimecmp`,
-//! and PMP registers that read as zero (no PMP entries). Any other address
-//! is illegal.
+//! PMP registers that read as zero (no PMP entries), and the floating-point
+//! CSRs (`fflags`, `frm`, `fcsr`) behind `mstatus.FS`. Any other address is
+//! illegal.
 
 use crate::mmu::{SATP_MODE_BARE, SATP_MODE_SV39};
 use crate::trace::Privilege;
@@ -15,6 +16,10 @@ use crate::trap::irq;
 
 /// CSR addresses.
 pub mod addr {
+    pub const FFLAGS: u16 = 0x001;
+    pub const FRM: u16 = 0x002;
+    pub const FCSR: u16 = 0x003;
+
     pub const SSTATUS: u16 = 0x100;
     pub const SIE: u16 = 0x104;
     pub const STVEC: u16 = 0x105;
@@ -76,6 +81,10 @@ pub mod mstatus {
     pub const SPP: u64 = 1 << 8;
     pub const MPP_SHIFT: u32 = 11;
     pub const MPP: u64 = 0b11 << MPP_SHIFT;
+    /// The floating-point unit's state: Off, Initial, Clean or Dirty.
+    pub const FS: u64 = 0b11 << 13;
+    /// FS = Dirty.
+    pub const FS_DIRTY: u64 = FS;
     pub const MPRV: u64 = 1 << 17;
     pub const SUM: u64 = 1 << 18;
     pub const MXR: u64 = 1 << 19;
@@ -86,10 +95,13 @@ pub mod mstatus {
     pub const UXL_64: u64 = 2 << 32;
     /// `SXL` = 2 (64-bit), read-only.
     pub const SXL_64: u64 = 2 << 34;
+    /// State Dirty: set when FS is Dirty. Read-only; computed on read.
+    pub const SD: u64 = 1 << 63;
 }
 
-/// `misa`: RV64 with A, C, I, M, S and U.
-pub const MISA_VALUE: u64 = 2 << 62 | 1 << 0 | 1 << 2 | 1 << 8 | 1 << 12 | 1 << 18 | 1 << 20;
+/// `misa`: RV64 with A, C, D, F, I, M, S and U.
+pub const MISA_VALUE: u64 =
+    2 << 62 | 1 << 0 | 1 << 2 | 1 << 3 | 1 << 5 | 1 << 8 | 1 << 12 | 1 << 18 | 1 << 20;
 
 const MSTATUS_WRITABLE: u64 = mstatus::SIE
     | mstatus::MIE
@@ -97,6 +109,7 @@ const MSTATUS_WRITABLE: u64 = mstatus::SIE
     | mstatus::MPIE
     | mstatus::SPP
     | mstatus::MPP
+    | mstatus::FS
     | mstatus::MPRV
     | mstatus::SUM
     | mstatus::MXR
@@ -104,10 +117,20 @@ const MSTATUS_WRITABLE: u64 = mstatus::SIE
     | mstatus::TW
     | mstatus::TSR;
 /// The `mstatus` bits visible through `sstatus`.
-const SSTATUS_VISIBLE: u64 =
-    mstatus::SIE | mstatus::SPIE | mstatus::SPP | mstatus::SUM | mstatus::MXR | mstatus::UXL_64;
+const SSTATUS_VISIBLE: u64 = mstatus::SIE
+    | mstatus::SPIE
+    | mstatus::SPP
+    | mstatus::FS
+    | mstatus::SUM
+    | mstatus::MXR
+    | mstatus::UXL_64
+    | mstatus::SD;
 const SSTATUS_WRITABLE: u64 =
-    mstatus::SIE | mstatus::SPIE | mstatus::SPP | mstatus::SUM | mstatus::MXR;
+    mstatus::SIE | mstatus::SPIE | mstatus::SPP | mstatus::FS | mstatus::SUM | mstatus::MXR;
+/// `fflags`: NX, UF, OF, DZ, NV.
+const FFLAGS_MASK: u8 = 0x1f;
+/// `frm`: a 3-bit rounding mode.
+const FRM_MASK: u8 = 0x7;
 
 /// Interrupt enable/pending bits that exist: SSI, MSI, STI, MTI, SEI, MEI.
 const INTERRUPTS: u64 =
@@ -165,6 +188,11 @@ pub struct Csrs {
     pub time: u64,
     pub mcycle: u64,
     pub minstret: u64,
+    /// Accrued floating-point exception flags.
+    pub fflags: u8,
+    /// The dynamic rounding mode. Values 5 to 7 are reserved; an
+    /// instruction that uses one is illegal.
+    pub frm: u8,
     /// Set when the current instruction wrote `mcycle`, so the written value
     /// is not then incremented. Each counter has its own flag: writing one
     /// does not stop the other counting.
@@ -199,6 +227,8 @@ impl Default for Csrs {
             satp: 0,
             stimecmp: u64::MAX,
             time: 0,
+            fflags: 0,
+            frm: 0,
             mcycle: 0,
             minstret: 0,
             mcycle_written: false,
@@ -218,7 +248,10 @@ pub const fn is_read_only(csr: u16) -> bool {
 pub const fn exists(csr: u16) -> bool {
     matches!(
         csr,
-        SSTATUS
+        FFLAGS
+            | FRM
+            | FCSR
+            | SSTATUS
             | STIMECMP
             | SIE
             | STVEC
@@ -301,6 +334,26 @@ impl Csrs {
         }
     }
 
+    /// Whether the floating-point unit is enabled (`mstatus.FS` is not Off).
+    #[must_use]
+    pub const fn fp_enabled(&self) -> bool {
+        self.mstatus & mstatus::FS != 0
+    }
+
+    /// Marks the floating-point state Dirty, as any change to it must.
+    pub fn set_fp_dirty(&mut self) {
+        self.mstatus |= mstatus::FS_DIRTY;
+    }
+
+    /// `mstatus` as software reads it, with SD derived from FS.
+    const fn mstatus_view(&self) -> u64 {
+        if self.mstatus & mstatus::FS == mstatus::FS_DIRTY {
+            self.mstatus | mstatus::SD
+        } else {
+            self.mstatus
+        }
+    }
+
     /// Whether Sstc is enabled (`menvcfg.STCE`).
     #[must_use]
     pub const fn sstc(&self) -> bool {
@@ -311,7 +364,8 @@ impl Csrs {
     ///
     /// # Errors
     /// [`IllegalCsr`] if the CSR does not exist, needs a higher privilege, or
-    /// is `satp` accessed from S-mode while `mstatus.TVM` is set.
+    /// is `satp` accessed from S-mode while `mstatus.TVM` is set, or a
+    /// floating-point CSR while `mstatus.FS` is Off.
     pub const fn check_access(&self, csr: u16, privilege: Privilege) -> Result<(), IllegalCsr> {
         let supervisor = privilege as u8 == Privilege::Supervisor as u8;
         let tvm = csr == SATP && supervisor && self.mstatus & mstatus::TVM != 0;
@@ -319,7 +373,13 @@ impl Csrs {
         // see time (mcounteren.TM).
         let stimecmp_blocked =
             csr == STIMECMP && supervisor && (!self.sstc() || self.mcounteren & 0b10 == 0);
-        if (privilege as u16) < (csr >> 8) & 0b11 || !exists(csr) || tvm || stimecmp_blocked {
+        let fp_off = matches!(csr, FFLAGS | FRM | FCSR) && !self.fp_enabled();
+        if (privilege as u16) < (csr >> 8) & 0b11
+            || !exists(csr)
+            || tvm
+            || stimecmp_blocked
+            || fp_off
+        {
             Err(IllegalCsr)
         } else {
             Ok(())
@@ -351,7 +411,10 @@ impl Csrs {
                     _ => 0,
                 }
             }
-            SSTATUS => self.mstatus & SSTATUS_VISIBLE,
+            FFLAGS => u64::from(self.fflags),
+            FRM => u64::from(self.frm),
+            FCSR => u64::from(self.frm << 5 | self.fflags),
+            SSTATUS => self.mstatus_view() & SSTATUS_VISIBLE,
             SIE => self.mie & self.mideleg,
             STVEC => self.stvec,
             SCOUNTEREN => self.scounteren,
@@ -363,7 +426,7 @@ impl Csrs {
             SIP => self.mip() & self.mideleg,
             SATP => self.satp,
             STIMECMP => self.stimecmp,
-            MSTATUS => self.mstatus,
+            MSTATUS => self.mstatus_view(),
             MISA => MISA_VALUE,
             MEDELEG => self.medeleg,
             MIDELEG => self.mideleg,
@@ -410,6 +473,17 @@ impl Csrs {
             }
             SSTATUS => {
                 self.mstatus = (self.mstatus & !SSTATUS_WRITABLE) | (value & SSTATUS_WRITABLE);
+            }
+            FFLAGS | FRM | FCSR => {
+                match csr {
+                    FFLAGS => self.fflags = value as u8 & FFLAGS_MASK,
+                    FRM => self.frm = value as u8 & FRM_MASK,
+                    _ => {
+                        self.fflags = value as u8 & FFLAGS_MASK;
+                        self.frm = (value >> 5) as u8 & FRM_MASK;
+                    }
+                }
+                self.set_fp_dirty();
             }
             SATP => {
                 let mode = value >> 60;
@@ -608,7 +682,8 @@ mod tests {
 
     #[test]
     fn exists_matches_read() {
-        let csrs = Csrs::default();
+        let mut csrs = Csrs::default();
+        csrs.mstatus |= mstatus::FS; // so the floating-point CSRs are reachable
         for csr in 0..=0xfff {
             assert_eq!(
                 exists(csr),

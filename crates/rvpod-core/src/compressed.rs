@@ -65,7 +65,19 @@ fn quadrant0(c: u32, funct3: u32) -> Op {
             rs2: rd_p,
             offset: off_d,
         },
-        // 001 C.FLD, 101 C.FSD (phase 3); 100 reserved.
+        0b001 => Op::FpLoad {
+            double: true,
+            rd: rd_p,
+            rs1: rs1_p,
+            offset: off_d,
+        },
+        0b101 => Op::FpStore {
+            double: true,
+            rs1: rs1_p,
+            rs2: rd_p,
+            offset: off_d,
+        },
+        // 100 is reserved.
         _ => Op::Illegal,
     }
 }
@@ -235,6 +247,13 @@ fn quadrant2(c: u32, funct3: u32) -> Op {
             SP,
             i64::from(bits(c, 12, 12) << 5 | bits(c, 6, 5) << 3 | bits(c, 4, 2) << 6),
         ),
+        // C.FLDSP: as C.LDSP, but f0 is a valid destination.
+        0b001 => Op::FpLoad {
+            double: true,
+            rd,
+            rs1: SP,
+            offset: i64::from(bits(c, 12, 12) << 5 | bits(c, 6, 5) << 3 | bits(c, 4, 2) << 6),
+        },
         0b100 => match (bits(c, 12, 12), rd, rs2) {
             (0, 0, 0) => Op::Illegal,
             (0, rs1, 0) => Op::Jalr {
@@ -275,7 +294,14 @@ fn quadrant2(c: u32, funct3: u32) -> Op {
             rs2,
             offset: i64::from(bits(c, 12, 10) << 3 | bits(c, 9, 7) << 6),
         },
-        // 001 C.FLDSP, 101 C.FSDSP (phase 3); C.LWSP/C.LDSP with rd = 0 reserved.
+        // C.FSDSP: as C.SDSP.
+        0b101 => Op::FpStore {
+            double: true,
+            rs1: SP,
+            rs2,
+            offset: i64::from(bits(c, 12, 10) << 3 | bits(c, 9, 7) << 6),
+        },
+        // C.LWSP/C.LDSP with rd = 0 are reserved.
         _ => Op::Illegal,
     }
 }
@@ -486,11 +512,53 @@ mod tests {
     }
 
     #[test]
-    fn reserved_and_floating_point_forms_are_illegal() {
+    fn double_precision_loads_and_stores() {
+        // c.fld fs0, 8(a0) and c.fsd fs0, 8(a0)
+        assert_eq!(
+            expand(0x2500),
+            Op::FpLoad {
+                double: true,
+                rd: 8,
+                rs1: 10,
+                offset: 8
+            }
+        );
+        assert_eq!(
+            expand(0xa500),
+            Op::FpStore {
+                double: true,
+                rs1: 10,
+                rs2: 8,
+                offset: 8
+            }
+        );
+        // c.fldsp f0, 0(sp) is legal, unlike c.ldsp x0.
+        assert_eq!(
+            expand(0x2002),
+            Op::FpLoad {
+                double: true,
+                rd: 0,
+                rs1: SP,
+                offset: 0
+            }
+        );
+        // c.fsdsp fa0, 16(sp)
+        assert_eq!(
+            expand(0xa82a),
+            Op::FpStore {
+                double: true,
+                rs1: SP,
+                rs2: 10,
+                offset: 16
+            }
+        );
+    }
+
+    #[test]
+    fn reserved_forms_are_illegal() {
         assert_eq!(expand(0x0000), Op::Illegal); // all zeros
         assert_eq!(expand(0x0001 | 0x2000), Op::Illegal); // c.addiw x0
         assert_eq!(expand(0x6101), Op::Illegal); // c.addi16sp 0
-        assert_eq!(expand(0x2008), Op::Illegal); // c.fld (phase 3)
         assert_eq!(expand(0x8002), Op::Illegal); // c.jr x0
     }
 }
