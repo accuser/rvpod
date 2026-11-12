@@ -8,8 +8,8 @@ containers with `crun` — entirely client-side.
 > S and U mode with interrupts and Sv39, on a board with a CLINT, PLIC,
 > 16550 UART and virtio-mmio block and entropy devices; the SBI is served
 > from Rust. F and D are computed in software and pass Berkeley TestFloat. A
-> Linux 6.18 kernel boots natively to an Alpine busybox shell, runs
-> `python3`, and mounts ext4 disks. Next: booting Alpine from disk.
+> Linux 6.18 kernel boots Alpine 3.24 natively from an ext4 root disk, with
+> `python3` and a working `apk` database. Next: the guest agent.
 
 ## Roadmap
 
@@ -97,12 +97,30 @@ CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime run --dir=$PWD::$PWD" \
 
 ```sh
 # Debian or Ubuntu
-sudo apt-get install gcc-riscv64-linux-gnu bc flex bison libelf-dev cpio e2fsprogs
+sudo apt-get install gcc-riscv64-linux-gnu bc flex bison libelf-dev cpio e2fsprogs fakeroot
 
 bash scripts/build-linux.sh     # kernel Image, initramfs and a test disk in target/linux/
 cargo run --release -p rvpod-cli -- linux target/linux/Image \
   --initrd target/linux/initramfs.cpio --disk target/linux/test-disk.ext4
 ```
+
+To boot Alpine from a root disk instead of the initramfs, build the disk
+(after the kernel, and with a release build of rvpod) and pass it as
+`/dev/vda`:
+
+```sh
+cargo build --release -p rvpod-cli
+bash scripts/build-rootfs.sh    # target/linux/rootfs.ext4, about a minute
+cargo run --release -p rvpod-cli -- linux target/linux/Image \
+  --disk target/linux/rootfs.ext4 \
+  --append "console=ttyS0 root=/dev/vda rw init=/sbin/rvpod-init"
+```
+
+`build-rootfs.sh` lays out the verified minirootfs on the host, stages the
+pinned packages, and then boots the image once in rvpod so that Alpine's own
+`apk` installs them: their install scripts run and `apk info` knows about
+them. The guest has no network yet, so the image's apk repositories are
+commented out until phase 8.
 
 The guest console is connected to the terminal, and the guest gets 512 MiB
 of RAM unless `--ram-mib` says otherwise. Each `--disk FILE` attaches a
@@ -118,7 +136,7 @@ signatures (its release GPG key, then the repository's RSA keys) before
 pinning it. The boot test drives the same guest:
 
 ```sh
-cargo test --release -p rvpod-machine --test linux_boot -- --nocapture
+cargo test --release -p rvpod-machine --test linux_boot -- --nocapture --test-threads 1
 ```
 
 ### Comparing against Spike

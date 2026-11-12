@@ -1,20 +1,26 @@
-//! Boots the Linux guest (Alpine's busybox and python3) and talks to its
-//! shell, with a virtio-blk disk and a virtio-rng entropy source attached.
+//! Boots the Linux guest and talks to its shell, twice:
 //!
-//! Build the guest first with `scripts/build-linux.sh`, which writes
-//! `target/linux/Image`, `target/linux/initramfs.cpio` and
-//! `target/linux/test-disk.ext4`. If they are
-//! missing the test prints a note and passes, so `cargo test` works without
-//! a RISC-V toolchain, unless `RVPOD_REQUIRE_LINUX` is set (as CI sets it),
-//! in which case a missing guest fails the test.
+//! - from the initramfs (Alpine's busybox and python3), with a scratch
+//!   virtio-blk disk and a virtio-rng entropy source attached;
+//! - from the Alpine root disk, with no initramfs, checking that apk's
+//!   database is real and works offline.
+//!
+//! Build the guest first with `scripts/build-linux.sh` (the kernel, the
+//! initramfs and `test-disk.ext4`) and `scripts/build-rootfs.sh`
+//! (`rootfs.ext4`), all in `target/linux/`. If a test's files are missing it
+//! prints a note and passes, so `cargo test` works without a RISC-V
+//! toolchain, unless `RVPOD_REQUIRE_LINUX` is set (as CI sets it), in which
+//! case a missing guest fails the test.
 //!
 //! Every wait has a wall-clock deadline as well as an instruction budget,
 //! so a guest that stalls or idles forever fails the test instead of
 //! hanging it.
 //!
-//! The test runs the release-mode emulator's worth of instructions, so run
-//! it with `--release` (`cargo test --release -p rvpod-machine --test
-//! linux_boot -- --nocapture`); in debug builds it is slow but still passes.
+//! The tests run the release-mode emulator's worth of instructions, so run
+//! them with `--release` (`cargo test --release -p rvpod-machine --test
+//! linux_boot -- --nocapture --test-threads 1`); in debug builds they are
+//! slow but still pass. One thread keeps two 512 MiB guests (plus their
+//! disks) from competing for a small machine against wall-clock limits.
 
 use std::fs;
 use std::path::PathBuf;
@@ -56,14 +62,73 @@ impl Entropy for Counter {
     }
 }
 
+/// Reads the named files from the guest directory, or returns `None` (and
+/// the caller skips) if any is missing and CI has not required them.
+fn guest_files<const N: usize>(names: [&str; N]) -> Option<[Vec<u8>; N]> {
+    let dir = guest_dir();
+    let files: Result<Vec<_>, _> = names.iter().map(|n| fs::read(dir.join(n))).collect();
+    if let Ok(files) = files {
+        return files.try_into().ok();
+    }
+    assert!(
+        std::env::var_os("RVPOD_REQUIRE_LINUX").is_none(),
+        "RVPOD_REQUIRE_LINUX is set but {names:?} are not all in {}",
+        dir.display()
+    );
+    eprintln!(
+        "skipping: {names:?} are not all in {} (see the module documentation)",
+        dir.display()
+    );
+    None
+}
+
+/// A machine with `disk` as `/dev/vda` and a virtio-rng device, booted
+/// into `kernel`.
+fn boot(kernel: &[u8], initrd: Option<&[u8]>, disk: Vec<u8>, cmdline: &str) -> Machine {
+    let mut machine = Machine::new(RAM_SIZE);
+    machine
+        .add_virtio(Box::new(Block::new(
+            Box::new(MemoryDisk(disk)),
+            false,
+            "test",
+        )))
+        .unwrap();
+    machine
+        .add_virtio(Box::new(Rng::new(Box::new(Counter(1)))))
+        .unwrap();
+    machine
+        .boot_linux(&LinuxImage {
+            kernel,
+            initrd,
+            cmdline,
+        })
+        .expect("guest images load");
+    machine
+}
+
+/// Types `poweroff -f` and waits for the guest to shut the machine down.
+fn power_off(machine: &mut Machine) {
+    machine.console_input(b"poweroff -f\n");
+    let deadline = Instant::now() + WAIT_LIMIT;
+    let outcome = loop {
+        assert!(Instant::now() < deadline, "no shutdown after poweroff");
+        match machine.run(SLICE, |_| {}) {
+            Outcome::StepLimit | Outcome::Idle => {}
+            other => break other,
+        }
+    };
+    print!("{}", String::from_utf8_lossy(&machine.console_output()));
+    assert_eq!(outcome, Outcome::Reset(Reset::Shutdown));
+}
+
 /// Runs until the console has printed `text` since the last call, or fails.
-fn run_until(machine: &mut Machine, console: &mut String, text: &str) {
+/// Returns everything printed up to and including `text`.
+fn run_until(machine: &mut Machine, console: &mut String, text: &str) -> String {
     let start = machine.hart.instret;
     let deadline = Instant::now() + WAIT_LIMIT;
     loop {
         if let Some(at) = console.find(text) {
-            console.drain(..at + text.len());
-            return;
+            return console.drain(..at + text.len()).collect();
         }
         assert!(
             machine.hart.instret - start < STEP_BUDGET && Instant::now() < deadline,
@@ -83,42 +148,11 @@ fn run_until(machine: &mut Machine, console: &mut String, text: &str) {
 
 #[test]
 fn boots_to_a_shell_and_powers_off() {
-    let dir = guest_dir();
-    let (Ok(kernel), Ok(initrd), Ok(disk)) = (
-        fs::read(dir.join("Image")),
-        fs::read(dir.join("initramfs.cpio")),
-        fs::read(dir.join("test-disk.ext4")),
-    ) else {
-        assert!(
-            std::env::var_os("RVPOD_REQUIRE_LINUX").is_none(),
-            "RVPOD_REQUIRE_LINUX is set but there is no guest in {}",
-            dir.display()
-        );
-        eprintln!(
-            "skipping: no guest in {} (run scripts/build-linux.sh)",
-            dir.display()
-        );
+    let Some([kernel, initrd, disk]) = guest_files(["Image", "initramfs.cpio", "test-disk.ext4"])
+    else {
         return;
     };
-
-    let mut machine = Machine::new(RAM_SIZE);
-    machine
-        .add_virtio(Box::new(Block::new(
-            Box::new(MemoryDisk(disk)),
-            false,
-            "test",
-        )))
-        .unwrap();
-    machine
-        .add_virtio(Box::new(Rng::new(Box::new(Counter(1)))))
-        .unwrap();
-    machine
-        .boot_linux(&LinuxImage {
-            kernel: &kernel,
-            initrd: Some(&initrd),
-            cmdline: "console=ttyS0 earlycon=sbi",
-        })
-        .expect("guest images load");
+    let mut machine = boot(&kernel, Some(&initrd), disk, "console=ttyS0 earlycon=sbi");
 
     let mut console = String::new();
     run_until(&mut machine, &mut console, "rvpod: init running on Linux");
@@ -157,15 +191,50 @@ fn boots_to_a_shell_and_powers_off() {
     run_until(&mut machine, &mut console, "\nwritten");
     run_until(&mut machine, &mut console, PROMPT);
 
-    machine.console_input(b"poweroff -f\n");
-    let deadline = Instant::now() + WAIT_LIMIT;
-    let outcome = loop {
-        assert!(Instant::now() < deadline, "no shutdown after poweroff");
-        match machine.run(SLICE, |_| {}) {
-            Outcome::StepLimit | Outcome::Idle => {}
-            other => break other,
-        }
+    power_off(&mut machine);
+}
+
+#[test]
+fn boots_alpine_from_disk_with_apk_offline() {
+    let Some([kernel, rootfs]) = guest_files(["Image", "rootfs.ext4"]) else {
+        return;
     };
-    print!("{}", String::from_utf8_lossy(&machine.console_output()));
-    assert_eq!(outcome, Outcome::Reset(Reset::Shutdown));
+    let mut machine = boot(
+        &kernel,
+        None,
+        rootfs,
+        "console=ttyS0 root=/dev/vda rw init=/sbin/rvpod-init",
+    );
+
+    let mut console = String::new();
+    run_until(&mut machine, &mut console, "Mounted root (ext4 filesystem)");
+    run_until(&mut machine, &mut console, "rvpod: init running on Linux");
+    run_until(&mut machine, &mut console, PROMPT);
+
+    machine.console_input(b"cat /etc/alpine-release\n");
+    run_until(&mut machine, &mut console, "\n3.24.");
+    run_until(&mut machine, &mut console, PROMPT);
+
+    // apk's database lists what provisioning installed, with no network
+    // and nothing to warn about.
+    machine.console_input(b"apk info -e python3 sqlite-libs && echo count $(apk info | wc -l)\n");
+    let head = run_until(&mut machine, &mut console, "\npython3");
+    let answer = head + &run_until(&mut machine, &mut console, PROMPT);
+    assert!(answer.contains("sqlite-libs"), "{answer}");
+    assert!(!answer.contains("WARNING"), "apk warned:{answer}");
+    // The minirootfs's 16 packages plus the 15 provisioning installed.
+    let count: usize = answer
+        .split("\ncount ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no package count in:{answer}"));
+    assert!(count >= 31, "only {count} packages installed:{answer}");
+
+    machine
+        .console_input(b"python3 -c 'import sqlite3; print(\"sqlite\", sqlite3.sqlite_version)'\n");
+    run_until(&mut machine, &mut console, "\nsqlite 3.");
+    run_until(&mut machine, &mut console, PROMPT);
+
+    power_off(&mut machine);
 }
