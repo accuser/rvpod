@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  lint:
+    name: Format and Clippy
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets
+      - run: cargo clippy --workspace --all-targets --target wasm32-wasip1
+
+  test:
+    name: Test (native and wasm32-wasip1)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install RISC-V cross-compiler
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q gcc-riscv64-unknown-elf picolibc-riscv64-unknown-elf
+      - name: Cache riscv-tests binaries
+        id: riscv-tests
+        uses: actions/cache@v4
+        with:
+          path: target/riscv-tests
+          key: riscv-tests-${{ runner.os }}-${{ hashFiles('scripts/build-riscv-tests.sh') }}
+      - name: Build riscv-tests
+        if: steps.riscv-tests.outputs.cache-hit != 'true'
+        run: bash scripts/build-riscv-tests.sh
+
+      - name: Test (native)
+        run: cargo test --workspace
+      - name: Conformance summary (native)
+        run: cargo test -p rvpod-machine --test riscv_tests -- --nocapture
+
+      - uses: bytecodealliance/actions/wasmtime/setup@v1
+      - name: Test (wasm32-wasip1 under Wasmtime)
+        env:
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime run --dir=${{ github.workspace }}::${{ github.workspace }}
+        run: cargo test --workspace --target wasm32-wasip1 -- --nocapture

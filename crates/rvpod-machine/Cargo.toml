@@ -1,0 +1,17 @@
+[package]
+name = "rvpod-machine"
+description = "The rvpod board: RAM, memory map, devices, boot and snapshots"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+rvpod-core.workspace = true
+rvpod-devices.workspace = true
+rvpod-sbi.workspace = true
+
+[lints]
+workspace = true

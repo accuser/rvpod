@@ -1,0 +1,8 @@
+# riscv-tests that must pass, one binary name per line.
+#
+# The harness fails if any test listed here fails, and prints any test that
+# passes but is missing from this list. Add tests as they start passing; the
+# list should only grow.
+#
+# Phase 0: none yet. Even rv64ui-p-simple needs CSR access, AUIPC, JAL,
+# stores and MRET before it can report a result.

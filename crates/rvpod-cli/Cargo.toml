@@ -1,0 +1,20 @@
+[package]
+name = "rvpod-cli"
+description = "Native runner for rvpod: console, tracing, conformance tests and snapshots"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "rvpod"
+path = "src/main.rs"
+
+[dependencies]
+rvpod-core.workspace = true
+rvpod-machine.workspace = true
+
+[lints]
+workspace = true

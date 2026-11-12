@@ -1,0 +1,12 @@
+[package]
+name = "rvpod-core"
+description = "RISC-V hart: decoder, interpreter, CSRs, traps and MMU"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

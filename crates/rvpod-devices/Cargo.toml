@@ -1,0 +1,15 @@
+[package]
+name = "rvpod-devices"
+description = "Platform devices: CLINT, PLIC, 16550 UART and virtio-mmio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+rvpod-core.workspace = true
+
+[lints]
+workspace = true

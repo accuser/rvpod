@@ -1,0 +1,86 @@
+//! The instruction trace format.
+//!
+//! Each retired instruction is printed as one line in the style of Spike's
+//! `--log-commits` output, so a trace from rvpod and a trace from Spike can
+//! be compared line by line:
+//!
+//! ```text
+//! core   0: 3 0x0000000080000000 (0x00000297) x5  0x0000000080000000
+//! ```
+//!
+//! Fields: hart, privilege level (0 = U, 1 = S, 3 = M), pc, raw instruction
+//! (four hex digits for a compressed instruction), then the destination
+//! register write if there was one. Memory writes and CSR writes will be
+//! added when those instructions exist.
+
+use core::fmt;
+
+use crate::hart::Retired;
+
+/// RISC-V privilege levels, numbered as in the specification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Privilege {
+    User = 0,
+    Supervisor = 1,
+    Machine = 3,
+}
+
+impl fmt::Display for Retired {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "core   0: {} {:#018x} ", self.privilege as u8, self.pc)?;
+        if self.len == 2 {
+            write!(f, "({:#06x})", self.raw)?;
+        } else {
+            write!(f, "({:#010x})", self.raw)?;
+        }
+        if let Some((rd, value)) = self.rd {
+            write!(f, " x{rd:<2} {value:#018x}")?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_like_spike_commit_log() {
+        let retired = Retired {
+            privilege: Privilege::Machine,
+            pc: 0x8000_0000,
+            raw: 0x0000_0297,
+            len: 4,
+            rd: Some((5, 0x8000_0000)),
+        };
+        assert_eq!(
+            retired.to_string(),
+            "core   0: 3 0x0000000080000000 (0x00000297) x5  0x0000000080000000"
+        );
+    }
+
+    #[test]
+    fn two_digit_registers_and_no_write() {
+        let with_write = Retired {
+            privilege: Privilege::Machine,
+            pc: 0x10,
+            raw: 0x6785_0513,
+            len: 4,
+            rd: Some((10, 1)),
+        };
+        assert!(with_write.to_string().ends_with(" x10 0x0000000000000001"));
+
+        let compressed = Retired {
+            privilege: Privilege::Supervisor,
+            pc: 0x10,
+            raw: 0x0001,
+            len: 2,
+            rd: None,
+        };
+        assert_eq!(
+            compressed.to_string(),
+            "core   0: 1 0x0000000000000010 (0x0001)"
+        );
+    }
+}
