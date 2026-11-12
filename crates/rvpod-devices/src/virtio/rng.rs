@@ -8,12 +8,14 @@
 use alloc::boxed::Box;
 use alloc::vec;
 
-use super::{Chain, VirtioDevice};
+use super::{BadQueue, Chain, VirtioDevice};
 
 /// A source of random bytes.
 pub trait Entropy {
-    /// Fills `buf` with random bytes.
-    fn fill(&mut self, buf: &mut [u8]);
+    /// Fills `buf` with random bytes, returning `false` (and the device
+    /// hands out nothing) if the source failed: predictable bytes must
+    /// never pass for entropy.
+    fn fill(&mut self, buf: &mut [u8]) -> bool;
 }
 
 /// A virtio-rng device.
@@ -59,10 +61,13 @@ impl VirtioDevice for Rng {
         0 // no configuration space
     }
 
-    fn process(&mut self, _queue: usize, chain: &mut Chain<'_>) -> u32 {
-        let mut bytes = vec![0u8; chain.writable_len().min(MAX_REQUEST)];
-        self.source.fill(&mut bytes);
-        chain.write_all(&bytes).unwrap_or(0)
+    fn process(&mut self, _queue: usize, chain: &mut Chain<'_>) -> Result<u32, BadQueue> {
+        let len = chain.writable_len().min(MAX_REQUEST as u64) as usize;
+        let mut bytes = vec![0u8; len];
+        if !self.source.fill(&mut bytes) {
+            return Ok(0); // the driver sees no data and asks again later
+        }
+        chain.write_all(&bytes)
     }
 }
 
@@ -76,11 +81,12 @@ mod tests {
     struct Counter(u8);
 
     impl Entropy for Counter {
-        fn fill(&mut self, buf: &mut [u8]) {
+        fn fill(&mut self, buf: &mut [u8]) -> bool {
             for b in buf {
                 self.0 = self.0.wrapping_add(1);
                 *b = self.0;
             }
+            true
         }
     }
 

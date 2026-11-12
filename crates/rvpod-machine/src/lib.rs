@@ -194,20 +194,30 @@ impl Machine {
             .downcast_mut::<Console>()
     }
 
-    /// Sends bytes to the guest agent. Does nothing without an agent
-    /// channel ([`Machine::add_agent_channel`]).
-    pub fn agent_send(&mut self, bytes: &[u8]) {
+    /// Sends bytes to the guest agent, as many as its channel's buffer
+    /// takes ([`console::BUFFER_LIMIT`]), and returns how many that was.
+    /// Without an agent channel ([`Machine::add_agent_channel`]) nothing is
+    /// sent. A host should wait for the agent's `Ready` message (from
+    /// [`Machine::agent_receive`]) before sending anything.
+    pub fn agent_send(&mut self, bytes: &[u8]) -> usize {
         let Some(agent) = self.agent() else {
-            return;
+            return 0;
         };
-        agent.push_input(bytes);
+        let taken = agent.push_input(bytes);
         let slot = self.agent_slot.unwrap_or_default();
         self.bus.kick_virtio(slot, console::RECEIVE_QUEUE);
+        taken
     }
 
-    /// Takes the bytes the guest agent has sent since the last call.
+    /// Takes the bytes the guest agent has sent since the last call, and
+    /// lets a guest that was held back by a full buffer carry on.
     pub fn agent_receive(&mut self) -> Vec<u8> {
-        self.agent().map(Console::take_output).unwrap_or_default()
+        let Some(output) = self.agent().map(Console::take_output) else {
+            return Vec::new();
+        };
+        let slot = self.agent_slot.unwrap_or_default();
+        self.bus.kick_virtio(slot, console::TRANSMIT_QUEUE);
+        output
     }
 
     /// The current platform time, in ticks of [`TIMEBASE_HZ`].

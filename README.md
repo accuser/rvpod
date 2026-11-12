@@ -100,7 +100,7 @@ CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime run --dir=$PWD::$PWD" \
 
 ```sh
 # Debian or Ubuntu
-sudo apt-get install gcc-riscv64-linux-gnu bc flex bison libelf-dev cpio e2fsprogs
+sudo apt-get install gcc-riscv64-linux-gnu bc flex bison libelf-dev cpio e2fsprogs fakeroot
 
 bash scripts/build-linux.sh     # kernel Image, initramfs and a test disk in target/linux/
 cargo run --release -p rvpod-cli -- linux target/linux/Image \
@@ -108,11 +108,10 @@ cargo run --release -p rvpod-cli -- linux target/linux/Image \
 ```
 
 To boot Alpine from a root disk instead of the initramfs, build the disk
-(after the kernel, and with a release build of rvpod) and pass it as
-`/dev/vda`:
+after the kernel (the script builds rvpod and the guest agent itself) and
+pass it as `/dev/vda`:
 
 ```sh
-cargo build --release -p rvpod-cli
 bash scripts/build-rootfs.sh    # target/linux/rootfs.ext4, about a minute
 cargo run --release -p rvpod-cli -- linux target/linux/Image \
   --disk target/linux/rootfs.ext4 \
@@ -127,9 +126,13 @@ commented out until phase 8.
 
 The root disk also carries the guest agent, `/sbin/rvpod-agent`, which init
 starts on the virtio-console port (`/dev/hvc1`) the host adds with
-`Machine::add_agent_channel`. The host sends framed requests
-(`rvpod-agent-protocol`) to ping the agent, run a command and collect its
-status and output, or power the guest off. The agent is built for the guest
+`Machine::add_agent_channel`. The agent announces itself with a
+`Ready` message; the host then sends framed requests
+(`rvpod-agent-protocol`) to ping it, run a command (with an optional
+timeout) and collect its status and output (up to 1 MiB per stream), or
+power the guest off. Frames start with a magic marker, so stray bytes are
+skipped rather than ending the session, and init restarts the agent if it
+exits. The agent is built for the guest
 with `cargo build --release -p rvpod-agent --target
 riscv64gc-unknown-linux-musl`; `rust-lld` links it statically, so no RISC-V
 C toolchain is needed.
@@ -137,7 +140,7 @@ C toolchain is needed.
 The guest console is connected to the terminal, and the guest gets 512 MiB
 of RAM unless `--ram-mib` says otherwise. Each `--disk FILE` attaches a
 virtio-blk disk (`/dev/vda`, `/dev/vdb`, ...; add `,ro` for read-only), and
-a virtio-rng device always feeds the guest entropy from the host; try
+a virtio-rng device feeds the guest entropy from the host's `/dev/urandom`; try
 `mount /dev/vda /mnt`. The initramfs is Alpine's
 riscv64 minirootfs plus `python3` and its dependencies, and `/init`
 (`guest/init`) starts a busybox shell; try `cat /proc/cpuinfo`, `python3`,
@@ -148,7 +151,7 @@ signatures (its release GPG key, then the repository's RSA keys) before
 pinning it. The boot test drives the same guest:
 
 ```sh
-cargo test --release -p rvpod-machine --test linux_boot -- --nocapture
+cargo test --release -p rvpod-machine --test linux_boot -- --nocapture --test-threads 1
 ```
 
 ### Comparing against Spike

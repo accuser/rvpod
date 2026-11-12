@@ -18,6 +18,14 @@ pub const F_INDIRECT: u16 = 4;
 /// Available-ring flag: the driver does not want an interrupt.
 const AVAIL_F_NO_INTERRUPT: u16 = 1;
 
+/// The most bytes a device gathers from, or scatters into, one chain.
+///
+/// Descriptor lengths are the guest's to choose: 256 descriptors can claim
+/// nearly a terabyte, and an allocation that size aborts the host rather
+/// than failing. A longer chain is a [`BadQueue`]. Well-behaved drivers stay
+/// under it: virtio-blk advertises `SEG_MAX` × `SIZE_MAX` below it.
+pub const MAX_CHAIN_BYTES: u64 = 16 << 20;
+
 /// One virtqueue's configuration and the device's progress through it.
 #[derive(Clone, Copy, Debug)]
 pub struct Queue {
@@ -49,9 +57,19 @@ impl Default for Queue {
 }
 
 /// The driver's queue is malformed: a descriptor loop, a bad index, an
-/// indirect table (not offered), or a buffer outside guest memory.
+/// indirect table (not offered), a chain longer than [`MAX_CHAIN_BYTES`],
+/// or a buffer outside guest memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BadQueue;
+
+/// What one round of queue processing did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Processed {
+    /// Buffers were returned and the driver has not suppressed interrupts.
+    pub interrupt: bool,
+    /// Processing stopped at a malformed ring or chain.
+    pub failed: bool,
+}
 
 /// A buffer within a chain.
 #[derive(Clone, Copy, Debug)]
@@ -77,32 +95,38 @@ impl core::fmt::Debug for Chain<'_> {
 }
 
 impl Chain<'_> {
-    /// The total length of the device-readable buffers.
+    /// The total length of the device-readable buffers. Cannot overflow: at
+    /// most 256 buffers of at most 4 GiB each.
     #[must_use]
-    pub fn readable_len(&self) -> usize {
+    pub fn readable_len(&self) -> u64 {
         self.buffers
             .iter()
             .filter(|b| !b.writable)
-            .map(|b| b.len as usize)
+            .map(|b| u64::from(b.len))
             .sum()
     }
 
     /// The total length of the device-writable buffers.
     #[must_use]
-    pub fn writable_len(&self) -> usize {
+    pub fn writable_len(&self) -> u64 {
         self.buffers
             .iter()
             .filter(|b| b.writable)
-            .map(|b| b.len as usize)
+            .map(|b| u64::from(b.len))
             .sum()
     }
 
     /// Gathers every device-readable buffer, in order.
     ///
     /// # Errors
-    /// If a buffer lies outside guest memory.
+    /// If a buffer lies outside guest memory, or the buffers add up to more
+    /// than [`MAX_CHAIN_BYTES`].
     pub fn read_all(&mut self) -> Result<Vec<u8>, BadQueue> {
-        let mut out = alloc::vec![0; self.readable_len()];
+        let len = self.readable_len();
+        if len > MAX_CHAIN_BYTES {
+            return Err(BadQueue);
+        }
+        let mut out = alloc::vec![0; len as usize];
         let mut at = 0;
         for b in self.buffers.iter().filter(|b| !b.writable) {
             let end = at + b.len as usize;
@@ -187,20 +211,33 @@ impl Queue {
     }
 
     /// Processes newly available chains with `handle`, which returns how
-    /// many bytes it wrote, or `None` to leave this chain (and any after
-    /// it) queued for later. Returns whether the driver should be
-    /// interrupted.
-    ///
-    /// # Errors
-    /// If the rings or a chain are malformed or outside guest memory.
+    /// many bytes it wrote, `None` to leave this chain (and any after it)
+    /// queued for later, or [`BadQueue`] for a request it cannot accept.
+    /// Stops at the first malformed ring or chain, keeping the progress
+    /// made before it.
     pub fn process(
         &mut self,
         memory: &mut dyn GuestMemory,
-        mut handle: impl FnMut(&mut Chain<'_>) -> Option<u32>,
-    ) -> Result<bool, BadQueue> {
+        mut handle: impl FnMut(&mut Chain<'_>) -> Result<Option<u32>, BadQueue>,
+    ) -> Processed {
+        let mut used = false;
+        let failed = self.process_chains(memory, &mut handle, &mut used).is_err();
+        let suppressed = Self::read_u16(memory, self.driver)
+            .is_ok_and(|flags| flags & AVAIL_F_NO_INTERRUPT != 0);
+        Processed {
+            interrupt: used && !suppressed,
+            failed,
+        }
+    }
+
+    fn process_chains(
+        &mut self,
+        memory: &mut dyn GuestMemory,
+        handle: &mut impl FnMut(&mut Chain<'_>) -> Result<Option<u32>, BadQueue>,
+        used: &mut bool,
+    ) -> Result<(), BadQueue> {
         let size = self.size;
         let avail_idx = Self::read_u16(memory, self.driver + 2)?;
-        let mut processed = false;
         while self.next_avail != avail_idx {
             let slot = self.driver + 4 + 2 * u64::from(self.next_avail % size);
             let head = Self::read_u16(memory, slot)?;
@@ -208,9 +245,13 @@ impl Queue {
             let Some(written) = handle(&mut Chain {
                 memory: &mut *memory,
                 buffers,
-            }) else {
+            })?
+            else {
                 break;
             };
+            // The request has been carried out: never take it again, even if
+            // the used ring cannot be written, or a write could be repeated.
+            self.next_avail = self.next_avail.wrapping_add(1);
 
             let entry = self.device + 4 + 8 * u64::from(self.next_used % size);
             let mut element = [0u8; 8];
@@ -219,11 +260,8 @@ impl Queue {
             Self::write_bytes(memory, entry, &element)?;
             self.next_used = self.next_used.wrapping_add(1);
             Self::write_bytes(memory, self.device + 2, &self.next_used.to_le_bytes())?;
-
-            self.next_avail = self.next_avail.wrapping_add(1);
-            processed = true;
+            *used = true;
         }
-        let flags = Self::read_u16(memory, self.driver)?;
-        Ok(processed && flags & AVAIL_F_NO_INTERRUPT == 0)
+        Ok(())
     }
 }

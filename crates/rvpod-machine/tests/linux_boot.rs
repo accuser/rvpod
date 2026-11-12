@@ -17,15 +17,17 @@
 //! so a guest that stalls or idles forever fails the test instead of
 //! hanging it.
 //!
-//! The test runs the release-mode emulator's worth of instructions, so run
-//! it with `--release` (`cargo test --release -p rvpod-machine --test
-//! linux_boot -- --nocapture`); in debug builds it is slow but still passes.
+//! The tests run the release-mode emulator's worth of instructions, so run
+//! them with `--release` (`cargo test --release -p rvpod-machine --test
+//! linux_boot -- --nocapture --test-threads 1`); in debug builds they are
+//! slow but still pass. One thread keeps two 512 MiB guests (plus their
+//! disks) from competing for a small machine against wall-clock limits.
 
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use rvpod_agent_protocol::{Deframer, Request, Response, frame};
+use rvpod_agent_protocol::{Deframer, OUTPUT_LIMIT, Request, Response, VERSION, frame};
 use rvpod_devices::virtio::{Block, Entropy, MemoryDisk, Rng};
 use rvpod_machine::{LinuxImage, Machine, Outcome, Reset};
 
@@ -50,7 +52,7 @@ fn guest_dir() -> PathBuf {
 struct Counter(u64);
 
 impl Entropy for Counter {
-    fn fill(&mut self, buf: &mut [u8]) {
+    fn fill(&mut self, buf: &mut [u8]) -> bool {
         for b in buf {
             self.0 = self
                 .0
@@ -58,6 +60,7 @@ impl Entropy for Counter {
                 .wrapping_add(1);
             *b = (self.0 >> 56) as u8;
         }
+        true
     }
 }
 
@@ -81,29 +84,50 @@ fn guest_files<const N: usize>(names: [&str; N]) -> Option<[Vec<u8>; N]> {
     None
 }
 
-/// Sends `request` to the guest agent and runs the machine until its
-/// response arrives.
-fn agent_call(machine: &mut Machine, request: &Request) -> Response {
-    machine.agent_send(&frame(&request.encode()));
-    let mut deframer = Deframer::default();
-    let start = machine.hart.instret;
-    let deadline = Instant::now() + WAIT_LIMIT;
-    loop {
-        deframer.push(&machine.agent_receive());
-        if let Some(payload) = deframer.next_payload().expect("sane frame") {
-            let response = Response::decode(&payload).expect("valid response");
-            assert_eq!(response.id(), request.id());
-            return response;
+/// The host's end of the agent channel: reassembles the agent's frames.
+#[derive(Default)]
+struct Agent(Deframer);
+
+impl Agent {
+    /// Runs the machine until the agent sends a message, and returns it.
+    fn receive(&mut self, machine: &mut Machine, waiting_for: &str) -> Response {
+        let start = machine.hart.instret;
+        let deadline = Instant::now() + WAIT_LIMIT;
+        loop {
+            self.0.push(&machine.agent_receive());
+            if let Some(payload) = self.0.next_payload() {
+                return Response::decode(&payload).expect("valid response");
+            }
+            assert!(
+                machine.hart.instret - start < STEP_BUDGET && Instant::now() < deadline,
+                "nothing from the agent while waiting for {waiting_for}"
+            );
+            match machine.run(SLICE, |_| {}) {
+                Outcome::StepLimit | Outcome::Idle => {}
+                other => panic!("guest stopped with {other:?} while waiting for the agent"),
+            }
+            print!("{}", String::from_utf8_lossy(&machine.console_output()));
         }
-        assert!(
-            machine.hart.instret - start < STEP_BUDGET && Instant::now() < deadline,
-            "no answer from the agent to {request:?}"
+    }
+
+    /// Waits for the agent to announce itself, as a host must before
+    /// sending anything.
+    fn connect(machine: &mut Machine) -> Self {
+        let mut agent = Self::default();
+        assert_eq!(
+            agent.receive(machine, "Ready"),
+            Response::Ready { version: VERSION }
         );
-        match machine.run(SLICE, |_| {}) {
-            Outcome::StepLimit | Outcome::Idle => {}
-            other => panic!("guest stopped with {other:?} while waiting for the agent"),
-        }
-        print!("{}", String::from_utf8_lossy(&machine.console_output()));
+        agent
+    }
+
+    /// Sends `request` and returns the agent's response to it.
+    fn call(&mut self, machine: &mut Machine, request: &Request) -> Response {
+        let bytes = frame(&request.encode());
+        assert_eq!(machine.agent_send(&bytes), bytes.len());
+        let response = self.receive(machine, &format!("{request:?}"));
+        assert_eq!(response.id(), request.id());
+        response
     }
 }
 
@@ -243,46 +267,80 @@ fn boots_alpine_from_disk_with_apk_offline() {
 
     // apk's database lists what provisioning installed, with no network
     // and nothing to warn about.
-    machine.console_input(b"apk info -e python3 sqlite-libs && apk info | wc -l\n");
-    run_until(&mut machine, &mut console, "\npython3");
-    let answer = run_until(&mut machine, &mut console, PROMPT);
+    machine.console_input(b"apk info -e python3 sqlite-libs && echo count $(apk info | wc -l)\n");
+    let head = run_until(&mut machine, &mut console, "\npython3");
+    let answer = head + &run_until(&mut machine, &mut console, PROMPT);
     assert!(answer.contains("sqlite-libs"), "{answer}");
     assert!(!answer.contains("WARNING"), "apk warned:{answer}");
+    // The minirootfs's 16 packages plus the 15 provisioning installed.
+    let count: usize = answer
+        .split("\ncount ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no package count in:{answer}"));
+    assert!(count >= 31, "only {count} packages installed:{answer}");
 
     machine
         .console_input(b"python3 -c 'import sqlite3; print(\"sqlite\", sqlite3.sqlite_version)'\n");
     run_until(&mut machine, &mut console, "\nsqlite 3.");
     run_until(&mut machine, &mut console, PROMPT);
 
-    // The guest agent, over virtio-console: ping it, run commands, then
-    // power the guest off through it.
+    // The guest agent, over virtio-console: wait for it to announce itself,
+    // ping it, run commands (including ones that print too much or run too
+    // long), then power the guest off through it.
+    let mut agent = Agent::connect(&mut machine);
     assert_eq!(
-        agent_call(&mut machine, &Request::Ping { id: 1 }),
-        Response::Pong { id: 1, version: 0 }
+        agent.call(&mut machine, &Request::Ping { id: 1 }),
+        Response::Pong {
+            id: 1,
+            version: VERSION
+        }
     );
-    let run = |id, argv: &[&str]| Request::Run {
+    let run = |id, argv: &[&str], timeout_ms| Request::Run {
         id,
         argv: argv.iter().map(|s| (*s).to_owned()).collect(),
+        timeout_ms,
     };
     assert_eq!(
-        agent_call(&mut machine, &run(2, &["uname", "-m"])),
+        agent.call(&mut machine, &run(2, &["uname", "-m"], 0)),
         Response::Exited {
             id: 2,
             status: 0,
             stdout: b"riscv64\n".to_vec(),
             stderr: Vec::new(),
+            truncated: false,
+            timed_out: false,
         }
     );
     let Response::Exited { status, stderr, .. } =
-        agent_call(&mut machine, &run(3, &["ls", "/nonexistent"]))
+        agent.call(&mut machine, &run(3, &["ls", "/nonexistent"], 0))
     else {
         panic!("ls did not run");
     };
     assert_eq!(status, 1);
     assert!(String::from_utf8_lossy(&stderr).contains("No such file"));
+    let Response::Exited {
+        stdout, truncated, ..
+    } = agent.call(
+        &mut machine,
+        &run(4, &["head", "-c", "3000000", "/dev/zero"], 0),
+    )
+    else {
+        panic!("head did not run");
+    };
+    assert_eq!((stdout.len(), truncated), (OUTPUT_LIMIT, true));
+    assert!(matches!(
+        agent.call(&mut machine, &run(5, &["sleep", "60"], 500)),
+        Response::Exited {
+            id: 5,
+            timed_out: true,
+            ..
+        }
+    ));
     assert_eq!(
-        agent_call(&mut machine, &Request::Shutdown { id: 4 }),
-        Response::ShuttingDown { id: 4 }
+        agent.call(&mut machine, &Request::Shutdown { id: 6 }),
+        Response::ShuttingDown { id: 6 }
     );
     let deadline = Instant::now() + WAIT_LIMIT;
     let outcome = loop {

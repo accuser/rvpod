@@ -17,11 +17,19 @@ mountpoint -q /run || mount -t tmpfs -o mode=755 tmpfs /run
 
 echo "rvpod: init running on Linux $(uname -r)"
 
-# The host's control channel: the guest agent on the virtio console, which
-# is hvc1 (hvc0 is the SBI console). The hvc nodes always exist, so check
-# that a virtio console is bound.
+# The host's control channel: the guest agent on the virtio console. Linux
+# numbers virtio-console terminals from hvc1 (hvc0 is the SBI console), and
+# rvpod attaches one, so it is hvc1; sysfs does not link hvc numbers to
+# their devices, and a console port cannot be opened as /dev/vportNpM. The
+# hvc nodes always exist, so check that a virtio console is bound. If the
+# agent exits, it is restarted, and announces itself to the host again.
 if [ -x /sbin/rvpod-agent ] && ls /sys/bus/virtio/drivers/virtio_console/virtio* > /dev/null 2>&1; then
-    /sbin/rvpod-agent /dev/hvc1 &
+    (
+        while :; do
+            /sbin/rvpod-agent /dev/hvc1
+            sleep 1
+        done
+    ) &
 fi
 cd /root
 # A new session with the console as its controlling terminal, so ^C works.

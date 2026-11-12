@@ -8,11 +8,13 @@ use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::{Chain, VirtioDevice};
+use super::{BadQueue, Chain, MAX_CHAIN_BYTES, VirtioDevice};
 
 /// Sector size; virtio-blk addresses the disk in 512-byte sectors.
 pub const SECTOR: u64 = 512;
 
+/// `VIRTIO_BLK_F_SIZE_MAX`: `size_max` in config space is valid.
+pub const F_SIZE_MAX: u64 = 1 << 1;
 /// `VIRTIO_BLK_F_SEG_MAX`: `seg_max` in config space is valid.
 pub const F_SEG_MAX: u64 = 1 << 2;
 /// `VIRTIO_BLK_F_RO`: the disk is read-only.
@@ -23,6 +25,10 @@ pub const F_FLUSH: u64 = 1 << 9;
 /// The most data segments one request may have: the queue size, less the
 /// header and status descriptors.
 const SEG_MAX: u32 = super::QUEUE_SIZE_MAX as u32 - 2;
+/// The largest data segment. With [`SEG_MAX`] it bounds a request below
+/// [`MAX_CHAIN_BYTES`], so a conforming driver never sends one too big.
+const SIZE_MAX: u32 = 64 << 10;
+const _: () = assert!((SEG_MAX as u64) * (SIZE_MAX as u64) + 17 <= MAX_CHAIN_BYTES);
 
 const T_IN: u32 = 0;
 const T_OUT: u32 = 1;
@@ -131,7 +137,11 @@ impl Block {
     /// header, `response` the writable part before the status byte.
     fn execute(&mut self, kind: u32, sector: u64, request: &[u8], response: &mut [u8]) -> u8 {
         let io = |r: Result<(), DiskError>| if r.is_ok() { S_OK } else { S_IOERR };
+        // Reads and writes move whole sectors (virtio 1.2, 5.2.6).
+        let whole = |len: usize| (len as u64).is_multiple_of(SECTOR);
         match kind {
+            T_IN if !whole(response.len()) => S_IOERR,
+            T_OUT if !whole(request.len()) => S_IOERR,
             T_IN => match self.range(sector, response.len()) {
                 Some(offset) => io(self.disk.read(offset, response)),
                 None => S_IOERR,
@@ -162,7 +172,7 @@ impl VirtioDevice for Block {
     }
 
     fn features(&self) -> u64 {
-        F_SEG_MAX | F_FLUSH | if self.read_only { F_RO } else { 0 }
+        F_SIZE_MAX | F_SEG_MAX | F_FLUSH | if self.read_only { F_RO } else { 0 }
     }
 
     fn queues(&self) -> usize {
@@ -173,6 +183,7 @@ impl VirtioDevice for Block {
         // capacity (u64) at 0, size_max at 8, seg_max at 12.
         let mut config = [0u8; 16];
         config[..8].copy_from_slice(&self.capacity().to_le_bytes());
+        config[8..12].copy_from_slice(&SIZE_MAX.to_le_bytes());
         config[12..16].copy_from_slice(&SEG_MAX.to_le_bytes());
         let mut value = [0u8; 8];
         for (i, byte) in value.iter_mut().take(len).enumerate() {
@@ -181,23 +192,29 @@ impl VirtioDevice for Block {
         u64::from_le_bytes(value)
     }
 
-    fn process(&mut self, _queue: usize, chain: &mut Chain<'_>) -> u32 {
-        let Ok(readable) = chain.read_all() else {
-            return 0;
-        };
+    fn process(&mut self, _queue: usize, chain: &mut Chain<'_>) -> Result<u32, BadQueue> {
+        let readable = chain.read_all()?;
         // Every request ends in a one-byte status the device writes.
         let writable = chain.writable_len();
-        if readable.len() < 16 || writable == 0 {
-            return 0;
+        if writable == 0 {
+            return Ok(0); // nowhere to report anything
         }
-        let kind = u32::from_le_bytes(readable[0..4].try_into().unwrap_or_default());
-        let sector = u64::from_le_bytes(readable[8..16].try_into().unwrap_or_default());
+        if writable > MAX_CHAIN_BYTES {
+            return Err(BadQueue);
+        }
+        let writable = writable as usize;
         let mut response = vec![0u8; writable];
         let (data, status) = response.split_at_mut(writable - 1);
-        status[0] = self.execute(kind, sector, &readable[16..], data);
+        status[0] = if readable.len() < 16 {
+            S_IOERR // no complete header
+        } else {
+            let kind = u32::from_le_bytes(readable[0..4].try_into().unwrap_or_default());
+            let sector = u64::from_le_bytes(readable[8..16].try_into().unwrap_or_default());
+            self.execute(kind, sector, &readable[16..], data)
+        };
         // On failure only the status byte matters, but the whole response
         // is written so the used length is the same either way.
-        chain.write_all(&response).unwrap_or(0)
+        chain.write_all(&response)
     }
 }
 
@@ -216,7 +233,11 @@ mod tests {
         let block = Block::new(Box::new(MemoryDisk(data)), false, "rvpod-test-disk");
         let mut mmio = Mmio::new(Box::new(block));
         let mut ram = Ram(vec![0; 0x10000]);
-        bring_up(&mut mmio, &mut ram, F_VERSION_1 | F_SEG_MAX | F_FLUSH);
+        bring_up(
+            &mut mmio,
+            &mut ram,
+            F_VERSION_1 | F_SIZE_MAX | F_SEG_MAX | F_FLUSH,
+        );
         (mmio, ram)
     }
 
@@ -226,10 +247,25 @@ mod tests {
     }
 
     #[test]
-    fn config_reports_capacity_and_seg_max() {
+    fn config_reports_capacity_and_limits() {
         let (mut mmio, _) = disk();
         assert_eq!(mmio.read(0x100, 8), 8);
+        assert_eq!(mmio.read(0x108, 4), u64::from(SIZE_MAX));
         assert_eq!(mmio.read(0x10c, 4), u64::from(SEG_MAX));
+    }
+
+    #[test]
+    fn partial_sectors_and_short_headers_fail_with_a_status() {
+        let mut block = Block::new(Box::new(MemoryDisk(vec![0; 1024])), false, "t");
+        assert_eq!(block.execute(T_IN, 0, &[], &mut [0; 100]), S_IOERR);
+        assert_eq!(block.execute(T_OUT, 0, &[0; 100], &mut []), S_IOERR);
+
+        let (mut mmio, mut ram) = disk();
+        put_desc(&mut ram, 0, 0x4000, 8, F_NEXT, 1); // half a header
+        put_desc(&mut ram, 1, 0x7000, 1, F_WRITE, 0);
+        offer(&mut ram, 0);
+        mmio.write(0x050, 0, &mut ram);
+        assert_eq!(ram.0[0x7000], S_IOERR);
     }
 
     #[test]
