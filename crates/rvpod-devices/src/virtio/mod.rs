@@ -12,13 +12,16 @@
 //! machine provides for the duration of an MMIO access.
 
 pub mod block;
+pub mod console;
 mod queue;
 pub mod rng;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::any::Any;
 
 pub use block::{Block, Disk, DiskError, MemoryDisk};
+pub use console::Console;
 pub use queue::{BadQueue, Chain, MAX_CHAIN_BYTES, Processed, Queue};
 pub use rng::{Entropy, Rng};
 
@@ -50,6 +53,12 @@ pub trait VirtioDevice {
     fn queues(&self) -> usize;
     /// Reads `len` bytes (1, 2, 4 or 8) of configuration space at `offset`.
     fn read_config(&self, offset: u64, len: usize) -> u64;
+    /// Whether the device can use another chain from `queue` now. A device
+    /// that answers `false` leaves the driver's buffers queued until a
+    /// later notification or [`Mmio::kick`].
+    fn ready(&self, _queue: usize) -> bool {
+        true
+    }
     /// Handles one descriptor chain from queue `queue`, returning how many
     /// bytes it wrote into the chain's device-writable buffers.
     ///
@@ -59,6 +68,9 @@ pub trait VirtioDevice {
     fn process(&mut self, queue: usize, chain: &mut Chain<'_>) -> Result<u32, BadQueue>;
     /// Returns the device to its initial state when the driver resets it.
     fn reset(&mut self) {}
+    /// The device as [`Any`], so the host can reach a concrete device
+    /// behind the transport (to feed a console, say).
+    fn as_any_mut(&mut self) -> &mut dyn Any;
 }
 
 /// The most entries a queue may have.
@@ -113,6 +125,17 @@ impl Mmio {
             interrupt_status: 0,
             status: 0,
         }
+    }
+
+    /// The device behind this transport.
+    pub fn device_mut(&mut self) -> &mut dyn VirtioDevice {
+        &mut *self.device
+    }
+
+    /// Processes `queue` as if the driver had notified it: for a device
+    /// whose work starts on the host side, such as console input.
+    pub fn kick(&mut self, queue: usize, memory: &mut dyn GuestMemory) {
+        self.notify(queue, memory);
     }
 
     /// Whether the device's interrupt line is asserted.
@@ -242,7 +265,15 @@ impl Mmio {
             return;
         }
         let device = &mut self.device;
-        let processed = queue.process(memory, |chain| device.process(index, chain));
+        // A device that is not ready leaves the chain queued for later.
+        let handle = |chain: &mut Chain<'_>| {
+            if device.ready(index) {
+                device.process(index, chain).map(Some)
+            } else {
+                Ok(None)
+            }
+        };
+        let processed = queue.process(memory, handle);
         // Chains completed before a failure still need their interrupt.
         if processed.interrupt {
             self.interrupt_status |= INT_USED_BUFFER;
@@ -374,6 +405,9 @@ pub(crate) mod tests {
             let mut data = chain.read_all()?;
             data.reverse();
             chain.write_all(&data)
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
         }
     }
 

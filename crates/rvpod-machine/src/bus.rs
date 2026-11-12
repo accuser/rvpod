@@ -95,6 +95,15 @@ impl GuestMemory for Dma<'_> {
     }
 }
 
+impl SystemBus {
+    /// Processes `queue` of the device in virtio `slot` as if the guest had
+    /// notified it, for work that starts on the host side.
+    pub fn kick_virtio(&mut self, slot: usize, queue: usize) {
+        self.virtio[slot].kick(queue, &mut Dma(&mut self.ram));
+        self.irq_dirty = true;
+    }
+}
+
 /// The populated virtio slot and offset `addr` falls in, if any.
 fn virtio_slot(addr: u64, populated: usize) -> Option<(usize, u64)> {
     let offset = within(addr, VIRTIO_BASE, VIRTIO_SLOTS as u64 * virtio::SIZE)?;

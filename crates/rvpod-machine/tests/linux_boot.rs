@@ -3,7 +3,8 @@
 //! - from the initramfs (Alpine's busybox and python3), with a scratch
 //!   virtio-blk disk and a virtio-rng entropy source attached;
 //! - from the Alpine root disk, with no initramfs, checking that apk's
-//!   database is real and works offline.
+//!   database is real and works offline, and talking to the guest agent
+//!   over its virtio-console channel.
 //!
 //! Build the guest first with `scripts/build-linux.sh` (the kernel, the
 //! initramfs and `test-disk.ext4`) and `scripts/build-rootfs.sh`
@@ -26,6 +27,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use rvpod_agent_protocol::{Deframer, OUTPUT_LIMIT, Request, Response, VERSION, frame};
 use rvpod_devices::virtio::{Block, Entropy, MemoryDisk, Rng};
 use rvpod_machine::{LinuxImage, Machine, Outcome, Reset};
 
@@ -82,8 +84,55 @@ fn guest_files<const N: usize>(names: [&str; N]) -> Option<[Vec<u8>; N]> {
     None
 }
 
-/// A machine with `disk` as `/dev/vda` and a virtio-rng device, booted
-/// into `kernel`.
+/// The host's end of the agent channel: reassembles the agent's frames.
+#[derive(Default)]
+struct Agent(Deframer);
+
+impl Agent {
+    /// Runs the machine until the agent sends a message, and returns it.
+    fn receive(&mut self, machine: &mut Machine, waiting_for: &str) -> Response {
+        let start = machine.hart.instret;
+        let deadline = Instant::now() + WAIT_LIMIT;
+        loop {
+            self.0.push(&machine.agent_receive());
+            if let Some(payload) = self.0.next_payload() {
+                return Response::decode(&payload).expect("valid response");
+            }
+            assert!(
+                machine.hart.instret - start < STEP_BUDGET && Instant::now() < deadline,
+                "nothing from the agent while waiting for {waiting_for}"
+            );
+            match machine.run(SLICE, |_| {}) {
+                Outcome::StepLimit | Outcome::Idle => {}
+                other => panic!("guest stopped with {other:?} while waiting for the agent"),
+            }
+            print!("{}", String::from_utf8_lossy(&machine.console_output()));
+        }
+    }
+
+    /// Waits for the agent to announce itself, as a host must before
+    /// sending anything.
+    fn connect(machine: &mut Machine) -> Self {
+        let mut agent = Self::default();
+        assert_eq!(
+            agent.receive(machine, "Ready"),
+            Response::Ready { version: VERSION }
+        );
+        agent
+    }
+
+    /// Sends `request` and returns the agent's response to it.
+    fn call(&mut self, machine: &mut Machine, request: &Request) -> Response {
+        let bytes = frame(&request.encode());
+        assert_eq!(machine.agent_send(&bytes), bytes.len());
+        let response = self.receive(machine, &format!("{request:?}"));
+        assert_eq!(response.id(), request.id());
+        response
+    }
+}
+
+/// A machine with `disk` as `/dev/vda`, a virtio-rng device and the agent
+/// channel, booted into `kernel`.
 fn boot(kernel: &[u8], initrd: Option<&[u8]>, disk: Vec<u8>, cmdline: &str) -> Machine {
     let mut machine = Machine::new(RAM_SIZE);
     machine
@@ -96,6 +145,7 @@ fn boot(kernel: &[u8], initrd: Option<&[u8]>, disk: Vec<u8>, cmdline: &str) -> M
     machine
         .add_virtio(Box::new(Rng::new(Box::new(Counter(1)))))
         .unwrap();
+    machine.add_agent_channel().unwrap();
     machine
         .boot_linux(&LinuxImage {
             kernel,
@@ -236,5 +286,69 @@ fn boots_alpine_from_disk_with_apk_offline() {
     run_until(&mut machine, &mut console, "\nsqlite 3.");
     run_until(&mut machine, &mut console, PROMPT);
 
-    power_off(&mut machine);
+    // The guest agent, over virtio-console: wait for it to announce itself,
+    // ping it, run commands (including ones that print too much or run too
+    // long), then power the guest off through it.
+    let mut agent = Agent::connect(&mut machine);
+    assert_eq!(
+        agent.call(&mut machine, &Request::Ping { id: 1 }),
+        Response::Pong {
+            id: 1,
+            version: VERSION
+        }
+    );
+    let run = |id, argv: &[&str], timeout_ms| Request::Run {
+        id,
+        argv: argv.iter().map(|s| (*s).to_owned()).collect(),
+        timeout_ms,
+    };
+    assert_eq!(
+        agent.call(&mut machine, &run(2, &["uname", "-m"], 0)),
+        Response::Exited {
+            id: 2,
+            status: 0,
+            stdout: b"riscv64\n".to_vec(),
+            stderr: Vec::new(),
+            truncated: false,
+            timed_out: false,
+        }
+    );
+    let Response::Exited { status, stderr, .. } =
+        agent.call(&mut machine, &run(3, &["ls", "/nonexistent"], 0))
+    else {
+        panic!("ls did not run");
+    };
+    assert_eq!(status, 1);
+    assert!(String::from_utf8_lossy(&stderr).contains("No such file"));
+    let Response::Exited {
+        stdout, truncated, ..
+    } = agent.call(
+        &mut machine,
+        &run(4, &["head", "-c", "3000000", "/dev/zero"], 0),
+    )
+    else {
+        panic!("head did not run");
+    };
+    assert_eq!((stdout.len(), truncated), (OUTPUT_LIMIT, true));
+    assert!(matches!(
+        agent.call(&mut machine, &run(5, &["sleep", "60"], 500)),
+        Response::Exited {
+            id: 5,
+            timed_out: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        agent.call(&mut machine, &Request::Shutdown { id: 6 }),
+        Response::ShuttingDown { id: 6 }
+    );
+    let deadline = Instant::now() + WAIT_LIMIT;
+    let outcome = loop {
+        assert!(Instant::now() < deadline, "no shutdown after the agent's");
+        match machine.run(SLICE, |_| {}) {
+            Outcome::StepLimit | Outcome::Idle => {}
+            other => break other,
+        }
+    };
+    assert_eq!(outcome, Outcome::Reset(Reset::Shutdown));
 }

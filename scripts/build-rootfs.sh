@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Builds target/linux/rootfs.ext4: an Alpine riscv64 root filesystem with
-# the packages in guest/packages installed by Alpine's own apk, and
-# guest/init as /sbin/rvpod-init.
+# the packages in guest/packages installed by Alpine's own apk, guest/init
+# as /sbin/rvpod-init, and the guest agent as /sbin/rvpod-agent.
 #
 # Run scripts/build-linux.sh first: this script uses its kernel and the
-# Alpine files it downloaded and verified. It also needs a release build of
-# rvpod (cargo build --release -p rvpod-cli), e2fsprogs, and, unless it
-# runs as root, fakeroot.
+# Alpine files it downloaded and verified. It builds the guest agent (a
+# static riscv64 musl binary) and, unless RVPOD names one, rvpod itself,
+# with cargo. It needs e2fsprogs and, unless it runs as root, fakeroot.
 #
 # The image is built in two steps. The host lays out the minirootfs, stages
 # the package files in /var/cache/rvpod and makes an ext4 image of it with
@@ -22,7 +22,7 @@
 #
 # Environment:
 #   ROOTFS_SIZE   image size (default: 256M)
-#   RVPOD         the rvpod binary (default: target/release/rvpod)
+#   RVPOD         an rvpod binary to use (default: build target/release/rvpod)
 
 set -euo pipefail
 
@@ -31,8 +31,8 @@ OUT=$ROOT/target/linux
 DOWNLOADS=$ROOT/.guest-build/alpine
 STAGE=$ROOT/.guest-build/rootfs-disk
 ROOTFS_SIZE=${ROOTFS_SIZE:-256M}
-RVPOD=${RVPOD:-$ROOT/target/release/rvpod}
 IMAGE=$OUT/rootfs.ext4.part
+AGENT=$ROOT/target/riscv64gc-unknown-linux-musl/release/rvpod-agent
 
 # Step one, as (fake) root: lay out the tree and make the image.
 if [ "${1:-}" = --stage ]; then
@@ -62,12 +62,26 @@ if [ "${1:-}" = --stage ]; then
   install -d -m 755 -o 0 -g 0 "$STAGE/var/cache/rvpod"
   install -m 644 -o 0 -g 0 "${packages[@]}" "$STAGE/var/cache/rvpod/"
   install -m 755 -o 0 -g 0 "$ROOT/guest/init" "$STAGE/sbin/rvpod-init"
+  install -m 755 -o 0 -g 0 "$AGENT" "$STAGE/sbin/rvpod-agent"
   install -m 755 -o 0 -g 0 "$ROOT/guest/provision" "$STAGE/sbin/rvpod-provision"
   mkfs.ext4 -q -F -L rvpod-root -d "$STAGE" "$IMAGE" "$ROOTFS_SIZE"
   exit 0
 fi
 
-for needed in "$OUT/Image" "$RVPOD"; do
+echo "building the guest agent"
+# RUSTFLAGS, if set (CI sets it), replaces .cargo/config.toml's per-target
+# rustflags instead of adding to them, so the static-linking flags are
+# added here too. With --target, RUSTFLAGS does not reach host build scripts.
+RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static -C strip=symbols" \
+  cargo build --quiet --release --manifest-path "$ROOT/Cargo.toml" -p rvpod-agent \
+  --target riscv64gc-unknown-linux-musl
+if [ -z "${RVPOD:-}" ]; then
+  echo "building rvpod"
+  cargo build --quiet --release --manifest-path "$ROOT/Cargo.toml" -p rvpod-cli
+  RVPOD=$ROOT/target/release/rvpod
+fi
+
+for needed in "$OUT/Image" "$RVPOD" "$AGENT"; do
   if [ ! -e "$needed" ]; then
     echo "error: $needed is missing (see the comment at the top of this script)" >&2
     exit 1

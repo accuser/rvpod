@@ -29,6 +29,7 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets
       - run: cargo clippy --workspace --all-targets --target wasm32-wasip1
+      - run: cargo clippy -p rvpod-agent --target riscv64gc-unknown-linux-musl
 
   test:
     name: Test (native and wasm32-wasip1)
@@ -102,15 +103,14 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/linux
-          key: linux-${{ runner.os }}-${{ hashFiles('scripts/build-linux.sh', 'scripts/build-rootfs.sh', 'guest/**') }}
+          key: linux-${{ runner.os }}-${{ hashFiles('scripts/build-linux.sh', 'scripts/build-rootfs.sh', 'guest/**', 'crates/rvpod-agent/**', 'crates/rvpod-agent-protocol/**', '.cargo/config.toml') }}
       - name: Build the guest
         if: steps.guest.outputs.cache-hit != 'true'
         run: |
           bash scripts/build-linux.sh
-          cargo build --release -p rvpod-cli
           bash scripts/build-rootfs.sh
 
-      - name: Boot from the initramfs and from the Alpine root disk
+      - name: Boot from the initramfs and from the Alpine root disk, and drive the agent
         env:
           RVPOD_REQUIRE_LINUX: 1
         run: cargo test --release -p rvpod-machine --test linux_boot -- --nocapture --test-threads 1

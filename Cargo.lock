@@ -3,6 +3,17 @@
 version = 4
 
 [[package]]
+name = "rvpod-agent"
+version = "0.0.1"
+dependencies = [
+ "rvpod-agent-protocol",
+]
+
+[[package]]
+name = "rvpod-agent-protocol"
+version = "0.0.1"
+
+[[package]]
 name = "rvpod-cli"
 version = "0.0.1"
 dependencies = [
@@ -23,6 +34,7 @@ version = "0.0.1"
 name = "rvpod-machine"
 version = "0.0.1"
 dependencies = [
+ "rvpod-agent-protocol",
  "rvpod-core",
  "rvpod-devices",
  "rvpod-sbi",

@@ -227,7 +227,7 @@ fn spawn_stdin_reader() -> mpsc::Receiver<Vec<u8>> {
 }
 
 /// Attaches each `--disk` as a virtio-blk device, then a virtio-rng device
-/// fed from the host's entropy.
+/// fed from the host's entropy, then the guest agent's channel.
 fn attach_devices(machine: &mut Machine, args: &Args) -> Result<(), String> {
     for (index, (path, read_only)) in args.disks.iter().enumerate() {
         let disk = FileDisk::open(path, *read_only)?;
@@ -244,6 +244,7 @@ fn attach_devices(machine: &mut Machine, args: &Args) -> Result<(), String> {
         }
         Err(e) => eprintln!("rvpod: no virtio-rng device: /dev/urandom: {e}"),
     }
+    machine.add_agent_channel().map_err(|e| e.to_string())?;
     Ok(())
 }
 

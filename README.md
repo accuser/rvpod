@@ -4,12 +4,13 @@ A riscv64 system emulator in Rust that compiles to WebAssembly, boots a
 minimal Linux kernel in a browser tab, and runs unmodified riscv64 OCI
 containers with `crun` — entirely client-side.
 
-> **Status: phase 4 (storage) in progress.** The hart runs RV64IMAFDC in M,
+> **Status: phase 4 (storage) complete.** The hart runs RV64IMAFDC in M,
 > S and U mode with interrupts and Sv39, on a board with a CLINT, PLIC,
 > 16550 UART and virtio-mmio block and entropy devices; the SBI is served
 > from Rust. F and D are computed in software and pass Berkeley TestFloat. A
 > Linux 6.18 kernel boots Alpine 3.24 natively from an ext4 root disk, with
-> `python3` and a working `apk` database. Next: the guest agent.
+> `python3` and a working `apk` database, and the host can run commands in
+> the guest through the guest agent. Next is phase 5: the browser.
 
 ## Roadmap
 
@@ -31,10 +32,12 @@ containers with `crun` — entirely client-side.
 | Crate | Responsibility |
 | --- | --- |
 | `rvpod-core` | Hart state, decoder, interpreter, CSRs, traps, interrupts, the Sv39 MMU and soft-float (`fpu`). `no_std`. |
-| `rvpod-devices` | CLINT, PLIC, 16550 UART, and the virtio-mmio transport with block and entropy devices. |
+| `rvpod-devices` | CLINT, PLIC, 16550 UART, and the virtio-mmio transport with block, entropy and console devices. |
 | `rvpod-sbi` | The SBI 2.0 calls a Linux guest needs, served in Rust instead of M-mode firmware. |
 | `rvpod-machine` | The board: RAM, memory map, timer and interrupt wiring, ELF loading, Linux boot and the device tree. |
 | `rvpod-cli` | The native `rvpod` runner: bare-metal programs with tracing, and Linux with a console. |
+| `rvpod-agent` | The guest agent: a static riscv64 musl binary that runs commands for the host. |
+| `rvpod-agent-protocol` | The framed request/response protocol the host and the agent share. `no_std`. |
 
 The core reaches the rest of the machine only through the `Bus` trait, so the
 same code runs natively and as WebAssembly.
@@ -105,11 +108,10 @@ cargo run --release -p rvpod-cli -- linux target/linux/Image \
 ```
 
 To boot Alpine from a root disk instead of the initramfs, build the disk
-(after the kernel, and with a release build of rvpod) and pass it as
-`/dev/vda`:
+after the kernel (the script builds rvpod and the guest agent itself) and
+pass it as `/dev/vda`:
 
 ```sh
-cargo build --release -p rvpod-cli
 bash scripts/build-rootfs.sh    # target/linux/rootfs.ext4, about a minute
 cargo run --release -p rvpod-cli -- linux target/linux/Image \
   --disk target/linux/rootfs.ext4 \
@@ -121,6 +123,19 @@ pinned packages, and then boots the image once in rvpod so that Alpine's own
 `apk` installs them: their install scripts run and `apk info` knows about
 them. The guest has no network yet, so the image's apk repositories are
 commented out until phase 8.
+
+The root disk also carries the guest agent, `/sbin/rvpod-agent`, which init
+starts on the virtio-console port (`/dev/hvc1`) the host adds with
+`Machine::add_agent_channel`. The agent announces itself with a
+`Ready` message; the host then sends framed requests
+(`rvpod-agent-protocol`) to ping it, run a command (with an optional
+timeout) and collect its status and output (up to 1 MiB per stream), or
+power the guest off. Frames start with a magic marker, so stray bytes are
+skipped rather than ending the session, and init restarts the agent if it
+exits. The agent is built for the guest
+with `cargo build --release -p rvpod-agent --target
+riscv64gc-unknown-linux-musl`; `rust-lld` links it statically, so no RISC-V
+C toolchain is needed.
 
 The guest console is connected to the terminal, and the guest gets 512 MiB
 of RAM unless `--ram-mib` says otherwise. Each `--disk FILE` attaches a

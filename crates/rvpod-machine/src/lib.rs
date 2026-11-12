@@ -49,6 +49,7 @@ pub use bus::{
 };
 pub use linux::{LinuxImage, TIMEBASE_HZ};
 use rvpod_core::{Event, Hart, Privilege, Stop, Trap, irq};
+use rvpod_devices::virtio::console::{self, Console};
 use rvpod_devices::virtio::{Mmio, VirtioDevice};
 pub use rvpod_sbi::Reset;
 
@@ -137,6 +138,8 @@ pub struct Machine {
     sbi_timer: u64,
     /// External interrupt lines from the PLIC, as `mip` bits.
     external_mip: u64,
+    /// The virtio slot of the guest agent's console, if there is one.
+    agent_slot: Option<usize>,
     reset: Option<Reset>,
 }
 
@@ -151,6 +154,7 @@ impl Machine {
             bus: SystemBus::new(ram_size),
             sbi_timer: u64::MAX,
             external_mip: 0,
+            agent_slot: None,
             reset: None,
         }
     }
@@ -168,6 +172,52 @@ impl Machine {
         }
         self.bus.virtio.push(Mmio::new(device));
         Ok(self.bus.virtio.len() - 1)
+    }
+
+    /// Adds the guest agent's control channel: a virtio-console device in
+    /// the next free slot. The guest sees it as a `hvc` terminal (the agent
+    /// expects `/dev/hvc1`, after the SBI console's `hvc0`).
+    ///
+    /// # Errors
+    /// [`SlotsFull`] if all [`VIRTIO_SLOTS`] are taken.
+    pub fn add_agent_channel(&mut self) -> Result<usize, SlotsFull> {
+        let slot = self.add_virtio(Box::new(Console::default()))?;
+        self.agent_slot = Some(slot);
+        Ok(slot)
+    }
+
+    fn agent(&mut self) -> Option<&mut Console> {
+        let slot = self.agent_slot?;
+        self.bus.virtio[slot]
+            .device_mut()
+            .as_any_mut()
+            .downcast_mut::<Console>()
+    }
+
+    /// Sends bytes to the guest agent, as many as its channel's buffer
+    /// takes ([`console::BUFFER_LIMIT`]), and returns how many that was.
+    /// Without an agent channel ([`Machine::add_agent_channel`]) nothing is
+    /// sent. A host should wait for the agent's `Ready` message (from
+    /// [`Machine::agent_receive`]) before sending anything.
+    pub fn agent_send(&mut self, bytes: &[u8]) -> usize {
+        let Some(agent) = self.agent() else {
+            return 0;
+        };
+        let taken = agent.push_input(bytes);
+        let slot = self.agent_slot.unwrap_or_default();
+        self.bus.kick_virtio(slot, console::RECEIVE_QUEUE);
+        taken
+    }
+
+    /// Takes the bytes the guest agent has sent since the last call, and
+    /// lets a guest that was held back by a full buffer carry on.
+    pub fn agent_receive(&mut self) -> Vec<u8> {
+        let Some(output) = self.agent().map(Console::take_output) else {
+            return Vec::new();
+        };
+        let slot = self.agent_slot.unwrap_or_default();
+        self.bus.kick_virtio(slot, console::TRANSMIT_QUEUE);
+        output
     }
 
     /// The current platform time, in ticks of [`TIMEBASE_HZ`].

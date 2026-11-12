@@ -211,13 +211,14 @@ impl Queue {
     }
 
     /// Processes newly available chains with `handle`, which returns how
-    /// many bytes it wrote, or [`BadQueue`] for a request it cannot accept.
+    /// many bytes it wrote, `None` to leave this chain (and any after it)
+    /// queued for later, or [`BadQueue`] for a request it cannot accept.
     /// Stops at the first malformed ring or chain, keeping the progress
     /// made before it.
     pub fn process(
         &mut self,
         memory: &mut dyn GuestMemory,
-        mut handle: impl FnMut(&mut Chain<'_>) -> Result<u32, BadQueue>,
+        mut handle: impl FnMut(&mut Chain<'_>) -> Result<Option<u32>, BadQueue>,
     ) -> Processed {
         let mut used = false;
         let failed = self.process_chains(memory, &mut handle, &mut used).is_err();
@@ -232,7 +233,7 @@ impl Queue {
     fn process_chains(
         &mut self,
         memory: &mut dyn GuestMemory,
-        handle: &mut impl FnMut(&mut Chain<'_>) -> Result<u32, BadQueue>,
+        handle: &mut impl FnMut(&mut Chain<'_>) -> Result<Option<u32>, BadQueue>,
         used: &mut bool,
     ) -> Result<(), BadQueue> {
         let size = self.size;
@@ -241,10 +242,13 @@ impl Queue {
             let slot = self.driver + 4 + 2 * u64::from(self.next_avail % size);
             let head = Self::read_u16(memory, slot)?;
             let buffers = self.chain(memory, head)?;
-            let written = handle(&mut Chain {
+            let Some(written) = handle(&mut Chain {
                 memory: &mut *memory,
                 buffers,
-            })?;
+            })?
+            else {
+                break;
+            };
             // The request has been carried out: never take it again, even if
             // the used ring cannot be written, or a write could be repeated.
             self.next_avail = self.next_avail.wrapping_add(1);
