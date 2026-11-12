@@ -6,10 +6,12 @@
 //! accessed and dirty bits. Svnapot and Svpbmt are not implemented, so their
 //! PTE bits are reserved and fault.
 //!
-//! The TLB caches successful translations. It is flushed wholesale, by
-//! bumping a generation counter, whenever anything that affects translation
-//! changes: `satp`, the privilege level, `mstatus` (`MPRV`, `MPP`, `SUM`,
-//! `MXR`) and `SFENCE.VMA`. That is conservative but simple and O(1).
+//! The TLB caches successful translations together with the leaf PTE's
+//! R, W, X and U bits, and every hit re-checks them against the current
+//! effective privilege, `SUM` and `MXR`. So privilege changes, traps,
+//! `xRET` and `mstatus` writes need no flush; only `satp` writes and
+//! `SFENCE.VMA` do, and those flush wholesale by bumping a generation
+//! counter, which is O(1).
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -84,8 +86,36 @@ impl Context {
     }
 }
 
+/// The leaf PTE bits a TLB entry keeps so a hit can be re-checked.
+const PTE_PERMISSIONS: u64 = PTE_R | PTE_W | PTE_X | PTE_U;
+
+/// Whether a leaf with permission bits `pte` allows `access` in `ctx`.
+const fn permits(pte: u64, access: Access, ctx: &Context) -> bool {
+    let allowed = match access {
+        Access::Fetch => pte & PTE_X != 0,
+        Access::Load => pte & PTE_R != 0 || (ctx.mxr && pte & PTE_X != 0),
+        Access::Store => pte & PTE_W != 0,
+    };
+    let user_page = pte & PTE_U != 0;
+    let privilege_ok = if ctx.user {
+        user_page
+    } else {
+        // SUM lets S-mode load and store user pages, never fetch from them.
+        !user_page || (ctx.sum && !matches!(access, Access::Fetch))
+    };
+    allowed && privilege_ok
+}
+
+/// A successful translation: the physical address and the leaf PTE's
+/// permission bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Translation {
+    pub paddr: u64,
+    pub permissions: u64,
+}
+
 /// Walks the Sv39 page table for `vaddr`, updating A/D bits, and returns
-/// the physical address.
+/// the physical address and the leaf's permissions.
 ///
 /// # Errors
 /// A page fault for an invalid or forbidden translation, or an access fault
@@ -95,7 +125,7 @@ pub fn walk<B: Bus>(
     ctx: &Context,
     vaddr: u64,
     access: Access,
-) -> Result<u64, Exception> {
+) -> Result<Translation, Exception> {
     let fault = || access.page_fault(vaddr);
 
     // Bits 63:39 must all equal bit 38.
@@ -126,19 +156,7 @@ pub fn walk<B: Bus>(
             continue;
         }
 
-        // A leaf: check permissions.
-        let allowed = match access {
-            Access::Fetch => pte & PTE_X != 0,
-            Access::Load => pte & PTE_R != 0 || (ctx.mxr && pte & PTE_X != 0),
-            Access::Store => pte & PTE_W != 0,
-        };
-        let user_page = pte & PTE_U != 0;
-        let privilege_ok = if ctx.user {
-            user_page
-        } else {
-            !user_page || (ctx.sum && access != Access::Fetch)
-        };
-        if !allowed || !privilege_ok {
+        if !permits(pte, access, ctx) {
             return Err(fault());
         }
 
@@ -161,7 +179,10 @@ pub fn walk<B: Bus>(
 
         let page_offset_bits = PAGE_SHIFT + low_ppn_bits;
         let offset_mask = (1 << page_offset_bits) - 1;
-        return Ok((ppn << PAGE_SHIFT) & !offset_mask | (vaddr & offset_mask));
+        return Ok(Translation {
+            paddr: (ppn << PAGE_SHIFT) & !offset_mask | (vaddr & offset_mask),
+            permissions: pte & PTE_PERMISSIONS,
+        });
     }
     Err(fault())
 }
@@ -173,12 +194,15 @@ struct TlbEntry {
     generation: u64,
     vpage: u64,
     ppage: u64,
+    /// The leaf's R/W/X/U bits, re-checked on every hit.
+    permissions: u64,
 }
 
 const EMPTY_TLB_ENTRY: TlbEntry = TlbEntry {
     generation: 0,
     vpage: 0,
     ppage: 0,
+    permissions: 0,
 };
 
 /// Direct-mapped TLBs for fetches, loads and stores.
@@ -220,23 +244,28 @@ impl Tlb {
         }
     }
 
+    /// Looks up `vaddr`. A hit whose permissions do not allow `access` in
+    /// `ctx` misses, so the caller walks the table and raises the fault.
     #[inline]
-    pub(crate) fn get(&mut self, vaddr: u64, access: Access) -> Option<u64> {
+    pub(crate) fn get(&mut self, vaddr: u64, access: Access, ctx: &Context) -> Option<u64> {
         let generation = self.generation;
         let vpage = vaddr >> PAGE_SHIFT;
         let entry = self.table(access)[vpage as usize % TLB_ENTRIES];
-        (entry.generation == generation && entry.vpage == vpage)
-            .then_some(entry.ppage << PAGE_SHIFT | (vaddr & (PAGE_SIZE - 1)))
+        (entry.generation == generation
+            && entry.vpage == vpage
+            && permits(entry.permissions, access, ctx))
+        .then_some(entry.ppage << PAGE_SHIFT | (vaddr & (PAGE_SIZE - 1)))
     }
 
     #[inline]
-    pub(crate) fn insert(&mut self, vaddr: u64, paddr: u64, access: Access) {
+    pub(crate) fn insert(&mut self, vaddr: u64, translation: Translation, access: Access) {
         let generation = self.generation;
         let vpage = vaddr >> PAGE_SHIFT;
         self.table(access)[vpage as usize % TLB_ENTRIES] = TlbEntry {
             generation,
             vpage,
-            ppage: paddr >> PAGE_SHIFT,
+            ppage: translation.paddr >> PAGE_SHIFT,
+            permissions: translation.permissions,
         };
     }
 }
@@ -300,7 +329,7 @@ mod tests {
     fn translates_a_4k_page_and_sets_a_and_d() {
         let mut mem = setup(PTE_R | PTE_W);
         assert_eq!(
-            walk(&mut mem, &ctx(false), 0x40_0123, Access::Load),
+            walk(&mut mem, &ctx(false), 0x40_0123, Access::Load).map(|t| t.paddr),
             Ok(0x8123)
         );
         assert_eq!(
@@ -308,7 +337,7 @@ mod tests {
             PTE_A
         );
         assert_eq!(
-            walk(&mut mem, &ctx(false), 0x40_0123, Access::Store),
+            walk(&mut mem, &ctx(false), 0x40_0123, Access::Store).map(|t| t.paddr),
             Ok(0x8123)
         );
         assert_eq!(
@@ -368,19 +397,69 @@ mod tests {
         mem.store(MID + 2 * 8, Size::Double, pte(0x200, PTE_R))
             .unwrap();
         assert_eq!(
-            walk(&mut mem, &ctx(false), 0x41_2345, Access::Load),
+            walk(&mut mem, &ctx(false), 0x41_2345, Access::Load).map(|t| t.paddr),
             Ok(0x21_2345)
         );
     }
 
     #[test]
     fn tlb_generations() {
+        let supervisor = ctx(false);
+        let page = Translation {
+            paddr: 0x8000_1234,
+            permissions: PTE_R | PTE_W,
+        };
         let mut tlb = Tlb::new();
-        assert_eq!(tlb.get(0x1234, Access::Load), None);
-        tlb.insert(0x1234, 0x8000_1234, Access::Load);
-        assert_eq!(tlb.get(0x1ff0, Access::Load), Some(0x8000_1ff0));
-        assert_eq!(tlb.get(0x1ff0, Access::Store), None);
+        assert_eq!(tlb.get(0x1234, Access::Load, &supervisor), None);
+        tlb.insert(0x1234, page, Access::Load);
+        assert_eq!(
+            tlb.get(0x1ff0, Access::Load, &supervisor),
+            Some(0x8000_1ff0)
+        );
+        assert_eq!(tlb.get(0x1ff0, Access::Store, &supervisor), None);
         tlb.flush();
-        assert_eq!(tlb.get(0x1ff0, Access::Load), None);
+        assert_eq!(tlb.get(0x1ff0, Access::Load, &supervisor), None);
+    }
+
+    /// TLB entries do not record the privilege or the SUM/MXR settings
+    /// they were walked under, so every hit must re-check them.
+    #[test]
+    fn tlb_hits_respect_privilege_sum_and_mxr() {
+        let mut tlb = Tlb::new();
+        let user_page = Translation {
+            paddr: 0x9000,
+            permissions: PTE_R | PTE_U,
+        };
+        tlb.insert(0x4000, user_page, Access::Load);
+        assert!(tlb.get(0x4000, Access::Load, &ctx(true)).is_some());
+        // The same entry must not serve S-mode unless SUM is set.
+        assert!(tlb.get(0x4000, Access::Load, &ctx(false)).is_none());
+        let sum = Context {
+            sum: true,
+            ..ctx(false)
+        };
+        assert!(tlb.get(0x4000, Access::Load, &sum).is_some());
+
+        let exec_only = Translation {
+            paddr: 0xa000,
+            permissions: PTE_X,
+        };
+        tlb.insert(0x5000, exec_only, Access::Load);
+        let mxr = Context {
+            mxr: true,
+            ..ctx(false)
+        };
+        assert!(tlb.get(0x5000, Access::Load, &mxr).is_some());
+        // Clearing MXR takes effect without a flush.
+        assert!(tlb.get(0x5000, Access::Load, &ctx(false)).is_none());
+
+        // A supervisor page cached for S-mode must not serve U-mode.
+        let supervisor_page = Translation {
+            paddr: 0xb000,
+            permissions: PTE_X,
+        };
+        tlb.insert(0x6000, supervisor_page, Access::Fetch);
+        assert!(tlb.get(0x6000, Access::Fetch, &ctx(false)).is_some());
+        assert!(tlb.get(0x6000, Access::Fetch, &ctx(true)).is_none());
     }
 }

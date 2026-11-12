@@ -364,8 +364,9 @@ impl Csrs {
     /// Writes a CSR, applying each field's WARL rules. The caller has already
     /// checked that the CSR exists, is accessible and is not read-only.
     ///
-    /// Returns `true` if the write may change address translation, so the
-    /// caller must flush the TLB.
+    /// Returns `true` if the write changed `satp`, so the caller must flush
+    /// the TLB. Other translation inputs (`MPRV`, `MPP`, `SUM`, `MXR`) are
+    /// re-checked on every TLB hit and need no flush.
     pub fn write(&mut self, csr: u16, value: u64) -> bool {
         match csr {
             MSTATUS => {
@@ -375,11 +376,9 @@ impl Csrs {
                     value &= !mstatus::MPP;
                 }
                 self.mstatus = (self.mstatus & !MSTATUS_WRITABLE) | value;
-                return true;
             }
             SSTATUS => {
                 self.mstatus = (self.mstatus & !SSTATUS_WRITABLE) | (value & SSTATUS_WRITABLE);
-                return true;
             }
             SATP => {
                 let mode = value >> 60;
