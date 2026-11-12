@@ -39,8 +39,8 @@ const MEDELEG: u64 = 1 << 0
     | 1 << 13
     | 1 << 15;
 
-/// The `ISA` the device tree advertises: what the hart implements, minus F
-/// and D until phase 3.
+/// The ISA extensions the device tree advertises: everything the hart
+/// implements.
 const ISA_EXTENSIONS: [&str; 10] = [
     "i", "m", "a", "f", "d", "c", "zicsr", "zifencei", "zicntr", "sstc",
 ];
