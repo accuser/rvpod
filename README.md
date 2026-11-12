@@ -4,12 +4,11 @@ A riscv64 system emulator in Rust that compiles to WebAssembly, boots a
 minimal Linux kernel in a browser tab, and runs unmodified riscv64 OCI
 containers with `crun` — entirely client-side.
 
-> **Status: phase 2a (S-mode and Sv39) complete.** The hart runs RV64IMAC
-> in machine, supervisor and user mode, with trap delegation, interrupts and
-> Sv39 virtual memory. Every integer, atomic and compressed riscv-tests suite
-> passes in both the physical and virtual-memory environments, as do all
-> `rv64si` tests. Next is phase 2b: the CLINT, PLIC, UART, device tree and SBI,
-> then booting Linux.
+> **Status: phase 2 (privileged architecture and platform) complete.** The
+> hart runs RV64IMAC in M, S and U mode with interrupts and Sv39, on a
+> board with a CLINT, PLIC and 16550 UART, and the SBI is served from Rust.
+> A Linux 6.18 kernel boots to a shell natively in under two seconds. Next is
+> phase 3: the F and D extensions.
 
 ## Roadmap
 
@@ -30,11 +29,11 @@ containers with `crun` — entirely client-side.
 
 | Crate | Responsibility |
 | --- | --- |
-| `rvpod-core` | Hart state, decoder and interpreter; later CSRs, traps and the Sv39 MMU. `no_std`. |
-| `rvpod-devices` | CLINT, PLIC, UART and virtio devices (from phase 2). |
-| `rvpod-sbi` | The SBI, served in Rust when the guest traps to M-mode (from phase 2). |
-| `rvpod-machine` | The board: RAM, memory map, ELF loading, HTIF `tohost`, and later boot and snapshots. |
-| `rvpod-cli` | The native `rvpod` runner: tracing, conformance tests, snapshot building. |
+| `rvpod-core` | Hart state, decoder, interpreter, CSRs, traps, interrupts and the Sv39 MMU. `no_std`. |
+| `rvpod-devices` | CLINT, PLIC and 16550 UART; virtio devices from phase 4. |
+| `rvpod-sbi` | The SBI 2.0 calls a Linux guest needs, served in Rust instead of M-mode firmware. |
+| `rvpod-machine` | The board: RAM, memory map, timer and interrupt wiring, ELF loading, Linux boot and the device tree. |
+| `rvpod-cli` | The native `rvpod` runner: bare-metal programs with tracing, and Linux with a console. |
 
 The core reaches the rest of the machine only through the `Bus` trait, so the
 same code runs natively and as WebAssembly.
@@ -74,6 +73,31 @@ cargo install wasmtime-cli   # or see https://wasmtime.dev
 CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime run --dir=$PWD::$PWD" \
   cargo test --workspace --target wasm32-wasip1
 ```
+
+### Booting Linux
+
+```sh
+# Debian or Ubuntu
+sudo apt-get install gcc-riscv64-linux-gnu bc flex bison libelf-dev cpio rsync
+
+bash scripts/build-linux.sh     # kernel Image and initramfs in target/linux/
+cargo run --release -p rvpod-cli -- linux target/linux/Image \
+  --initrd target/linux/initramfs.cpio
+```
+
+The guest console is connected to the terminal. Until the F and D
+extensions land in phase 3, the kernel is built without FPU support and
+`/init` is a small soft-float shell (`guest/init.c`); try `cat /proc/cpuinfo`
+and `poweroff`. The boot test drives the same guest:
+
+```sh
+cargo test --release -p rvpod-machine --test linux_boot -- --nocapture
+```
+
+### Comparing against Spike
+
+`scripts/lockstep.sh <elf>` runs a bare-metal program on Spike and on rvpod
+and reports the first instruction where their commit logs differ.
 
 ### Running a program
 

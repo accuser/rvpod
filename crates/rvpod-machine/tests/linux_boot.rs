@@ -16,7 +16,7 @@ use rvpod_machine::{LinuxImage, Machine, Outcome, Reset};
 
 const RAM_SIZE: usize = 128 << 20;
 /// Enough for the kernel to boot and the shell to answer, with headroom.
-const STEP_BUDGET: u64 = 2_000_000_000;
+const STEP_BUDGET: u64 = 500_000_000;
 const SLICE: u64 = 1_000_000;
 const PROMPT: &str = "rvpod# ";
 
@@ -78,7 +78,8 @@ fn boots_to_a_shell_and_powers_off() {
     run_until(&mut machine, &mut console, PROMPT);
 
     machine.console_input(b"echo hello from rvpod\n");
-    run_until(&mut machine, &mut console, "hello from rvpod\n");
+    // The tty echoes the command line, so match the output line itself.
+    run_until(&mut machine, &mut console, "\nhello from rvpod");
     run_until(&mut machine, &mut console, PROMPT);
 
     machine.console_input(b"cat /proc/cpuinfo\n");

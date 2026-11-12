@@ -62,3 +62,29 @@ jobs:
         env:
           CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime run --dir=${{ github.workspace }}::${{ github.workspace }}
         run: cargo test --workspace --target wasm32-wasip1 -- --nocapture
+
+  linux:
+    name: Boot Linux
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install the RISC-V Linux cross-compiler
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q gcc-riscv64-linux-gnu bc flex bison libelf-dev cpio rsync
+      - name: Cache the guest kernel and initramfs
+        id: guest
+        uses: actions/cache@v4
+        with:
+          path: target/linux
+          key: linux-${{ runner.os }}-${{ hashFiles('scripts/build-linux.sh', 'guest/**') }}
+      - name: Build the guest
+        if: steps.guest.outputs.cache-hit != 'true'
+        run: bash scripts/build-linux.sh
+
+      - name: Boot Linux to a shell and power off
+        run: cargo test --release -p rvpod-machine --test linux_boot -- --nocapture
