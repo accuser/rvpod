@@ -16,9 +16,11 @@
 //! so a guest that stalls or idles forever fails the test instead of
 //! hanging it.
 //!
-//! The test runs the release-mode emulator's worth of instructions, so run
-//! it with `--release` (`cargo test --release -p rvpod-machine --test
-//! linux_boot -- --nocapture`); in debug builds it is slow but still passes.
+//! The tests run the release-mode emulator's worth of instructions, so run
+//! them with `--release` (`cargo test --release -p rvpod-machine --test
+//! linux_boot -- --nocapture --test-threads 1`); in debug builds they are
+//! slow but still pass. One thread keeps two 512 MiB guests (plus their
+//! disks) from competing for a small machine against wall-clock limits.
 
 use std::fs;
 use std::path::PathBuf;
@@ -215,11 +217,19 @@ fn boots_alpine_from_disk_with_apk_offline() {
 
     // apk's database lists what provisioning installed, with no network
     // and nothing to warn about.
-    machine.console_input(b"apk info -e python3 sqlite-libs && apk info | wc -l\n");
-    run_until(&mut machine, &mut console, "\npython3");
-    let answer = run_until(&mut machine, &mut console, PROMPT);
+    machine.console_input(b"apk info -e python3 sqlite-libs && echo count $(apk info | wc -l)\n");
+    let head = run_until(&mut machine, &mut console, "\npython3");
+    let answer = head + &run_until(&mut machine, &mut console, PROMPT);
     assert!(answer.contains("sqlite-libs"), "{answer}");
     assert!(!answer.contains("WARNING"), "apk warned:{answer}");
+    // The minirootfs's 16 packages plus the 15 provisioning installed.
+    let count: usize = answer
+        .split("\ncount ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no package count in:{answer}"));
+    assert!(count >= 31, "only {count} packages installed:{answer}");
 
     machine
         .console_input(b"python3 -c 'import sqlite3; print(\"sqlite\", sqlite3.sqlite_version)'\n");

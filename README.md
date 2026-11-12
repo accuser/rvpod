@@ -97,7 +97,7 @@ CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime run --dir=$PWD::$PWD" \
 
 ```sh
 # Debian or Ubuntu
-sudo apt-get install gcc-riscv64-linux-gnu bc flex bison libelf-dev cpio e2fsprogs
+sudo apt-get install gcc-riscv64-linux-gnu bc flex bison libelf-dev cpio e2fsprogs fakeroot
 
 bash scripts/build-linux.sh     # kernel Image, initramfs and a test disk in target/linux/
 cargo run --release -p rvpod-cli -- linux target/linux/Image \
@@ -136,7 +136,7 @@ signatures (its release GPG key, then the repository's RSA keys) before
 pinning it. The boot test drives the same guest:
 
 ```sh
-cargo test --release -p rvpod-machine --test linux_boot -- --nocapture
+cargo test --release -p rvpod-machine --test linux_boot -- --nocapture --test-threads 1
 ```
 
 ### Comparing against Spike

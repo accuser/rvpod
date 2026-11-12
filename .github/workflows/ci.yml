@@ -92,7 +92,11 @@ jobs:
       - name: Install the RISC-V Linux cross-compiler
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q gcc-riscv64-linux-gnu bc flex bison libelf-dev cpio e2fsprogs
+          sudo apt-get install -y -q gcc-riscv64-linux-gnu bc flex bison libelf-dev cpio e2fsprogs fakeroot
+      # rootfs.ext4 is made by booting it in rvpod, but the key leaves out
+      # the emulator's source on purpose: a change there would otherwise
+      # rebuild the guest on almost every push. The boot tests below still
+      # run the current emulator against the cached guest.
       - name: Cache the guest kernel, initramfs and root disk
         id: guest
         uses: actions/cache@v4
@@ -109,4 +113,4 @@ jobs:
       - name: Boot from the initramfs and from the Alpine root disk
         env:
           RVPOD_REQUIRE_LINUX: 1
-        run: cargo test --release -p rvpod-machine --test linux_boot -- --nocapture
+        run: cargo test --release -p rvpod-machine --test linux_boot -- --nocapture --test-threads 1
