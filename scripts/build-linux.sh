@@ -96,10 +96,11 @@ cp "$KERNEL_BUILD/arch/riscv/boot/Image" "$OUT/Image"
 cc -O2 -o "$KERNEL_BUILD/gen_init_cpio" "$KERNEL_SRC/usr/gen_init_cpio.c"
 
 echo "assembling the Alpine userland"
-case "$ROOTFS" in
-  "$ROOT"/.guest-build/*) rm -rf "$ROOTFS" ;;
-  *) echo "refusing to clear unexpected rootfs path $ROOTFS" >&2; exit 1 ;;
-esac
+# A package may ship read-only directories; make the old tree removable.
+if [ -d "$ROOTFS" ]; then
+  chmod -R u+rwX "$ROOTFS"
+  rm -rf "$ROOTFS"
+fi
 mkdir -p "$ROOTFS"
 while read -r kind path sha256; do
   case "$kind" in
@@ -109,10 +110,18 @@ while read -r kind path sha256; do
   file=$DOWNLOADS/${path##*/}
   fetch "$ALPINE_MIRROR/$path" "$file" "$sha256"
   # A package is gzipped tar segments: signature, control data, files.
-  # Keep only the files; install scripts are not run.
-  tar -xzf "$file" -C "$ROOTFS" --ignore-zeros --warning=no-unknown-keyword \
+  # Keep only the files; install scripts are not run. Modes come from the
+  # archive whatever the builder's umask, so every host builds the same
+  # tree (including /tmp's sticky bit).
+  #
+  # The packages are not recorded in lib/apk/db/installed, so apk in the
+  # guest does not know about them. That matters once the guest boots from
+  # a disk it can upgrade (phase 4), which will install packages with apk
+  # proper instead.
+  (umask 022 && tar -xzf "$file" -C "$ROOTFS" --same-permissions \
+    --ignore-zeros --warning=no-unknown-keyword \
     --exclude='.SIGN.*' --exclude='.PKGINFO' \
-    --exclude='.pre-*' --exclude='.post-*' --exclude='.trigger'
+    --exclude='.pre-*' --exclude='.post-*' --exclude='.trigger')
 done < "$ROOT/guest/alpine.lock"
 install -m 755 "$ROOT/guest/init" "$ROOTFS/init"
 

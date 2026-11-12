@@ -104,12 +104,15 @@ cargo run --release -p rvpod-cli -- linux target/linux/Image \
   --initrd target/linux/initramfs.cpio
 ```
 
-The guest console is connected to the terminal. The initramfs is Alpine's
+The guest console is connected to the terminal, and the guest gets 512 MiB
+of RAM unless `--ram-mib` says otherwise. The initramfs is Alpine's
 riscv64 minirootfs plus `python3` and its dependencies, and `/init`
 (`guest/init`) starts a busybox shell; try `cat /proc/cpuinfo`, `python3`,
 and `poweroff -f` to finish. The Alpine files are pinned by SHA-256 in
 `guest/alpine.lock`; to change the package set, edit `guest/packages` and
-run `scripts/alpine-lock.py`. The boot test drives the same guest:
+run `scripts/alpine-lock.py`, which verifies every file against Alpine's
+signatures (its release GPG key, then the repository's RSA keys) before
+pinning it. The boot test drives the same guest:
 
 ```sh
 cargo test --release -p rvpod-machine --test linux_boot -- --nocapture

@@ -161,7 +161,8 @@ fn run_linux(args: &Args) -> Result<ExitCode, String> {
     let initrd = args.initrd.as_deref().map(read).transpose()?;
     let cmdline = args.append.as_deref().unwrap_or(DEFAULT_CMDLINE);
 
-    let mut machine = Machine::new(args.ram_mib.unwrap_or(256) << 20);
+    // The Alpine initramfs is unpacked into RAM, and Python needs room too.
+    let mut machine = Machine::new(args.ram_mib.unwrap_or(512) << 20);
     // Sleep through idle time instead of skipping it, so an idle guest
     // costs no host CPU and its clock keeps pace with the wall clock.
     machine.pace_idle = true;
