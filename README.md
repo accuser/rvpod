@@ -4,10 +4,12 @@ A riscv64 system emulator in Rust that compiles to WebAssembly, boots a
 minimal Linux kernel in a browser tab, and runs unmodified riscv64 OCI
 containers with `crun` — entirely client-side.
 
-> **Status: phase 1 (user-level ISA) complete.** The hart runs RV64IMAC
-> with Zicsr and Zifencei in machine and user mode, with traps to M-mode
-> and a decode cache. All `rv64ui`, `rv64um`, `rv64ua` and `rv64uc` `-p`
-> tests pass. Next is phase 2: S-mode, Sv39 and the platform devices.
+> **Status: phase 2a (S-mode and Sv39) complete.** The hart runs RV64IMAC
+> in machine, supervisor and user mode, with trap delegation, interrupts and
+> Sv39 virtual memory. Every integer, atomic and compressed riscv-tests suite
+> passes in both the physical and virtual-memory environments, as do all
+> `rv64si` tests. Next is phase 2b: the CLINT, PLIC, UART, device tree and SBI,
+> then booting Linux.
 
 ## Roadmap
 
