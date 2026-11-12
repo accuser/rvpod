@@ -1,16 +1,32 @@
 //! The control and status register file.
 //!
-//! # Phase 1 status
+//! # Status
 //!
-//! Machine mode and user mode only. Implements the machine trap CSRs, the
-//! counters (`cycle`, `instret`), `mcounteren`, `menvcfg`, and PMP registers
-//! that read as zero (no PMP entries). `time` and the supervisor CSRs arrive
-//! with the CLINT and S-mode in phase 2. Any other address is illegal.
+//! Machine, supervisor and user mode. Implements the machine and supervisor
+//! trap CSRs, trap delegation, `satp` (Bare and Sv39), the counters
+//! (`cycle`, `instret`) with `mcounteren`/`scounteren`, `menvcfg`/`senvcfg`,
+//! and PMP registers that read as zero (no PMP entries). `time` and Sstc's
+//! `stimecmp` arrive with the CLINT in phase 2b. Any other address is
+//! illegal.
 
+use crate::mmu::{SATP_MODE_BARE, SATP_MODE_SV39};
 use crate::trace::Privilege;
+use crate::trap::irq;
 
 /// CSR addresses.
 pub mod addr {
+    pub const SSTATUS: u16 = 0x100;
+    pub const SIE: u16 = 0x104;
+    pub const STVEC: u16 = 0x105;
+    pub const SCOUNTEREN: u16 = 0x106;
+    pub const SENVCFG: u16 = 0x10a;
+    pub const SSCRATCH: u16 = 0x140;
+    pub const SEPC: u16 = 0x141;
+    pub const SCAUSE: u16 = 0x142;
+    pub const STVAL: u16 = 0x143;
+    pub const SIP: u16 = 0x144;
+    pub const SATP: u16 = 0x180;
+
     pub const CYCLE: u16 = 0xc00;
     pub const TIME: u16 = 0xc01;
     pub const INSTRET: u16 = 0xc02;
@@ -18,6 +34,8 @@ pub mod addr {
 
     pub const MSTATUS: u16 = 0x300;
     pub const MISA: u16 = 0x301;
+    pub const MEDELEG: u16 = 0x302;
+    pub const MIDELEG: u16 = 0x303;
     pub const MIE: u16 = 0x304;
     pub const MTVEC: u16 = 0x305;
     pub const MCOUNTEREN: u16 = 0x306;
@@ -48,42 +66,94 @@ pub mod addr {
 #[allow(clippy::wildcard_imports)] // the address table reads best unqualified
 use addr::*;
 
-/// `mstatus` fields.
+/// `mstatus` and `sstatus` fields.
 pub mod mstatus {
+    pub const SIE: u64 = 1 << 1;
     pub const MIE: u64 = 1 << 3;
+    pub const SPIE: u64 = 1 << 5;
     pub const MPIE: u64 = 1 << 7;
+    pub const SPP: u64 = 1 << 8;
     pub const MPP_SHIFT: u32 = 11;
     pub const MPP: u64 = 0b11 << MPP_SHIFT;
     pub const MPRV: u64 = 1 << 17;
+    pub const SUM: u64 = 1 << 18;
+    pub const MXR: u64 = 1 << 19;
+    pub const TVM: u64 = 1 << 20;
+    pub const TW: u64 = 1 << 21;
+    pub const TSR: u64 = 1 << 22;
     /// `UXL` = 2 (64-bit), read-only.
     pub const UXL_64: u64 = 2 << 32;
+    /// `SXL` = 2 (64-bit), read-only.
+    pub const SXL_64: u64 = 2 << 34;
 }
 
-/// `misa`: RV64 with A, C, I, M and U.
-pub const MISA_VALUE: u64 = 2 << 62 | 1 << 0 | 1 << 2 | 1 << 8 | 1 << 12 | 1 << 20;
+/// `misa`: RV64 with A, C, I, M, S and U.
+pub const MISA_VALUE: u64 = 2 << 62 | 1 << 0 | 1 << 2 | 1 << 8 | 1 << 12 | 1 << 18 | 1 << 20;
 
-const MSTATUS_WRITABLE: u64 = mstatus::MIE | mstatus::MPIE | mstatus::MPP | mstatus::MPRV;
-const MIE_WRITABLE: u64 = 1 << 3 | 1 << 7 | 1 << 11; // MSIE, MTIE, MEIE
-const MCOUNTEREN_WRITABLE: u64 = 0b111; // CY, TM, IR
-const MENVCFG_WRITABLE: u64 = 1; // FIOM
+const MSTATUS_WRITABLE: u64 = mstatus::SIE
+    | mstatus::MIE
+    | mstatus::SPIE
+    | mstatus::MPIE
+    | mstatus::SPP
+    | mstatus::MPP
+    | mstatus::MPRV
+    | mstatus::SUM
+    | mstatus::MXR
+    | mstatus::TVM
+    | mstatus::TW
+    | mstatus::TSR;
+/// The `mstatus` bits visible through `sstatus`.
+const SSTATUS_VISIBLE: u64 =
+    mstatus::SIE | mstatus::SPIE | mstatus::SPP | mstatus::SUM | mstatus::MXR | mstatus::UXL_64;
+const SSTATUS_WRITABLE: u64 =
+    mstatus::SIE | mstatus::SPIE | mstatus::SPP | mstatus::SUM | mstatus::MXR;
+
+/// Interrupt enable/pending bits that exist: SSI, MSI, STI, MTI, SEI, MEI.
+const INTERRUPTS: u64 =
+    1 << irq::SSI | 1 << irq::MSI | 1 << irq::STI | 1 << irq::MTI | 1 << irq::SEI | 1 << irq::MEI;
+/// Supervisor interrupts, the only ones that can be delegated.
+const SUPERVISOR_INTERRUPTS: u64 = 1 << irq::SSI | 1 << irq::STI | 1 << irq::SEI;
+/// `mip` bits software can write (the machine bits come from devices).
+const MIP_WRITABLE: u64 = SUPERVISOR_INTERRUPTS;
+/// Delegable exceptions: all but ECALL from M (11) and the reserved 10 and 14.
+const MEDELEG_WRITABLE: u64 = 0xb3ff;
+const COUNTEREN_WRITABLE: u64 = 0b111; // CY, TM, IR
+const ENVCFG_WRITABLE: u64 = 1; // FIOM
+/// `satp` fields: MODE (63:60), ASID (59:44), PPN (43:0).
+const SATP_WRITABLE: u64 = 0xf << 60 | 0xffff << 44 | ((1 << 44) - 1);
 
 /// The access was not allowed: the hart raises an illegal-instruction
 /// exception.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IllegalCsr;
 
-/// Machine-mode CSR state.
+/// CSR state.
 #[derive(Clone, Debug)]
 pub struct Csrs {
     pub mstatus: u64,
+    pub medeleg: u64,
+    pub mideleg: u64,
+    pub mie: u64,
+    /// The software-writable `mip` bits (SSIP, STIP, SEIP).
+    pub mip_sw: u64,
+    /// The `mip` bits driven by devices (MSIP, MTIP, MEIP, and SEIP from
+    /// the interrupt controller). Read as `mip_sw | mip_hw`.
+    pub mip_hw: u64,
     pub mtvec: u64,
+    pub mcounteren: u64,
+    pub menvcfg: u64,
+    pub mscratch: u64,
     pub mepc: u64,
     pub mcause: u64,
     pub mtval: u64,
-    pub mscratch: u64,
-    pub mie: u64,
-    pub mcounteren: u64,
-    pub menvcfg: u64,
+    pub stvec: u64,
+    pub scounteren: u64,
+    pub senvcfg: u64,
+    pub sscratch: u64,
+    pub sepc: u64,
+    pub scause: u64,
+    pub stval: u64,
+    pub satp: u64,
     pub mcycle: u64,
     pub minstret: u64,
     /// Set when the current instruction wrote `mcycle`, so the written value
@@ -97,15 +167,27 @@ pub struct Csrs {
 impl Default for Csrs {
     fn default() -> Self {
         Self {
-            mstatus: mstatus::UXL_64,
+            mstatus: mstatus::UXL_64 | mstatus::SXL_64,
+            medeleg: 0,
+            mideleg: 0,
+            mie: 0,
+            mip_sw: 0,
+            mip_hw: 0,
             mtvec: 0,
+            mcounteren: 0,
+            menvcfg: 0,
+            mscratch: 0,
             mepc: 0,
             mcause: 0,
             mtval: 0,
-            mscratch: 0,
-            mie: 0,
-            mcounteren: 0,
-            menvcfg: 0,
+            stvec: 0,
+            scounteren: 0,
+            senvcfg: 0,
+            sscratch: 0,
+            sepc: 0,
+            scause: 0,
+            stval: 0,
+            satp: 0,
             mcycle: 0,
             minstret: 0,
             mcycle_written: false,
@@ -121,15 +203,28 @@ pub const fn is_read_only(csr: u16) -> bool {
 }
 
 /// Returns `true` if `csr` names a CSR this hart implements. `time` arrives
-/// with the CLINT in phase 2.
+/// with the CLINT in phase 2b.
 #[must_use]
 pub const fn exists(csr: u16) -> bool {
     csr != TIME
         && matches!(
             csr,
-            CYCLE..=HPMCOUNTER31
+            SSTATUS
+                | SIE
+                | STVEC
+                | SCOUNTEREN
+                | SENVCFG
+                | SSCRATCH
+                | SEPC
+                | SCAUSE
+                | STVAL
+                | SIP
+                | SATP
+                | CYCLE..=HPMCOUNTER31
                 | MSTATUS
                 | MISA
+                | MEDELEG
+                | MIDELEG
                 | MIE
                 | MTVEC
                 | MCOUNTEREN
@@ -154,39 +249,70 @@ pub const fn exists(csr: u16) -> bool {
         )
 }
 
-/// Checks that `privilege` may access `csr` at all, without reading it.
-///
-/// # Errors
-/// [`IllegalCsr`] if the CSR does not exist or needs a higher privilege.
-pub const fn check_access(csr: u16, privilege: Privilege) -> Result<(), IllegalCsr> {
-    if (privilege as u16) < (csr >> 8) & 0b11 || !exists(csr) {
-        Err(IllegalCsr)
-    } else {
-        Ok(())
+/// Decodes a 2-bit `MPP`-style field into a privilege level.
+const fn privilege_from_bits(bits: u64) -> Privilege {
+    match bits & 0b11 {
+        0 => Privilege::User,
+        1 => Privilege::Supervisor,
+        _ => Privilege::Machine,
     }
 }
 
 impl Csrs {
-    /// The value of `mstatus.MPP` as a privilege level.
+    /// `mstatus.MPP` as a privilege level.
     #[must_use]
-    pub fn mpp(&self) -> Privilege {
-        if (self.mstatus & mstatus::MPP) >> mstatus::MPP_SHIFT == 3 {
-            Privilege::Machine
+    pub const fn mpp(&self) -> Privilege {
+        privilege_from_bits(self.mstatus >> mstatus::MPP_SHIFT)
+    }
+
+    /// `mstatus.SPP` as a privilege level.
+    #[must_use]
+    pub const fn spp(&self) -> Privilege {
+        if self.mstatus & mstatus::SPP != 0 {
+            Privilege::Supervisor
         } else {
             Privilege::User
+        }
+    }
+
+    /// The full value of `mip`.
+    #[must_use]
+    pub const fn mip(&self) -> u64 {
+        self.mip_sw | self.mip_hw
+    }
+
+    /// Checks that `privilege` may access `csr` at all, without reading it.
+    ///
+    /// # Errors
+    /// [`IllegalCsr`] if the CSR does not exist, needs a higher privilege, or
+    /// is `satp` accessed from S-mode while `mstatus.TVM` is set.
+    pub const fn check_access(&self, csr: u16, privilege: Privilege) -> Result<(), IllegalCsr> {
+        let tvm = csr == SATP
+            && privilege as u8 == Privilege::Supervisor as u8
+            && self.mstatus & mstatus::TVM != 0;
+        if (privilege as u16) < (csr >> 8) & 0b11 || !exists(csr) || tvm {
+            Err(IllegalCsr)
+        } else {
+            Ok(())
         }
     }
 
     /// Reads a CSR from `privilege`.
     ///
     /// # Errors
-    /// [`IllegalCsr`] if the CSR does not exist or `privilege` may not access it.
+    /// [`IllegalCsr`] if [`Csrs::check_access`] fails, or a user-level counter
+    /// is not enabled for `privilege`.
     pub fn read(&self, csr: u16, privilege: Privilege) -> Result<u64, IllegalCsr> {
-        check_access(csr, privilege)?;
+        self.check_access(csr, privilege)?;
         Ok(match csr {
             CYCLE..=HPMCOUNTER31 => {
-                let index = u32::from(csr - CYCLE);
-                if privilege != Privilege::Machine && self.mcounteren & (1 << index) == 0 {
+                let bit = 1 << (csr - CYCLE);
+                let enabled = match privilege {
+                    Privilege::Machine => true,
+                    Privilege::Supervisor => self.mcounteren & bit != 0,
+                    Privilege::User => self.mcounteren & self.scounteren & bit != 0,
+                };
+                if !enabled {
                     return Err(IllegalCsr);
                 }
                 match csr {
@@ -195,8 +321,21 @@ impl Csrs {
                     _ => 0,
                 }
             }
+            SSTATUS => self.mstatus & SSTATUS_VISIBLE,
+            SIE => self.mie & self.mideleg,
+            STVEC => self.stvec,
+            SCOUNTEREN => self.scounteren,
+            SENVCFG => self.senvcfg,
+            SSCRATCH => self.sscratch,
+            SEPC => self.sepc,
+            SCAUSE => self.scause,
+            STVAL => self.stval,
+            SIP => self.mip() & self.mideleg,
+            SATP => self.satp,
             MSTATUS => self.mstatus,
             MISA => MISA_VALUE,
+            MEDELEG => self.medeleg,
+            MIDELEG => self.mideleg,
             MIE => self.mie,
             MTVEC => self.mtvec,
             MCOUNTEREN => self.mcounteren,
@@ -205,10 +344,10 @@ impl Csrs {
             MEPC => self.mepc,
             MCAUSE => self.mcause,
             MTVAL => self.mtval,
+            MIP => self.mip(),
             MCYCLE => self.mcycle,
             MINSTRET => self.minstret,
-            MIP
-            | MCOUNTINHIBIT
+            MCOUNTINHIBIT
             | MHPMEVENT3..=MHPMEVENT31
             | MHPMCOUNTER3..=MHPMCOUNTER31
             | PMPCFG0..=PMPCFG15
@@ -224,32 +363,57 @@ impl Csrs {
 
     /// Writes a CSR, applying each field's WARL rules. The caller has already
     /// checked that the CSR exists, is accessible and is not read-only.
-    pub fn write(&mut self, csr: u16, value: u64) {
+    ///
+    /// Returns `true` if the write changed `satp`, so the caller must flush
+    /// the TLB. Other translation inputs (`MPRV`, `MPP`, `SUM`, `MXR`) are
+    /// re-checked on every TLB hit and need no flush.
+    pub fn write(&mut self, csr: u16, value: u64) -> bool {
         match csr {
             MSTATUS => {
-                // MPP holds only legal levels: M stays M, anything else is U.
                 let mut value = value & MSTATUS_WRITABLE;
-                if value & mstatus::MPP != mstatus::MPP {
+                // MPP = 2 is reserved; treat it as U.
+                if value & mstatus::MPP == 2 << mstatus::MPP_SHIFT {
                     value &= !mstatus::MPP;
                 }
                 self.mstatus = (self.mstatus & !MSTATUS_WRITABLE) | value;
             }
-            MIE => self.mie = value & MIE_WRITABLE,
-            // Modes 2 and 3 are reserved; fall back to direct mode.
-            MTVEC => {
-                self.mtvec = if value & 0b11 >= 2 {
-                    value & !0b11
-                } else {
-                    value
+            SSTATUS => {
+                self.mstatus = (self.mstatus & !SSTATUS_WRITABLE) | (value & SSTATUS_WRITABLE);
+            }
+            SATP => {
+                let mode = value >> 60;
+                // A write with an unsupported mode has no effect at all.
+                if mode == SATP_MODE_BARE || mode == SATP_MODE_SV39 {
+                    self.satp = value & SATP_WRITABLE;
+                    return true;
                 }
             }
-            MCOUNTEREN => self.mcounteren = value & MCOUNTEREN_WRITABLE,
-            MENVCFG => self.menvcfg = value & MENVCFG_WRITABLE,
+            MEDELEG => self.medeleg = value & MEDELEG_WRITABLE,
+            MIDELEG => self.mideleg = value & SUPERVISOR_INTERRUPTS,
+            MIE => self.mie = value & INTERRUPTS,
+            MIP => self.mip_sw = value & MIP_WRITABLE,
+            SIE => self.mie = (self.mie & !self.mideleg) | (value & self.mideleg & INTERRUPTS),
+            SIP => {
+                // Only SSIP is writable through sip, and only when delegated.
+                let mask = 1 << irq::SSI & self.mideleg;
+                self.mip_sw = (self.mip_sw & !mask) | (value & mask);
+            }
+            // Modes 2 and 3 are reserved; fall back to direct mode.
+            MTVEC => self.mtvec = legal_tvec(value),
+            STVEC => self.stvec = legal_tvec(value),
+            MCOUNTEREN => self.mcounteren = value & COUNTEREN_WRITABLE,
+            SCOUNTEREN => self.scounteren = value & COUNTEREN_WRITABLE,
+            MENVCFG => self.menvcfg = value & ENVCFG_WRITABLE,
+            SENVCFG => self.senvcfg = value & ENVCFG_WRITABLE,
             MSCRATCH => self.mscratch = value,
+            SSCRATCH => self.sscratch = value,
             // With the C extension, only bit 0 is always zero.
             MEPC => self.mepc = value & !1,
+            SEPC => self.sepc = value & !1,
             MCAUSE => self.mcause = value,
+            SCAUSE => self.scause = value,
             MTVAL => self.mtval = value,
+            STVAL => self.stval = value,
             MCYCLE => {
                 self.mcycle = value;
                 self.mcycle_written = true;
@@ -261,6 +425,7 @@ impl Csrs {
             // misa is not writable; the rest read as zero.
             _ => {}
         }
+        false
     }
 
     /// Called once per retired instruction.
@@ -280,48 +445,98 @@ impl Csrs {
     }
 }
 
+const fn legal_tvec(value: u64) -> u64 {
+    if value & 0b11 >= 2 {
+        value & !0b11
+    } else {
+        value
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn user_mode_cannot_touch_machine_csrs() {
+    fn lower_modes_cannot_touch_higher_csrs() {
         let csrs = Csrs::default();
-        assert_eq!(csrs.read(addr::MSTATUS, Privilege::User), Err(IllegalCsr));
-        assert!(csrs.read(addr::MSTATUS, Privilege::Machine).is_ok());
+        assert_eq!(csrs.read(MSTATUS, Privilege::User), Err(IllegalCsr));
+        assert_eq!(csrs.read(MSTATUS, Privilege::Supervisor), Err(IllegalCsr));
+        assert_eq!(csrs.read(SSTATUS, Privilege::User), Err(IllegalCsr));
+        assert!(csrs.read(SSTATUS, Privilege::Supervisor).is_ok());
+        assert!(csrs.read(MSTATUS, Privilege::Machine).is_ok());
     }
 
     #[test]
-    fn user_counters_need_mcounteren() {
+    fn counters_need_mcounteren_and_scounteren() {
         let mut csrs = Csrs::default();
-        assert_eq!(csrs.read(addr::INSTRET, Privilege::User), Err(IllegalCsr));
-        csrs.write(addr::MCOUNTEREN, 0b100);
-        assert_eq!(csrs.read(addr::INSTRET, Privilege::User), Ok(0));
-        assert_eq!(csrs.read(addr::CYCLE, Privilege::User), Err(IllegalCsr));
+        assert_eq!(csrs.read(INSTRET, Privilege::Supervisor), Err(IllegalCsr));
+        csrs.write(MCOUNTEREN, 0b100);
+        assert_eq!(csrs.read(INSTRET, Privilege::Supervisor), Ok(0));
+        assert_eq!(csrs.read(INSTRET, Privilege::User), Err(IllegalCsr));
+        csrs.write(SCOUNTEREN, 0b100);
+        assert_eq!(csrs.read(INSTRET, Privilege::User), Ok(0));
+        assert_eq!(csrs.read(CYCLE, Privilege::User), Err(IllegalCsr));
     }
 
     #[test]
     fn warl_fields() {
         let mut csrs = Csrs::default();
-        csrs.write(addr::MSTATUS, u64::MAX);
-        assert_eq!(csrs.mstatus, MSTATUS_WRITABLE | mstatus::UXL_64);
+        csrs.write(MSTATUS, u64::MAX);
+        assert_eq!(
+            csrs.mstatus,
+            MSTATUS_WRITABLE | mstatus::UXL_64 | mstatus::SXL_64
+        );
         assert_eq!(csrs.mpp(), Privilege::Machine);
-        // S-mode (1) is not implemented, so MPP becomes U.
-        csrs.write(addr::MSTATUS, 1 << mstatus::MPP_SHIFT);
+        csrs.write(MSTATUS, 1 << mstatus::MPP_SHIFT);
+        assert_eq!(csrs.mpp(), Privilege::Supervisor);
+        csrs.write(MSTATUS, 2 << mstatus::MPP_SHIFT);
         assert_eq!(csrs.mpp(), Privilege::User);
-        csrs.write(addr::MEPC, 0x8000_0003);
+        csrs.write(MEPC, 0x8000_0003);
         assert_eq!(csrs.mepc, 0x8000_0002);
-        csrs.write(addr::MTVEC, 0x8000_0003);
+        csrs.write(MTVEC, 0x8000_0003);
         assert_eq!(csrs.mtvec, 0x8000_0000);
+        csrs.write(MEDELEG, u64::MAX);
+        assert_eq!(
+            csrs.medeleg & (1 << 11),
+            0,
+            "ECALL from M is never delegated"
+        );
+    }
+
+    #[test]
+    fn sstatus_sie_and_sip_are_views() {
+        let mut csrs = Csrs::default();
+        csrs.write(SSTATUS, u64::MAX);
+        assert_eq!(csrs.mstatus & mstatus::MIE, 0, "sstatus cannot set MIE");
+        assert_ne!(csrs.mstatus & mstatus::SUM, 0);
+
+        csrs.write(MIDELEG, 1 << irq::STI);
+        csrs.write(SIE, u64::MAX);
+        assert_eq!(csrs.mie, 1 << irq::STI);
+        csrs.write(MIP, 1 << irq::STI | 1 << irq::SSI);
+        assert_eq!(csrs.read(SIP, Privilege::Supervisor), Ok(1 << irq::STI));
+    }
+
+    #[test]
+    fn satp_ignores_unsupported_modes_and_respects_tvm() {
+        let mut csrs = Csrs::default();
+        csrs.write(SATP, 9 << 60 | 0x1234); // Sv48: not supported
+        assert_eq!(csrs.satp, 0);
+        csrs.write(SATP, 8 << 60 | 0x1234);
+        assert_eq!(csrs.satp, 8 << 60 | 0x1234);
+        csrs.write(MSTATUS, mstatus::TVM);
+        assert_eq!(csrs.read(SATP, Privilege::Supervisor), Err(IllegalCsr));
+        assert!(csrs.read(SATP, Privilege::Machine).is_ok());
     }
 
     #[test]
     fn writing_one_counter_does_not_stop_the_other() {
         let mut csrs = Csrs::default();
-        csrs.write(addr::MCYCLE, 100);
+        csrs.write(MCYCLE, 100);
         csrs.retire();
         assert_eq!((csrs.mcycle, csrs.minstret), (100, 1));
-        csrs.write(addr::MINSTRET, 50);
+        csrs.write(MINSTRET, 50);
         csrs.retire();
         assert_eq!((csrs.mcycle, csrs.minstret), (101, 50));
         csrs.retire();
@@ -343,10 +558,9 @@ mod tests {
     #[test]
     fn unknown_and_absent_csrs_are_illegal() {
         let csrs = Csrs::default();
-        assert_eq!(csrs.read(0x180, Privilege::Machine), Err(IllegalCsr)); // satp
         assert_eq!(csrs.read(0x744, Privilege::Machine), Err(IllegalCsr)); // mnstatus
-        assert_eq!(csrs.read(addr::TIME, Privilege::Machine), Err(IllegalCsr));
-        assert!(is_read_only(addr::MHARTID));
-        assert!(!is_read_only(addr::MSTATUS));
+        assert_eq!(csrs.read(TIME, Privilege::Machine), Err(IllegalCsr));
+        assert!(is_read_only(MHARTID));
+        assert!(!is_read_only(MSTATUS));
     }
 }

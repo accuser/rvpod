@@ -1,11 +1,17 @@
-//! Hart state, the interpreter step and trap entry.
+//! Hart state, the interpreter step, address translation and trap entry.
 
 use crate::bus::{Bus, Size};
 use crate::cache::DecodeCache;
-use crate::csr::{self, Csrs, IllegalCsr, mstatus};
+use crate::csr::{Csrs, IllegalCsr, is_read_only, mstatus};
 use crate::decode::{AluOp, AmoOp, BranchOp, CsrOp, CsrSrc, Decoded, LoadOp, Op, decode, is_32bit};
+use crate::mmu::{self, Access, Context, SATP_MODE_SV39, Tlb};
 use crate::trace::Privilege;
-use crate::trap::{Exception, Trap};
+use crate::trap::{Exception, INTERRUPT, Trap, irq};
+
+const PAGE_SIZE: u64 = 4096;
+
+/// Interrupts destined for the same privilege level, highest priority first.
+const INTERRUPT_PRIORITY: [u64; 6] = [irq::MEI, irq::MSI, irq::MTI, irq::SEI, irq::SSI, irq::STI];
 
 /// Architectural state of one hart.
 #[derive(Clone, Debug)]
@@ -21,9 +27,12 @@ pub struct Hart {
     /// When set, `EBREAK` stops the hart and returns control to the host
     /// instead of trapping. A debugging aid for hand-written test programs.
     pub ebreak_halts: bool,
-    /// The address reserved by the last `LR`, if the reservation still holds.
+    /// The physical address reserved by the last `LR`, if the reservation
+    /// still holds.
     reservation: Option<u64>,
+    /// Decoded instructions, keyed by physical address.
     cache: DecodeCache,
+    tlb: Tlb,
 }
 
 /// Why the hart returned control to the host instead of stepping.
@@ -72,6 +81,7 @@ impl Hart {
             ebreak_halts: false,
             reservation: None,
             cache: DecodeCache::new(),
+            tlb: Tlb::new(),
         }
     }
 
@@ -90,16 +100,14 @@ impl Hart {
         let pc = self.pc;
         // The privilege the instruction executes in, before MRET changes it.
         let privilege = self.privilege;
-        let (raw, decoded) = match self.cache.get(pc) {
-            Some(hit) => hit,
-            None => match Self::fetch(bus, pc) {
-                Ok(raw) => {
-                    let decoded = decode(raw);
-                    self.cache.insert(pc, raw, decoded);
-                    (raw, decoded)
-                }
-                Err(exception) => return Ok(Event::Trap(self.take_trap(exception, pc))),
-            },
+
+        if let Some(code) = self.pending_interrupt() {
+            return Ok(Event::Trap(self.trap(INTERRUPT | code, 0, pc)));
+        }
+
+        let (raw, decoded) = match self.fetch(bus, pc) {
+            Ok(fetched) => fetched,
+            Err(exception) => return Ok(Event::Trap(self.take_exception(exception, pc))),
         };
 
         match self.execute(bus, pc, raw, decoded) {
@@ -124,50 +132,258 @@ impl Hart {
             }
             Err(exception) => {
                 self.csr.discard_step();
-                Ok(Event::Trap(self.take_trap(exception, pc)))
+                Ok(Event::Trap(self.take_exception(exception, pc)))
             }
         }
     }
 
-    /// Fetches 16 bits, then the second half only for a 32-bit instruction,
-    /// so a compressed instruction at the end of memory does not fault.
-    fn fetch<B: Bus>(bus: &mut B, pc: u64) -> Result<u32, Exception> {
-        let half = |bus: &mut B, addr: u64| {
-            bus.load(addr, Size::Half)
-                .map(|v| v as u16)
-                .map_err(|_| Exception::InstructionAccessFault { addr })
-        };
-        let low = half(bus, pc)?;
-        if !is_32bit(low) {
-            return Ok(u32::from(low));
+    /// The highest-priority interrupt that is pending, enabled, and allowed
+    /// to preempt the current privilege level. Interrupts for M-mode come
+    /// before those delegated to S-mode.
+    fn pending_interrupt(&self) -> Option<u64> {
+        let pending = self.csr.mip() & self.csr.mie;
+        if pending == 0 {
+            return None;
         }
-        let high = half(bus, pc.wrapping_add(2))?;
-        Ok(u32::from(low) | u32::from(high) << 16)
+        let status = self.csr.mstatus;
+        let machine_enabled = self.privilege != Privilege::Machine || status & mstatus::MIE != 0;
+        let supervisor_enabled = match self.privilege {
+            Privilege::User => true,
+            Privilege::Supervisor => status & mstatus::SIE != 0,
+            Privilege::Machine => false,
+        };
+        let machine = if machine_enabled {
+            pending & !self.csr.mideleg
+        } else {
+            0
+        };
+        let supervisor = if supervisor_enabled {
+            pending & self.csr.mideleg
+        } else {
+            0
+        };
+        [machine, supervisor].into_iter().find_map(|ready| {
+            INTERRUPT_PRIORITY
+                .into_iter()
+                .find(|&code| ready & (1 << code) != 0)
+        })
     }
 
-    /// Enters the machine-mode trap handler.
-    fn take_trap(&mut self, exception: Exception, pc: u64) -> Trap {
-        let from = self.privilege;
-        let trap = Trap {
-            privilege: from,
-            pc,
-            cause: exception.cause(from),
-            tval: exception.tval(pc),
+    /// Fetches and decodes the instruction at virtual address `pc`.
+    ///
+    /// The decode cache is keyed by physical address. An instruction that
+    /// straddles a page boundary is never cached, because its two halves can
+    /// be remapped independently.
+    fn fetch<B: Bus>(&mut self, bus: &mut B, pc: u64) -> Result<(u32, Decoded), Exception> {
+        let paddr = self.translate(bus, pc, Access::Fetch)?;
+        if let Some(hit) = self.cache.get(paddr) {
+            return Ok(hit);
+        }
+
+        let half = |bus: &mut B, paddr: u64, vaddr: u64| {
+            bus.load(paddr, Size::Half)
+                .map(|v| v as u16)
+                .map_err(|_| Exception::InstructionAccessFault { addr: vaddr })
+        };
+        let low = half(bus, paddr, pc)?;
+        let mut crosses_page = false;
+        let raw = if is_32bit(low) {
+            let next = pc.wrapping_add(2);
+            crosses_page = next.is_multiple_of(PAGE_SIZE);
+            let next_paddr = if crosses_page {
+                self.translate(bus, next, Access::Fetch)?
+            } else {
+                paddr + 2
+            };
+            u32::from(low) | u32::from(half(bus, next_paddr, next)?) << 16
+        } else {
+            u32::from(low)
         };
 
-        let csr = &mut self.csr;
-        csr.mepc = pc;
-        csr.mcause = trap.cause;
-        csr.mtval = trap.tval;
-        let mie = csr.mstatus & mstatus::MIE != 0;
-        csr.mstatus &= !(mstatus::MIE | mstatus::MPIE | mstatus::MPP);
-        csr.mstatus |= if mie { mstatus::MPIE } else { 0 } | (from as u64) << mstatus::MPP_SHIFT;
+        let decoded = decode(raw);
+        if !crosses_page {
+            self.cache.insert(paddr, raw, decoded);
+        }
+        Ok((raw, decoded))
+    }
 
-        self.privilege = Privilege::Machine;
-        // Exceptions always go to the base address, even in vectored mode.
-        self.pc = csr.mtvec & !0b11;
+    /// Translates a virtual address for `access`, consulting the TLB first.
+    fn translate<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        vaddr: u64,
+        access: Access,
+    ) -> Result<u64, Exception> {
+        let status = self.csr.mstatus;
+        // MPRV makes M-mode loads and stores use the privilege in MPP.
+        let privilege = if access != Access::Fetch
+            && self.privilege == Privilege::Machine
+            && status & mstatus::MPRV != 0
+        {
+            self.csr.mpp()
+        } else {
+            self.privilege
+        };
+        if privilege == Privilege::Machine || self.csr.satp >> 60 != SATP_MODE_SV39 {
+            return Ok(vaddr);
+        }
+        let ctx = Context {
+            satp: self.csr.satp,
+            user: privilege == Privilege::User,
+            sum: status & mstatus::SUM != 0,
+            mxr: status & mstatus::MXR != 0,
+        };
+        if let Some(paddr) = self.tlb.get(vaddr, access, &ctx) {
+            return Ok(paddr);
+        }
+        let translation = mmu::walk(bus, &ctx, vaddr, access)?;
+        self.tlb.insert(vaddr, translation, access);
+        Ok(translation.paddr)
+    }
+
+    /// Translates every page an access of `len` bytes at `vaddr` touches.
+    /// Returns the physical address of the first byte and, if the access
+    /// crosses into the next page, that page's physical address.
+    fn translate_span<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        vaddr: u64,
+        len: u64,
+        access: Access,
+    ) -> Result<(u64, Option<u64>), Exception> {
+        let first = self.translate(bus, vaddr, access)?;
+        if vaddr % PAGE_SIZE + len <= PAGE_SIZE {
+            return Ok((first, None));
+        }
+        let next_page = (vaddr | (PAGE_SIZE - 1)).wrapping_add(1);
+        Ok((first, Some(self.translate(bus, next_page, access)?)))
+    }
+
+    /// Loads `size` bytes from virtual address `vaddr`. `access` is `Load`,
+    /// or `Store` for the read half of an AMO.
+    fn load<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        vaddr: u64,
+        size: Size,
+        access: Access,
+    ) -> Result<u64, Exception> {
+        let len = size.bytes() as u64;
+        let fault = |_| access.access_fault(vaddr);
+        match self.translate_span(bus, vaddr, len, access)? {
+            (paddr, None) => bus.load(paddr, size).map_err(fault),
+            (first, Some(second)) => {
+                // A misaligned access split across two pages, byte by byte.
+                let split = PAGE_SIZE - vaddr % PAGE_SIZE;
+                let mut value = 0;
+                for i in 0..len {
+                    let paddr = if i < split {
+                        first + i
+                    } else {
+                        second + (i - split)
+                    };
+                    value |= bus.load(paddr, Size::Byte).map_err(fault)? << (8 * i);
+                }
+                Ok(value)
+            }
+        }
+    }
+
+    /// Stores the low `size` bytes of `value` at virtual address `vaddr`.
+    /// Both pages of a page-crossing store are translated before any byte is
+    /// written, so a page fault leaves memory unchanged. An access fault
+    /// part-way through (the second page maps to unmapped physical memory)
+    /// can leave the earlier bytes written, which the specification allows.
+    /// Such a store to a device register would reach it one byte at a time.
+    fn store<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        vaddr: u64,
+        size: Size,
+        value: u64,
+    ) -> Result<(), Exception> {
+        let len = size.bytes() as u64;
+        let fault = |_| Exception::StoreAccessFault { addr: vaddr };
+        match self.translate_span(bus, vaddr, len, Access::Store)? {
+            (paddr, None) => {
+                bus.store(paddr, size, value).map_err(fault)?;
+                self.cache.invalidate(paddr, size.bytes());
+            }
+            (first, Some(second)) => {
+                let split = PAGE_SIZE - vaddr % PAGE_SIZE;
+                for i in 0..len {
+                    let paddr = if i < split {
+                        first + i
+                    } else {
+                        second + (i - split)
+                    };
+                    bus.store(paddr, Size::Byte, value >> (8 * i))
+                        .map_err(fault)?;
+                    self.cache.invalidate(paddr, 1);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn take_exception(&mut self, exception: Exception, pc: u64) -> Trap {
+        self.trap(exception.cause(self.privilege), exception.tval(pc), pc)
+    }
+
+    /// Enters a trap handler: S-mode if the cause is delegated and the hart
+    /// is not in M-mode, otherwise M-mode.
+    fn trap(&mut self, cause: u64, tval: u64, pc: u64) -> Trap {
+        let from = self.privilege;
+        let interrupt = cause & INTERRUPT != 0;
+        let code = cause & !INTERRUPT;
+        let delegation = if interrupt {
+            self.csr.mideleg
+        } else {
+            self.csr.medeleg
+        };
+        let to_supervisor = from != Privilege::Machine && delegation & (1 << code) != 0;
+
+        let csr = &mut self.csr;
+        let base = if to_supervisor {
+            csr.sepc = pc;
+            csr.scause = cause;
+            csr.stval = tval;
+            let sie = csr.mstatus & mstatus::SIE != 0;
+            csr.mstatus &= !(mstatus::SIE | mstatus::SPIE | mstatus::SPP);
+            if sie {
+                csr.mstatus |= mstatus::SPIE;
+            }
+            if from == Privilege::Supervisor {
+                csr.mstatus |= mstatus::SPP;
+            }
+            self.privilege = Privilege::Supervisor;
+            csr.stvec
+        } else {
+            csr.mepc = pc;
+            csr.mcause = cause;
+            csr.mtval = tval;
+            let mie = csr.mstatus & mstatus::MIE != 0;
+            csr.mstatus &= !(mstatus::MIE | mstatus::MPIE | mstatus::MPP);
+            csr.mstatus |= (from as u64) << mstatus::MPP_SHIFT;
+            if mie {
+                csr.mstatus |= mstatus::MPIE;
+            }
+            self.privilege = Privilege::Machine;
+            csr.mtvec
+        };
+
+        // Vectored mode sends interrupts to base + 4 * cause; exceptions
+        // always go to the base.
+        let vectored = interrupt && base & 0b11 == 1;
+        self.pc = (base & !0b11) + if vectored { 4 * code } else { 0 };
         self.reservation = None;
-        trap
+        Trap {
+            privilege: from,
+            target: self.privilege,
+            pc,
+            cause,
+            tval,
+        }
     }
 
     fn reg(&self, r: u8) -> u64 {
@@ -187,7 +403,13 @@ impl Hart {
             rd: (rd != 0).then_some((rd, value)),
             next_pc: next,
         };
+        let advance = Effect {
+            rd: None,
+            next_pc: next,
+        };
         let illegal = Exception::IllegalInstruction { raw };
+        let privilege = self.privilege;
+        let status = self.csr.mstatus;
 
         Ok(match decoded.op {
             Op::Lui { rd, imm } => write(rd, imm as u64),
@@ -234,9 +456,7 @@ impl Hart {
                 offset,
             } => {
                 let addr = self.reg(rs1).wrapping_add(offset as u64);
-                let value = bus
-                    .load(addr, size)
-                    .map_err(|_| Exception::LoadAccessFault { addr })?;
+                let value = self.load(bus, addr, size, Access::Load)?;
                 write(
                     rd,
                     if signed {
@@ -254,10 +474,7 @@ impl Hart {
             } => {
                 let addr = self.reg(rs1).wrapping_add(offset as u64);
                 self.store(bus, addr, size, self.reg(rs2))?;
-                Effect {
-                    rd: None,
-                    next_pc: next,
-                }
+                advance
             }
             Op::OpImm { op, rd, rs1, imm } => write(rd, alu(op, self.reg(rs1), imm as u64)),
             Op::OpImm32 { op, rd, rs1, imm } => write(rd, alu32(op, self.reg(rs1), imm as u64)),
@@ -278,13 +495,15 @@ impl Hart {
                 // CSRRW/CSRRWI with rd = x0 must not read the CSR, so a
                 // read side effect or read-only access check cannot fire.
                 let reads = !(op == CsrOp::Write && rd == 0);
-                csr::check_access(csr, self.privilege).map_err(|IllegalCsr| illegal)?;
-                if writes && csr::is_read_only(csr) {
+                self.csr
+                    .check_access(csr, privilege)
+                    .map_err(|IllegalCsr| illegal)?;
+                if writes && is_read_only(csr) {
                     return Err(illegal);
                 }
                 let old = if reads {
                     self.csr
-                        .read(csr, self.privilege)
+                        .read(csr, privilege)
                         .map_err(|IllegalCsr| illegal)?
                 } else {
                     0
@@ -295,63 +514,90 @@ impl Hart {
                         CsrOp::Set => old | operand,
                         CsrOp::Clear => old & !operand,
                     };
-                    self.csr.write(csr, new);
+                    if self.csr.write(csr, new) {
+                        self.tlb.flush();
+                    }
                 }
                 write(rd, old)
             }
-            Op::Fence => Effect {
-                rd: None,
-                next_pc: next,
-            },
+            Op::Fence => advance,
             Op::FenceI => {
                 self.cache.flush();
-                Effect {
-                    rd: None,
-                    next_pc: next,
+                advance
+            }
+            Op::SfenceVma { .. } => {
+                if privilege == Privilege::User
+                    || (privilege == Privilege::Supervisor && status & mstatus::TVM != 0)
+                {
+                    return Err(illegal);
                 }
+                // The TLB is flushed whole; the operands only narrow what the
+                // guest needs flushed. The decode cache is physically keyed.
+                self.tlb.flush();
+                advance
             }
             Op::Ecall => return Err(Exception::EnvironmentCall),
             Op::Ebreak => return Err(Exception::Breakpoint),
             Op::Mret => {
-                if self.privilege != Privilege::Machine {
+                if privilege != Privilege::Machine {
                     return Err(illegal);
                 }
                 let target = self.csr.mpp();
                 let s = &mut self.csr.mstatus;
                 let mpie = *s & mstatus::MPIE != 0;
                 *s &= !(mstatus::MIE | mstatus::MPP);
-                *s |= if mpie { mstatus::MIE } else { 0 } | mstatus::MPIE;
+                *s |= mstatus::MPIE;
+                if mpie {
+                    *s |= mstatus::MIE;
+                }
                 if target != Privilege::Machine {
                     *s &= !mstatus::MPRV;
                 }
-                self.privilege = target;
-                self.reservation = None;
+                self.return_to(target);
                 Effect {
                     rd: None,
                     next_pc: self.csr.mepc,
                 }
             }
-            // No interrupt sources exist yet, so WFI is a no-op in M-mode.
-            // Without S-mode, U-mode may not wait.
-            Op::Wfi if self.privilege == Privilege::Machine => Effect {
-                rd: None,
-                next_pc: next,
-            },
-            Op::Wfi | Op::Illegal => return Err(illegal),
+            Op::Sret => {
+                let allowed = privilege == Privilege::Machine
+                    || (privilege == Privilege::Supervisor && status & mstatus::TSR == 0);
+                if !allowed {
+                    return Err(illegal);
+                }
+                let target = self.csr.spp();
+                let s = &mut self.csr.mstatus;
+                let spie = *s & mstatus::SPIE != 0;
+                *s &= !(mstatus::SIE | mstatus::SPP | mstatus::MPRV);
+                *s |= mstatus::SPIE;
+                if spie {
+                    *s |= mstatus::SIE;
+                }
+                self.return_to(target);
+                Effect {
+                    rd: None,
+                    next_pc: self.csr.sepc,
+                }
+            }
+            // No device can raise an interrupt yet, so WFI completes at once.
+            // U-mode may never wait, and S-mode may not while TW is set.
+            Op::Wfi => {
+                if privilege == Privilege::User
+                    || (privilege == Privilege::Supervisor && status & mstatus::TW != 0)
+                {
+                    return Err(illegal);
+                }
+                advance
+            }
+            Op::Illegal => return Err(illegal),
         })
     }
 
-    fn store<B: Bus>(
-        &mut self,
-        bus: &mut B,
-        addr: u64,
-        size: Size,
-        value: u64,
-    ) -> Result<(), Exception> {
-        bus.store(addr, size, value)
-            .map_err(|_| Exception::StoreAccessFault { addr })?;
-        self.cache.invalidate(addr, size.bytes());
-        Ok(())
+    /// Switches privilege on `MRET`/`SRET`. TLB entries re-check privilege
+    /// on every hit, so nothing needs flushing.
+    fn return_to(&mut self, target: Privilege) {
+        self.privilege = target;
+        self.reservation = None;
     }
 
     /// `LR`, `SC` and the AMOs. Returns the value for `rd`.
@@ -374,14 +620,16 @@ impl Hart {
 
         match op {
             AmoOp::Lr => {
+                let paddr = self.translate(bus, addr, Access::Load)?;
                 let value = bus
-                    .load(addr, size)
+                    .load(paddr, size)
                     .map_err(|_| Exception::LoadAccessFault { addr })?;
-                self.reservation = Some(addr);
+                self.reservation = Some(paddr);
                 Ok(sign_extend(value, size))
             }
             AmoOp::Sc => {
-                let reserved = self.reservation.take() == Some(addr);
+                let paddr = self.translate(bus, addr, Access::Store)?;
+                let reserved = self.reservation.take() == Some(paddr);
                 if reserved {
                     self.store(bus, addr, size, src)?;
                 }
@@ -389,10 +637,7 @@ impl Hart {
             }
             _ => {
                 // AMOs report every fault as a store/AMO fault.
-                let old = bus
-                    .load(addr, size)
-                    .map_err(|_| Exception::StoreAccessFault { addr })?;
-                let old = sign_extend(old, size);
+                let old = sign_extend(self.load(bus, addr, size, Access::Store)?, size);
                 let src = if word {
                     sign_extend(src, Size::Word)
                 } else {
@@ -637,8 +882,8 @@ mod tests {
 
     #[test]
     fn csrrw_to_x0_writes_without_reading() {
-        // csrrw x0, mscratch, a0; csrrw x0, satp, a0
-        let mut bus = Flat::with_program(&[0x3405_1073, 0x1805_1073]);
+        // csrrw x0, mscratch, a0; csrrw x0, mnstatus, a0
+        let mut bus = Flat::with_program(&[0x3405_1073, 0x7445_1073]);
         let mut hart = Hart::new(0);
         hart.x[10] = 0x1234;
         assert_eq!(retired(hart.step(&mut bus).unwrap()).rd, None);
@@ -681,6 +926,226 @@ mod tests {
         retired(hart.step(&mut bus).unwrap());
         assert_eq!(hart.x[10], 0);
         assert_eq!(bus.load(0x80, Size::Word).unwrap(), 42);
+    }
+
+    #[test]
+    fn machine_timer_interrupt_uses_vectored_mtvec() {
+        let mut bus = Flat::with_program(&[0x0000_0013; 32]);
+        let mut hart = Hart::new(0);
+        hart.csr.mtvec = 0x40 | 1; // vectored
+        hart.csr.mie = 1 << irq::MTI;
+        hart.csr.mip_hw = 1 << irq::MTI;
+        // Masked in M-mode until MIE is set.
+        retired(hart.step(&mut bus).unwrap());
+        hart.csr.mstatus |= mstatus::MIE;
+        let Event::Trap(trap) = hart.step(&mut bus).unwrap() else {
+            panic!("expected an interrupt")
+        };
+        assert_eq!(trap.cause, INTERRUPT | irq::MTI);
+        assert_eq!(hart.pc, 0x40 + 4 * irq::MTI);
+        assert_eq!(hart.csr.mepc, 4);
+        assert_eq!(hart.csr.mstatus & mstatus::MIE, 0);
+        assert_ne!(hart.csr.mstatus & mstatus::MPIE, 0);
+    }
+
+    #[test]
+    fn delegated_interrupts_go_to_s_mode_and_never_preempt_m_mode() {
+        let mut bus = Flat::with_program(&[0x0000_0013; 32]);
+        let mut hart = Hart::new(0);
+        hart.csr.stvec = 0x80;
+        hart.csr.mideleg = 1 << irq::STI;
+        hart.csr.mie = 1 << irq::STI;
+        hart.csr.mip_sw = 1 << irq::STI;
+        hart.csr.mstatus |= mstatus::MIE | mstatus::SIE;
+        // A delegated interrupt is never taken in M-mode.
+        retired(hart.step(&mut bus).unwrap());
+        // In U-mode it is taken regardless of SIE.
+        hart.privilege = Privilege::User;
+        hart.csr.mstatus &= !mstatus::SIE;
+        let Event::Trap(trap) = hart.step(&mut bus).unwrap() else {
+            panic!("expected an interrupt")
+        };
+        assert_eq!(
+            (trap.cause, trap.target),
+            (INTERRUPT | irq::STI, Privilege::Supervisor)
+        );
+        assert_eq!((hart.pc, hart.privilege), (0x80, Privilege::Supervisor));
+        assert_eq!(hart.csr.sepc, 4);
+        assert_eq!(hart.csr.spp(), Privilege::User);
+    }
+
+    #[test]
+    fn machine_interrupts_outrank_supervisor_ones() {
+        let mut bus = Flat::with_program(&[0x0000_0013; 32]);
+        let mut hart = Hart::new(0);
+        hart.privilege = Privilege::Supervisor;
+        hart.csr.mideleg = 1 << irq::SEI;
+        hart.csr.mie = 1 << irq::SEI | 1 << irq::MTI;
+        hart.csr.mip_sw = 1 << irq::SEI;
+        hart.csr.mip_hw = 1 << irq::MTI;
+        hart.csr.mstatus |= mstatus::SIE;
+        let Event::Trap(trap) = hart.step(&mut bus).unwrap() else {
+            panic!("expected an interrupt")
+        };
+        assert_eq!(
+            (trap.cause, trap.target),
+            (INTERRUPT | irq::MTI, Privilege::Machine)
+        );
+    }
+
+    #[test]
+    fn delegated_exception_from_u_mode_and_sret() {
+        // 0x00: ecall (from U)   0x80: sret
+        let mut words = [0u32; 33];
+        words[0] = 0x0000_0073;
+        words[32] = 0x1020_0073;
+        let mut bus = Flat::with_program(&words);
+        let mut hart = Hart::new(0);
+        hart.privilege = Privilege::User;
+        hart.csr.medeleg = 1 << 8;
+        hart.csr.stvec = 0x80;
+        let Event::Trap(trap) = hart.step(&mut bus).unwrap() else {
+            panic!("expected a trap")
+        };
+        assert_eq!((trap.cause, trap.target), (8, Privilege::Supervisor));
+        hart.csr.sepc += 4;
+        let sret = retired(hart.step(&mut bus).unwrap());
+        assert_eq!(sret.privilege, Privilege::Supervisor);
+        assert_eq!((hart.pc, hart.privilege), (4, Privilege::User));
+    }
+
+    #[test]
+    fn ecall_from_m_mode_is_never_delegated() {
+        let mut bus = Flat::with_program(&[0x0000_0073]);
+        let mut hart = Hart::new(0);
+        hart.csr.medeleg = u64::MAX;
+        let Event::Trap(trap) = hart.step(&mut bus).unwrap() else {
+            panic!("expected a trap")
+        };
+        assert_eq!((trap.cause, trap.target), (11, Privilege::Machine));
+    }
+
+    // Sv39 fixtures: a root table at 0x1000, a middle table at 0x2000 and a
+    // leaf table at 0x3000 mapping virtual 0x40_0000 + n * 4 KiB to the
+    // physical pages in `pages`.
+    const SV39_ROOT: u64 = 0x1000;
+    const PTE_RWXAD: u64 = 0b1100_1111; // V, R, W, X, A, D
+    const PTE_U: u64 = 1 << 4;
+
+    fn sv39_memory(pages: &[(u64, u64)]) -> Flat {
+        let mut bus = Flat(alloc::vec![0; 0x10000]);
+        let pointer = |ppn: u64| ppn << 10 | 1;
+        bus.store(SV39_ROOT, Size::Double, pointer(0x2)).unwrap();
+        bus.store(0x2000 + 2 * 8, Size::Double, pointer(0x3))
+            .unwrap();
+        for (i, &(ppn, flags)) in pages.iter().enumerate() {
+            bus.store(0x3000 + 8 * i as u64, Size::Double, ppn << 10 | flags)
+                .unwrap();
+        }
+        bus
+    }
+
+    fn supervisor_with_sv39() -> Hart {
+        let mut hart = Hart::new(0);
+        hart.privilege = Privilege::Supervisor;
+        hart.csr.satp = crate::mmu::SATP_MODE_SV39 << 60 | SV39_ROOT >> 12;
+        hart
+    }
+
+    fn put_words(bus: &mut Flat, at: u64, words: &[u32]) {
+        for (i, &w) in words.iter().enumerate() {
+            bus.store(at + 4 * i as u64, Size::Word, u64::from(w))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn page_crossing_store_and_load_split_across_physical_pages() {
+        // Virtual 0x40_0000 -> 0x8000, 0x40_1000 -> 0xa000 (not adjacent),
+        // code at 0x40_2000 -> 0xc000.
+        let mut bus = sv39_memory(&[(0x8, PTE_RWXAD), (0xa, PTE_RWXAD), (0xc, PTE_RWXAD)]);
+        // sd a1, 0(a0); ld a2, 0(a0)
+        put_words(&mut bus, 0xc000, &[0x00b5_3023, 0x0005_3603]);
+        let mut hart = supervisor_with_sv39();
+        hart.pc = 0x40_2000;
+        hart.x[10] = 0x40_0ffc;
+        hart.x[11] = 0x1122_3344_5566_7788;
+
+        retired(hart.step(&mut bus).unwrap());
+        assert_eq!(bus.load(0x8ffc, Size::Word).unwrap(), 0x5566_7788);
+        assert_eq!(bus.load(0xa000, Size::Word).unwrap(), 0x1122_3344);
+        retired(hart.step(&mut bus).unwrap());
+        assert_eq!(hart.x[12], 0x1122_3344_5566_7788);
+    }
+
+    #[test]
+    fn page_crossing_store_with_an_unmapped_second_page_writes_nothing() {
+        let mut bus = sv39_memory(&[(0x8, PTE_RWXAD), (0xa, 0), (0xc, PTE_RWXAD)]);
+        put_words(&mut bus, 0xc000, &[0x00b5_3023]);
+        let mut hart = supervisor_with_sv39();
+        hart.pc = 0x40_2000;
+        hart.x[10] = 0x40_0ffc;
+        hart.x[11] = u64::MAX;
+        hart.csr.mtvec = 0x100;
+        let Event::Trap(trap) = hart.step(&mut bus).unwrap() else {
+            panic!("expected a page fault")
+        };
+        assert_eq!((trap.cause, trap.tval), (15, 0x40_1000));
+        assert_eq!(bus.load(0x8ffc, Size::Word).unwrap(), 0);
+    }
+
+    #[test]
+    fn fetch_straddling_a_page_is_never_cached() {
+        // Code page 0x40_0000 -> 0xc000 and its successor -> 0xe000.
+        let mut bus = sv39_memory(&[(0xc, PTE_RWXAD), (0xe, PTE_RWXAD)]);
+        // addi a3, x0, 0x123 split across the page boundary.
+        bus.store(0xcffe, Size::Half, 0x0693).unwrap();
+        bus.store(0xe000, Size::Half, 0x1230).unwrap();
+        let mut hart = supervisor_with_sv39();
+        hart.pc = 0x40_0ffe;
+        retired(hart.step(&mut bus).unwrap());
+        assert_eq!(hart.x[13], 0x123);
+
+        // Change the second half behind the hart's back: a cached copy
+        // would still say 0x123.
+        bus.store(0xe000, Size::Half, 0x4560).unwrap();
+        hart.pc = 0x40_0ffe;
+        retired(hart.step(&mut bus).unwrap());
+        assert_eq!(hart.x[13], 0x456);
+    }
+
+    #[test]
+    fn mprv_mpp_and_sum_changes_need_no_tlb_flush() {
+        // A user data page; code runs untranslated in M-mode at 0x0.
+        let mut bus = sv39_memory(&[(0x8, PTE_RWXAD | PTE_U)]);
+        // ld a2, 0(a0); ld a2, 0(a0); ld a2, 0(a0)
+        put_words(&mut bus, 0, &[0x0005_3603; 3]);
+        bus.store(0x8000, Size::Double, 42).unwrap();
+        let mut hart = Hart::new(0);
+        hart.csr.satp = crate::mmu::SATP_MODE_SV39 << 60 | SV39_ROOT >> 12;
+        hart.csr.mtvec = 0x100;
+        hart.x[10] = 0x40_0000;
+
+        // MPRV with MPP = U: the load is translated as U-mode and allowed.
+        hart.csr.mstatus |= mstatus::MPRV;
+        retired(hart.step(&mut bus).unwrap());
+        assert_eq!(hart.x[12], 42);
+
+        // MPP = S without SUM: the cached translation must not be reused.
+        hart.csr.mstatus |= 1 << mstatus::MPP_SHIFT;
+        let Event::Trap(trap) = hart.step(&mut bus).unwrap() else {
+            panic!("expected a load page fault")
+        };
+        assert_eq!(trap.cause, 13);
+
+        // With SUM, S-mode may load from the user page again. (The trap
+        // left MPP = M, so set it afresh.)
+        hart.pc = 8;
+        hart.csr.mstatus &= !mstatus::MPP;
+        hart.csr.mstatus |= mstatus::MPRV | 1 << mstatus::MPP_SHIFT | mstatus::SUM;
+        hart.x[12] = 0;
+        retired(hart.step(&mut bus).unwrap());
+        assert_eq!(hart.x[12], 42);
     }
 
     #[test]

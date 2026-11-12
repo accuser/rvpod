@@ -28,6 +28,28 @@ pub enum Exception {
     },
     /// `ECALL`; the cause depends on the privilege level it came from.
     EnvironmentCall,
+    InstructionPageFault {
+        addr: u64,
+    },
+    LoadPageFault {
+        addr: u64,
+    },
+    StorePageFault {
+        addr: u64,
+    },
+}
+
+/// The interrupt bit in `mcause`/`scause`.
+pub const INTERRUPT: u64 = 1 << 63;
+
+/// Interrupt codes, which are also their bit positions in `mip` and `mie`.
+pub mod irq {
+    pub const SSI: u64 = 1;
+    pub const MSI: u64 = 3;
+    pub const STI: u64 = 5;
+    pub const MTI: u64 = 7;
+    pub const SEI: u64 = 9;
+    pub const MEI: u64 = 11;
 }
 
 impl Exception {
@@ -47,6 +69,9 @@ impl Exception {
                 Privilege::Supervisor => 9,
                 Privilege::Machine => 11,
             },
+            Exception::InstructionPageFault { .. } => 12,
+            Exception::LoadPageFault { .. } => 13,
+            Exception::StorePageFault { .. } => 15,
         }
     }
 
@@ -59,7 +84,10 @@ impl Exception {
             | Exception::LoadAddressMisaligned { addr }
             | Exception::LoadAccessFault { addr }
             | Exception::StoreAddressMisaligned { addr }
-            | Exception::StoreAccessFault { addr } => addr,
+            | Exception::StoreAccessFault { addr }
+            | Exception::InstructionPageFault { addr }
+            | Exception::LoadPageFault { addr }
+            | Exception::StorePageFault { addr } => addr,
             Exception::IllegalInstruction { raw } => raw as u64,
             Exception::Breakpoint => pc,
             Exception::EnvironmentCall => 0,
@@ -72,7 +100,9 @@ impl Exception {
 pub struct Trap {
     /// The privilege level the trap was taken from.
     pub privilege: Privilege,
-    /// The `pc` of the instruction that trapped (written to `mepc`).
+    /// The privilege level of the handler the trap went to.
+    pub target: Privilege,
+    /// The `pc` of the instruction that trapped (written to `mepc`/`sepc`).
     pub pc: u64,
     pub cause: u64,
     pub tval: u64,
@@ -80,6 +110,18 @@ pub struct Trap {
 
 impl fmt::Display for Trap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.cause & INTERRUPT != 0 {
+            let name = match self.cause & !INTERRUPT {
+                irq::SSI => "interrupt_supervisor_software",
+                irq::MSI => "interrupt_machine_software",
+                irq::STI => "interrupt_supervisor_timer",
+                irq::MTI => "interrupt_machine_timer",
+                irq::SEI => "interrupt_supervisor_external",
+                irq::MEI => "interrupt_machine_external",
+                _ => "interrupt_unknown",
+            };
+            return write!(f, "core   0: interrupt {name}, epc {:#018x}", self.pc);
+        }
         let name = match self.cause {
             1 => "trap_instruction_access_fault",
             2 => "trap_illegal_instruction",
@@ -91,6 +133,9 @@ impl fmt::Display for Trap {
             8 => "trap_user_ecall",
             9 => "trap_supervisor_ecall",
             11 => "trap_machine_ecall",
+            12 => "trap_instruction_page_fault",
+            13 => "trap_load_page_fault",
+            15 => "trap_store_page_fault",
             _ => "trap_unknown",
         };
         // Two lines, as Spike prints them.
@@ -108,6 +153,7 @@ mod tests {
     fn traps_print_as_two_lines() {
         let trap = Trap {
             privilege: Privilege::User,
+            target: Privilege::Machine,
             pc: 0x8000_0048,
             cause: Exception::EnvironmentCall.cause(Privilege::User),
             tval: 0,

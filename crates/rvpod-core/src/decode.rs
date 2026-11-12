@@ -171,6 +171,12 @@ pub enum Op {
     Ecall,
     Ebreak,
     Mret,
+    Sret,
+    /// `SFENCE.VMA rs1, rs2`; flushes address translation caches.
+    SfenceVma {
+        rs1: u8,
+        rs2: u8,
+    },
     Wfi,
     /// An encoding this hart does not implement. Raises an
     /// illegal-instruction exception.
@@ -203,6 +209,8 @@ const RAW_ECALL: u32 = 0x0000_0073;
 const RAW_EBREAK: u32 = 0x0010_0073;
 const RAW_MRET: u32 = 0x3020_0073;
 const RAW_WFI: u32 = 0x1050_0073;
+const RAW_SRET: u32 = 0x1020_0073;
+const FUNCT7_SFENCE_VMA: u32 = 0x09;
 
 /// Returns `true` if `low` (the first 16 bits fetched) begins a 32-bit
 /// instruction rather than a 16-bit compressed one.
@@ -489,7 +497,12 @@ fn decode_system(raw: u32, rd: u8, rs1: u8, f3: u32) -> Op {
                 RAW_ECALL => Op::Ecall,
                 RAW_EBREAK => Op::Ebreak,
                 RAW_MRET => Op::Mret,
+                RAW_SRET => Op::Sret,
                 RAW_WFI => Op::Wfi,
+                _ if raw >> 25 == FUNCT7_SFENCE_VMA && rd == 0 => Op::SfenceVma {
+                    rs1,
+                    rs2: ((raw >> 20) & 0x1f) as u8,
+                },
                 _ => Op::Illegal,
             };
         }
@@ -725,8 +738,11 @@ mod tests {
                 csr: 0x300
             }
         );
-        // sret is not implemented until phase 2
-        assert_eq!(op(0x1020_0073), Op::Illegal);
+        assert_eq!(op(RAW_SRET), Op::Sret);
+        // sfence.vma a0, a1
+        assert_eq!(op(0x12b5_0073), Op::SfenceVma { rs1: 10, rs2: 11 });
+        // sfence.vma with rd != 0 is reserved
+        assert_eq!(op(0x12b5_00f3), Op::Illegal);
     }
 
     #[test]

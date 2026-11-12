@@ -4,12 +4,11 @@
 # passes but is missing from this list. Add tests as they start passing; the
 # list should only grow.
 #
-# Phase 1: all rv64ui, rv64um, rv64ua and rv64uc -p tests, plus the
-# rv64mi-p tests that need only M/U mode. Not yet passing:
+# Phase 2a: every integer, atomic and compressed suite in both the physical
+# (-p) and Sv39 virtual-memory (-v) environments, all rv64si-p, and 15 of 17
+# rv64mi-p. Not yet passing:
 #   rv64mi-p-breakpoint  needs the optional debug trigger CSRs (tselect)
 #   rv64mi-p-pmpaddr     needs at least one PMP entry
-#   rv64si-p-*           S-mode (phase 2)
-#   rv64*-v-*            Sv39 virtual memory (phase 2)
 #   rv64uf-*, rv64ud-*   F and D (phase 3)
 
 rv64mi-p-csr
@@ -27,6 +26,13 @@ rv64mi-p-sd-misaligned
 rv64mi-p-sh-misaligned
 rv64mi-p-sw-misaligned
 rv64mi-p-zicntr
+rv64si-p-csr
+rv64si-p-dirty
+rv64si-p-icache-alias
+rv64si-p-ma_fetch
+rv64si-p-sbreak
+rv64si-p-scall
+rv64si-p-wfi
 rv64ua-p-amoadd_d
 rv64ua-p-amoadd_w
 rv64ua-p-amoand_d
@@ -46,7 +52,27 @@ rv64ua-p-amoswap_w
 rv64ua-p-amoxor_d
 rv64ua-p-amoxor_w
 rv64ua-p-lrsc
+rv64ua-v-amoadd_d
+rv64ua-v-amoadd_w
+rv64ua-v-amoand_d
+rv64ua-v-amoand_w
+rv64ua-v-amomax_d
+rv64ua-v-amomax_w
+rv64ua-v-amomaxu_d
+rv64ua-v-amomaxu_w
+rv64ua-v-amomin_d
+rv64ua-v-amomin_w
+rv64ua-v-amominu_d
+rv64ua-v-amominu_w
+rv64ua-v-amoor_d
+rv64ua-v-amoor_w
+rv64ua-v-amoswap_d
+rv64ua-v-amoswap_w
+rv64ua-v-amoxor_d
+rv64ua-v-amoxor_w
+rv64ua-v-lrsc
 rv64uc-p-rvc
+rv64uc-v-rvc
 rv64ui-p-add
 rv64ui-p-addi
 rv64ui-p-addiw
@@ -101,6 +127,60 @@ rv64ui-p-subw
 rv64ui-p-sw
 rv64ui-p-xor
 rv64ui-p-xori
+rv64ui-v-add
+rv64ui-v-addi
+rv64ui-v-addiw
+rv64ui-v-addw
+rv64ui-v-and
+rv64ui-v-andi
+rv64ui-v-auipc
+rv64ui-v-beq
+rv64ui-v-bge
+rv64ui-v-bgeu
+rv64ui-v-blt
+rv64ui-v-bltu
+rv64ui-v-bne
+rv64ui-v-fence_i
+rv64ui-v-jal
+rv64ui-v-jalr
+rv64ui-v-lb
+rv64ui-v-lbu
+rv64ui-v-ld
+rv64ui-v-ld_st
+rv64ui-v-lh
+rv64ui-v-lhu
+rv64ui-v-lui
+rv64ui-v-lw
+rv64ui-v-lwu
+rv64ui-v-ma_data
+rv64ui-v-or
+rv64ui-v-ori
+rv64ui-v-sb
+rv64ui-v-sd
+rv64ui-v-sh
+rv64ui-v-simple
+rv64ui-v-sll
+rv64ui-v-slli
+rv64ui-v-slliw
+rv64ui-v-sllw
+rv64ui-v-slt
+rv64ui-v-slti
+rv64ui-v-sltiu
+rv64ui-v-sltu
+rv64ui-v-sra
+rv64ui-v-srai
+rv64ui-v-sraiw
+rv64ui-v-sraw
+rv64ui-v-srl
+rv64ui-v-srli
+rv64ui-v-srliw
+rv64ui-v-srlw
+rv64ui-v-st_ld
+rv64ui-v-sub
+rv64ui-v-subw
+rv64ui-v-sw
+rv64ui-v-xor
+rv64ui-v-xori
 rv64um-p-div
 rv64um-p-divu
 rv64um-p-divuw
@@ -114,3 +194,16 @@ rv64um-p-rem
 rv64um-p-remu
 rv64um-p-remuw
 rv64um-p-remw
+rv64um-v-div
+rv64um-v-divu
+rv64um-v-divuw
+rv64um-v-divw
+rv64um-v-mul
+rv64um-v-mulh
+rv64um-v-mulhsu
+rv64um-v-mulhu
+rv64um-v-mulw
+rv64um-v-rem
+rv64um-v-remu
+rv64um-v-remuw
+rv64um-v-remw
