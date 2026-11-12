@@ -6,9 +6,10 @@
 //!
 //! # Status
 //!
-//! RV64IMAC with Zicsr and Zifencei, in machine, supervisor and user mode,
-//! with trap delegation, interrupts and Sv39 virtual memory. Floating point
-//! arrives in phase 3.
+//! RV64IMAFDC with Zicsr and Zifencei, in machine, supervisor and user
+//! mode, with trap delegation, interrupts and Sv39 virtual memory. Floating
+//! point is computed in software ([`fpu`]) for exact IEEE 754 results and
+//! flags.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -19,13 +20,14 @@ mod cache;
 mod compressed;
 pub mod csr;
 mod decode;
+pub mod fpu;
 mod hart;
 pub mod mmu;
 mod trace;
 mod trap;
 
 pub use bus::{Bus, BusFault, Size};
-pub use decode::{AluOp, AmoOp, BranchOp, CsrOp, CsrSrc, Decoded, LoadOp, Op, decode};
+pub use decode::{AluOp, AmoOp, BranchOp, CsrOp, CsrSrc, Decoded, FpOp, LoadOp, Op, decode};
 pub use hart::{Event, Hart, Retired, Stop};
 pub use trace::Privilege;
 pub use trap::{Exception, INTERRUPT, Trap, irq};

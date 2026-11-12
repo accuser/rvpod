@@ -7,6 +7,7 @@
 
 use crate::bus::Size;
 use crate::compressed;
+pub use crate::fpu::{Int, SignInjection};
 
 /// Integer ALU operations shared by the register-register and immediate
 /// forms, and by the 32-bit `*W` forms.
@@ -82,6 +83,75 @@ pub enum CsrOp {
 pub enum CsrSrc {
     Reg(u8),
     Imm(u8),
+}
+
+/// Floating-point operations (the F and D extensions).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FpOp {
+    /// `FMADD`: `rs1 × rs2 + rs3`.
+    MulAdd,
+    /// `FMSUB`: `rs1 × rs2 − rs3`.
+    MulSub,
+    /// `FNMSUB`: `−(rs1 × rs2) + rs3`.
+    NegMulSub,
+    /// `FNMADD`: `−(rs1 × rs2) − rs3`.
+    NegMulAdd,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Sqrt,
+    /// `FSGNJ`, `FSGNJN`, `FSGNJX`.
+    SignInject(SignInjection),
+    Min,
+    Max,
+    /// `FCVT.S.D` (into single) or `FCVT.D.S` (into double): the
+    /// instruction's format is the destination's.
+    Convert,
+    /// `FCVT.{W,WU,L,LU}.fmt`: to an integer register.
+    ToInt(Int),
+    /// `FCVT.fmt.{W,WU,L,LU}`: from an integer register.
+    FromInt(Int),
+    Eq,
+    Lt,
+    Le,
+    Class,
+    /// `FMV.X.W`/`FMV.X.D`: the raw bits, to an integer register.
+    MoveToInt,
+    /// `FMV.W.X`/`FMV.D.X`: the raw bits, from an integer register.
+    MoveFromInt,
+}
+
+impl FpOp {
+    /// Whether the operation reads a rounding mode (and so is illegal with
+    /// a reserved one).
+    #[must_use]
+    pub const fn rounds(self) -> bool {
+        matches!(
+            self,
+            Self::MulAdd
+                | Self::MulSub
+                | Self::NegMulSub
+                | Self::NegMulAdd
+                | Self::Add
+                | Self::Sub
+                | Self::Mul
+                | Self::Div
+                | Self::Sqrt
+                | Self::Convert
+                | Self::ToInt(_)
+                | Self::FromInt(_)
+        )
+    }
+
+    /// Whether the result goes to an integer register.
+    #[must_use]
+    pub const fn writes_int(self) -> bool {
+        matches!(
+            self,
+            Self::ToInt(_) | Self::Eq | Self::Lt | Self::Le | Self::Class | Self::MoveToInt
+        )
+    }
 }
 
 /// A decoded instruction.
@@ -178,6 +248,32 @@ pub enum Op {
         rs2: u8,
     },
     Wfi,
+    /// `FLW` (`double` false) or `FLD`.
+    FpLoad {
+        double: bool,
+        rd: u8,
+        rs1: u8,
+        offset: i64,
+    },
+    /// `FSW` (`double` false) or `FSD`.
+    FpStore {
+        double: bool,
+        rs1: u8,
+        rs2: u8,
+        offset: i64,
+    },
+    /// A floating-point computation. `double` is the instruction's format;
+    /// `rm` is its rounding-mode field (meaningful when [`FpOp::rounds`]).
+    /// Operands that the operation does not use are zero.
+    Fp {
+        op: FpOp,
+        double: bool,
+        rd: u8,
+        rs1: u8,
+        rs2: u8,
+        rs3: u8,
+        rm: u8,
+    },
     /// An encoding this hart does not implement. Raises an
     /// illegal-instruction exception.
     Illegal,
@@ -191,6 +287,13 @@ pub struct Decoded {
 }
 
 const LOAD: u32 = 0x03;
+const LOAD_FP: u32 = 0x07;
+const STORE_FP: u32 = 0x27;
+const MADD: u32 = 0x43;
+const MSUB: u32 = 0x47;
+const NMSUB: u32 = 0x4b;
+const NMADD: u32 = 0x4f;
+const OP_FP: u32 = 0x53;
 const MISC_MEM: u32 = 0x0f;
 const OP_IMM: u32 = 0x13;
 const AUIPC: u32 = 0x17;
@@ -325,7 +428,103 @@ fn decode32(raw: u32) -> Op {
             _ => Op::Illegal,
         },
         SYSTEM => decode_system(raw, rd, rs1, f3),
+        LOAD_FP | STORE_FP => decode_fp_memory(raw, rd, rs1, rs2, f3),
+        MADD | MSUB | NMSUB | NMADD => decode_fused(raw, rd, rs1, rs2, f3),
+        OP_FP => decode_op_fp(rd, rs1, rs2, f3, f7),
         _ => Op::Illegal,
+    }
+}
+
+fn decode_fp_memory(raw: u32, rd: u8, rs1: u8, rs2: u8, f3: u32) -> Op {
+    let double = match f3 {
+        2 => false,
+        3 => true,
+        _ => return Op::Illegal,
+    };
+    if raw & 0x7f == LOAD_FP {
+        Op::FpLoad {
+            double,
+            rd,
+            rs1,
+            offset: imm_i(raw),
+        }
+    } else {
+        Op::FpStore {
+            double,
+            rs1,
+            rs2,
+            offset: imm_s(raw),
+        }
+    }
+}
+
+fn decode_fused(raw: u32, rd: u8, rs1: u8, rs2: u8, f3: u32) -> Op {
+    let op = match raw & 0x7f {
+        MADD => FpOp::MulAdd,
+        MSUB => FpOp::MulSub,
+        NMSUB => FpOp::NegMulSub,
+        _ => FpOp::NegMulAdd,
+    };
+    match (raw >> 25) & 0b11 {
+        fmt @ (0 | 1) => Op::Fp {
+            op,
+            double: fmt == 1,
+            rd,
+            rs1,
+            rs2,
+            rs3: (raw >> 27) as u8,
+            rm: f3 as u8,
+        },
+        _ => Op::Illegal,
+    }
+}
+
+fn decode_op_fp(rd: u8, rs1: u8, rs2: u8, f3: u32, f7: u32) -> Op {
+    let fmt = f7 & 0b11;
+    if fmt > 1 {
+        return Op::Illegal; // half and quad precision
+    }
+    let double = fmt == 1;
+    // Operations that take no rs2 require it to be zero, apart from the
+    // conversions, where it selects the source type.
+    let (op, uses_rs2) = match (f7 >> 2, f3, rs2) {
+        (0x00, _, _) => (FpOp::Add, true),
+        (0x01, _, _) => (FpOp::Sub, true),
+        (0x02, _, _) => (FpOp::Mul, true),
+        (0x03, _, _) => (FpOp::Div, true),
+        (0x0b, _, 0) => (FpOp::Sqrt, false),
+        (0x04, 0, _) => (FpOp::SignInject(SignInjection::Copy), true),
+        (0x04, 1, _) => (FpOp::SignInject(SignInjection::Negate), true),
+        (0x04, 2, _) => (FpOp::SignInject(SignInjection::Xor), true),
+        (0x05, 0, _) => (FpOp::Min, true),
+        (0x05, 1, _) => (FpOp::Max, true),
+        // FCVT.S.D (format S, source D) and FCVT.D.S (format D, source S).
+        (0x08, _, 1) if !double => (FpOp::Convert, false),
+        (0x08, _, 0) if double => (FpOp::Convert, false),
+        (0x14, 2, _) => (FpOp::Eq, true),
+        (0x14, 1, _) => (FpOp::Lt, true),
+        (0x14, 0, _) => (FpOp::Le, true),
+        (0x18, _, _) => match Int::from_bits(rs2) {
+            Some(int) => (FpOp::ToInt(int), false),
+            None => return Op::Illegal,
+        },
+        (0x1a, _, _) => match Int::from_bits(rs2) {
+            Some(int) => (FpOp::FromInt(int), false),
+            None => return Op::Illegal,
+        },
+        (0x1c, 0, 0) => (FpOp::MoveToInt, false),
+        (0x1c, 1, 0) => (FpOp::Class, false),
+        (0x1e, 0, 0) => (FpOp::MoveFromInt, false),
+        _ => return Op::Illegal,
+    };
+    Op::Fp {
+        op,
+        double,
+        rd,
+        rs1,
+        rs2: if uses_rs2 { rs2 } else { 0 },
+        rs3: 0,
+        rm: f3 as u8,
     }
 }
 
@@ -749,5 +948,64 @@ mod tests {
     fn lengths() {
         assert_eq!(decode(0x0000_0013).len, 4);
         assert_eq!(decode(0x0001).len, 2);
+    }
+
+    #[test]
+    fn floating_point() {
+        let fp = |op, double, rd, rs1, rs2, rs3, rm| Op::Fp {
+            op,
+            double,
+            rd,
+            rs1,
+            rs2,
+            rs3,
+            rm,
+        };
+        // fadd.d f1, f2, f3
+        assert_eq!(decode(0x0231_00d3).op, fp(FpOp::Add, true, 1, 2, 3, 0, 0));
+        // fmadd.s f1, f2, f3, f4
+        assert_eq!(
+            decode(0x2031_00c3).op,
+            fp(FpOp::MulAdd, false, 1, 2, 3, 4, 0)
+        );
+        // fcvt.s.d f1, f2 (dynamic rounding)
+        assert_eq!(
+            decode(0x4011_70d3).op,
+            fp(FpOp::Convert, false, 1, 2, 0, 0, 7)
+        );
+        // fcvt.w.d a0, f1, rtz
+        assert_eq!(
+            decode(0xc200_9553).op,
+            fp(FpOp::ToInt(Int::I32), true, 10, 1, 0, 0, 1)
+        );
+        // fsqrt.d f1, f2
+        assert_eq!(decode(0x5a01_00d3).op, fp(FpOp::Sqrt, true, 1, 2, 0, 0, 0));
+        // fld f1, 8(sp) and fsw f3, 4(sp)
+        assert_eq!(
+            decode(0x0081_3087).op,
+            Op::FpLoad {
+                double: true,
+                rd: 1,
+                rs1: 2,
+                offset: 8
+            }
+        );
+        assert_eq!(
+            decode(0x0031_2227).op,
+            Op::FpStore {
+                double: false,
+                rs1: 2,
+                rs2: 3,
+                offset: 4
+            }
+        );
+    }
+
+    #[test]
+    fn floating_point_reserved_encodings_are_illegal() {
+        assert_eq!(decode(0x2431_00c3).op, Op::Illegal); // fmadd with fmt = H
+        assert_eq!(decode(0x4001_70d3).op, Op::Illegal); // fcvt.s.s
+        assert_eq!(decode(0x5a11_00d3).op, Op::Illegal); // fsqrt.d with rs2 != 0
+        assert_eq!(decode(0x0081_1087).op, Op::Illegal); // flh (no Zfh)
     }
 }

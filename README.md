@@ -4,11 +4,12 @@ A riscv64 system emulator in Rust that compiles to WebAssembly, boots a
 minimal Linux kernel in a browser tab, and runs unmodified riscv64 OCI
 containers with `crun` — entirely client-side.
 
-> **Status: phase 2 (privileged architecture and platform) complete.** The
-> hart runs RV64IMAC in M, S and U mode with interrupts and Sv39, on a
-> board with a CLINT, PLIC and 16550 UART, and the SBI is served from Rust.
-> A Linux 6.18 kernel boots to a shell natively in under two seconds. Next is
-> phase 3: the F and D extensions.
+> **Status: phase 3 (floating point) in progress.** The hart runs
+> RV64IMAFDC in M, S and U mode with interrupts and Sv39, on a board with a
+> CLINT, PLIC and 16550 UART, and the SBI is served from Rust. F and D are
+> computed in software and pass Berkeley TestFloat. A Linux 6.18 kernel
+> boots to a shell natively in under two seconds; next is a kernel with FPU
+> support and a hard-float userland.
 
 ## Roadmap
 
@@ -29,7 +30,7 @@ containers with `crun` — entirely client-side.
 
 | Crate | Responsibility |
 | --- | --- |
-| `rvpod-core` | Hart state, decoder, interpreter, CSRs, traps, interrupts and the Sv39 MMU. `no_std`. |
+| `rvpod-core` | Hart state, decoder, interpreter, CSRs, traps, interrupts, the Sv39 MMU and soft-float (`fpu`). `no_std`. |
 | `rvpod-devices` | CLINT, PLIC and 16550 UART; virtio devices from phase 4. |
 | `rvpod-sbi` | The SBI 2.0 calls a Linux guest needs, served in Rust instead of M-mode firmware. |
 | `rvpod-machine` | The board: RAM, memory map, timer and interrupt wiring, ELF loading, Linux boot and the device tree. |
@@ -66,6 +67,22 @@ harness prints any others that start passing so they can be added. It also
 tallies the first unimplemented instruction by opcode, which is a handy guide
 to what to implement next.
 
+### Floating point (TestFloat)
+
+Every F and D operation is computed by the soft-float layer in
+`crates/rvpod-core/src/fpu.rs`. `crates/rvpod-core/tests/testfloat.rs`
+checks it against Berkeley TestFloat, built with SoftFloat's RISC-V
+specialisation by a host C compiler:
+
+```sh
+bash scripts/build-testfloat.sh   # testfloat_gen in target/testfloat/
+cargo test --release -p rvpod-core --test testfloat -- --nocapture
+```
+
+Level 1 is 63 million cases across every operation and rounding mode and
+takes about half a minute; `TESTFLOAT_LEVEL=2` runs the far longer level 2.
+The test is skipped in debug builds.
+
 ### WebAssembly
 
 ```sh
@@ -97,7 +114,9 @@ cargo test --release -p rvpod-machine --test linux_boot -- --nocapture
 ### Comparing against Spike
 
 `scripts/lockstep.sh <elf>` runs a bare-metal program on Spike and on rvpod
-and reports the first instruction where their commit logs differ.
+and reports the first instruction where their commit logs differ. Every
+`-p` test matches Spike exactly; the script's header lists the known, legal
+differences in the others.
 
 ### Running a program
 
