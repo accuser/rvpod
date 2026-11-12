@@ -1,0 +1,15 @@
+[package]
+name = "rvpod-agent"
+description = "The rvpod guest agent: serves host requests over a virtio-console port"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+rvpod-agent-protocol.workspace = true
+
+[lints]
+workspace = true

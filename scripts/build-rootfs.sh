@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Builds target/linux/rootfs.ext4: an Alpine riscv64 root filesystem with
-# the packages in guest/packages installed by Alpine's own apk, and
-# guest/init as /sbin/rvpod-init.
+# the packages in guest/packages installed by Alpine's own apk, guest/init
+# as /sbin/rvpod-init, and the guest agent as /sbin/rvpod-agent.
 #
 # Run scripts/build-linux.sh first: this script uses its kernel and the
-# Alpine files it downloaded and verified. It also needs a release build of
-# rvpod (cargo build --release -p rvpod-cli) and e2fsprogs.
+# Alpine files it downloaded and verified. It builds rvpod and the agent
+# (a static riscv64 musl binary) with cargo, and needs e2fsprogs.
 #
 # The image is built in two steps. The host lays out the minirootfs, stages
 # the package files in /var/cache/rvpod and makes an ext4 image of it with
@@ -16,7 +16,8 @@
 #
 # Environment:
 #   ROOTFS_SIZE   image size (default: 256M)
-#   RVPOD         the rvpod binary (default: target/release/rvpod)
+#   RVPOD         the rvpod binary (default: target/release/rvpod, built
+#                 by this script)
 
 set -euo pipefail
 
@@ -27,7 +28,14 @@ STAGE=$ROOT/.guest-build/rootfs-disk
 ROOTFS_SIZE=${ROOTFS_SIZE:-256M}
 RVPOD=${RVPOD:-$ROOT/target/release/rvpod}
 
-for needed in "$OUT/Image" "$RVPOD"; do
+AGENT=$ROOT/target/riscv64gc-unknown-linux-musl/release/rvpod-agent
+
+echo "building rvpod and the guest agent"
+cargo build --quiet --release --manifest-path "$ROOT/Cargo.toml" -p rvpod-cli
+cargo build --quiet --release --manifest-path "$ROOT/Cargo.toml" -p rvpod-agent \
+  --target riscv64gc-unknown-linux-musl
+
+for needed in "$OUT/Image" "$RVPOD" "$AGENT"; do
   if [ ! -e "$needed" ]; then
     echo "error: $needed is missing (see the comment at the top of this script)" >&2
     exit 1
@@ -65,6 +73,7 @@ mv "$STAGE/etc/apk/repositories.new" "$STAGE/etc/apk/repositories"
 install -d -m 755 "$STAGE/var/cache/rvpod"
 install -m 644 "${packages[@]}" "$STAGE/var/cache/rvpod/"
 install -m 755 "$ROOT/guest/init" "$STAGE/sbin/rvpod-init"
+install -m 755 "$AGENT" "$STAGE/sbin/rvpod-agent"
 install -m 755 "$ROOT/guest/provision" "$STAGE/sbin/rvpod-provision"
 
 image=$OUT/rootfs.ext4.part

@@ -39,6 +39,10 @@ impl Rng {
 const MAX_REQUEST: usize = 4096;
 
 impl VirtioDevice for Rng {
+    fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+        self
+    }
+
     fn device_id(&self) -> u32 {
         4
     }

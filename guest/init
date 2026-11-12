@@ -16,6 +16,13 @@ mountpoint -q /tmp || mount -t tmpfs -o mode=1777 tmpfs /tmp
 mountpoint -q /run || mount -t tmpfs -o mode=755 tmpfs /run
 
 echo "rvpod: init running on Linux $(uname -r)"
+
+# The host's control channel: the guest agent on the virtio console, which
+# is hvc1 (hvc0 is the SBI console). The hvc nodes always exist, so check
+# that a virtio console is bound.
+if [ -x /sbin/rvpod-agent ] && ls /sys/bus/virtio/drivers/virtio_console/virtio* > /dev/null 2>&1; then
+    /sbin/rvpod-agent /dev/hvc1 &
+fi
 cd /root
 # A new session with the console as its controlling terminal, so ^C works.
 exec setsid -c /bin/sh

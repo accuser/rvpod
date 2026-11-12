@@ -186,8 +186,9 @@ impl Queue {
         }
     }
 
-    /// Processes every newly available chain with `handle`, which returns
-    /// how many bytes it wrote. Returns whether the driver should be
+    /// Processes newly available chains with `handle`, which returns how
+    /// many bytes it wrote, or `None` to leave this chain (and any after
+    /// it) queued for later. Returns whether the driver should be
     /// interrupted.
     ///
     /// # Errors
@@ -195,7 +196,7 @@ impl Queue {
     pub fn process(
         &mut self,
         memory: &mut dyn GuestMemory,
-        mut handle: impl FnMut(&mut Chain<'_>) -> u32,
+        mut handle: impl FnMut(&mut Chain<'_>) -> Option<u32>,
     ) -> Result<bool, BadQueue> {
         let size = self.size;
         let avail_idx = Self::read_u16(memory, self.driver + 2)?;
@@ -204,10 +205,12 @@ impl Queue {
             let slot = self.driver + 4 + 2 * u64::from(self.next_avail % size);
             let head = Self::read_u16(memory, slot)?;
             let buffers = self.chain(memory, head)?;
-            let written = handle(&mut Chain {
+            let Some(written) = handle(&mut Chain {
                 memory: &mut *memory,
                 buffers,
-            });
+            }) else {
+                break;
+            };
 
             let entry = self.device + 4 + 8 * u64::from(self.next_used % size);
             let mut element = [0u8; 8];

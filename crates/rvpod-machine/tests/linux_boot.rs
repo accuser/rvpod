@@ -3,7 +3,8 @@
 //! - from the initramfs (Alpine's busybox and python3), with a scratch
 //!   virtio-blk disk and a virtio-rng entropy source attached;
 //! - from the Alpine root disk, with no initramfs, checking that apk's
-//!   database is real and works offline.
+//!   database is real and works offline, and talking to the guest agent
+//!   over its virtio-console channel.
 //!
 //! Build the guest first with `scripts/build-linux.sh` (the kernel, the
 //! initramfs and `test-disk.ext4`) and `scripts/build-rootfs.sh`
@@ -24,6 +25,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use rvpod_agent_protocol::{Deframer, Request, Response, frame};
 use rvpod_devices::virtio::{Block, Entropy, MemoryDisk, Rng};
 use rvpod_machine::{LinuxImage, Machine, Outcome, Reset};
 
@@ -79,8 +81,34 @@ fn guest_files<const N: usize>(names: [&str; N]) -> Option<[Vec<u8>; N]> {
     None
 }
 
-/// A machine with `disk` as `/dev/vda` and a virtio-rng device, booted
-/// into `kernel`.
+/// Sends `request` to the guest agent and runs the machine until its
+/// response arrives.
+fn agent_call(machine: &mut Machine, request: &Request) -> Response {
+    machine.agent_send(&frame(&request.encode()));
+    let mut deframer = Deframer::default();
+    let start = machine.hart.instret;
+    let deadline = Instant::now() + WAIT_LIMIT;
+    loop {
+        deframer.push(&machine.agent_receive());
+        if let Some(payload) = deframer.next_payload().expect("sane frame") {
+            let response = Response::decode(&payload).expect("valid response");
+            assert_eq!(response.id(), request.id());
+            return response;
+        }
+        assert!(
+            machine.hart.instret - start < STEP_BUDGET && Instant::now() < deadline,
+            "no answer from the agent to {request:?}"
+        );
+        match machine.run(SLICE, |_| {}) {
+            Outcome::StepLimit | Outcome::Idle => {}
+            other => panic!("guest stopped with {other:?} while waiting for the agent"),
+        }
+        print!("{}", String::from_utf8_lossy(&machine.console_output()));
+    }
+}
+
+/// A machine with `disk` as `/dev/vda`, a virtio-rng device and the agent
+/// channel, booted into `kernel`.
 fn boot(kernel: &[u8], initrd: Option<&[u8]>, disk: Vec<u8>, cmdline: &str) -> Machine {
     let mut machine = Machine::new(RAM_SIZE);
     machine
@@ -93,6 +121,7 @@ fn boot(kernel: &[u8], initrd: Option<&[u8]>, disk: Vec<u8>, cmdline: &str) -> M
     machine
         .add_virtio(Box::new(Rng::new(Box::new(Counter(1)))))
         .unwrap();
+    machine.add_agent_channel().unwrap();
     machine
         .boot_linux(&LinuxImage {
             kernel,
@@ -225,5 +254,43 @@ fn boots_alpine_from_disk_with_apk_offline() {
     run_until(&mut machine, &mut console, "\nsqlite 3.");
     run_until(&mut machine, &mut console, PROMPT);
 
-    power_off(&mut machine);
+    // The guest agent, over virtio-console: ping it, run commands, then
+    // power the guest off through it.
+    assert_eq!(
+        agent_call(&mut machine, &Request::Ping { id: 1 }),
+        Response::Pong { id: 1, version: 0 }
+    );
+    let run = |id, argv: &[&str]| Request::Run {
+        id,
+        argv: argv.iter().map(|s| (*s).to_owned()).collect(),
+    };
+    assert_eq!(
+        agent_call(&mut machine, &run(2, &["uname", "-m"])),
+        Response::Exited {
+            id: 2,
+            status: 0,
+            stdout: b"riscv64\n".to_vec(),
+            stderr: Vec::new(),
+        }
+    );
+    let Response::Exited { status, stderr, .. } =
+        agent_call(&mut machine, &run(3, &["ls", "/nonexistent"]))
+    else {
+        panic!("ls did not run");
+    };
+    assert_eq!(status, 1);
+    assert!(String::from_utf8_lossy(&stderr).contains("No such file"));
+    assert_eq!(
+        agent_call(&mut machine, &Request::Shutdown { id: 4 }),
+        Response::ShuttingDown { id: 4 }
+    );
+    let deadline = Instant::now() + WAIT_LIMIT;
+    let outcome = loop {
+        assert!(Instant::now() < deadline, "no shutdown after the agent's");
+        match machine.run(SLICE, |_| {}) {
+            Outcome::StepLimit | Outcome::Idle => {}
+            other => break other,
+        }
+    };
+    assert_eq!(outcome, Outcome::Reset(Reset::Shutdown));
 }

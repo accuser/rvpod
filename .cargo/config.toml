@@ -1,0 +1,6 @@
+# The guest agent is a static riscv64 musl binary. Rust ships musl's
+# startup files and libc for this target, so rust-lld can link it with no
+# RISC-V C toolchain installed.
+[target.riscv64gc-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = ["-C", "target-feature=+crt-static", "-C", "strip=symbols"]
