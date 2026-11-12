@@ -13,8 +13,5 @@ rvpod-core.workspace = true
 rvpod-devices.workspace = true
 rvpod-sbi.workspace = true
 
-[dev-dependencies]
-rvpod-devices.workspace = true
-
 [lints]
 workspace = true

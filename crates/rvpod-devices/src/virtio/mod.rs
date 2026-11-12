@@ -19,7 +19,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 pub use block::{Block, Disk, DiskError, MemoryDisk};
-pub use queue::{BadQueue, Chain, Queue};
+pub use queue::{BadQueue, Chain, MAX_CHAIN_BYTES, Processed, Queue};
 pub use rng::{Entropy, Rng};
 
 /// The size of each virtio-mmio register window.
@@ -52,7 +52,11 @@ pub trait VirtioDevice {
     fn read_config(&self, offset: u64, len: usize) -> u64;
     /// Handles one descriptor chain from queue `queue`, returning how many
     /// bytes it wrote into the chain's device-writable buffers.
-    fn process(&mut self, queue: usize, chain: &mut Chain<'_>) -> u32;
+    ///
+    /// # Errors
+    /// [`BadQueue`] for a chain no conforming driver would send (too long,
+    /// or outside guest memory); the device then needs a reset.
+    fn process(&mut self, queue: usize, chain: &mut Chain<'_>) -> Result<u32, BadQueue>;
     /// Returns the device to its initial state when the driver resets it.
     fn reset(&mut self) {}
 }
@@ -227,7 +231,8 @@ impl Mmio {
 
     /// Processes every chain the driver has made available on `queue`.
     fn notify(&mut self, index: usize, memory: &mut dyn GuestMemory) {
-        if self.status & status::DRIVER_OK == 0 {
+        // A device that needs a reset does nothing until it gets one.
+        if self.status & status::DRIVER_OK == 0 || self.status & status::DEVICE_NEEDS_RESET != 0 {
             return;
         }
         let Some(queue) = self.queues.get_mut(index) else {
@@ -237,11 +242,16 @@ impl Mmio {
             return;
         }
         let device = &mut self.device;
-        match queue.process(memory, |chain| device.process(index, chain)) {
-            Ok(true) => self.interrupt_status |= INT_USED_BUFFER,
-            Ok(false) => {}
-            // A malformed queue: stop until the driver resets the device.
-            Err(BadQueue) => self.status |= status::DEVICE_NEEDS_RESET,
+        let processed = queue.process(memory, |chain| device.process(index, chain));
+        // Chains completed before a failure still need their interrupt.
+        if processed.interrupt {
+            self.interrupt_status |= INT_USED_BUFFER;
+        }
+        if processed.failed {
+            // The specification also has the device send a configuration
+            // change interrupt here; Linux notices DEVICE_NEEDS_RESET on its
+            // next status read without one, so none is sent.
+            self.status |= status::DEVICE_NEEDS_RESET;
         }
     }
 }
@@ -360,10 +370,10 @@ pub(crate) mod tests {
             offset + 0x10
         }
         /// Writes the readable bytes back reversed.
-        fn process(&mut self, _queue: usize, chain: &mut Chain<'_>) -> u32 {
-            let mut data = chain.read_all().unwrap();
+        fn process(&mut self, _queue: usize, chain: &mut Chain<'_>) -> Result<u32, BadQueue> {
+            let mut data = chain.read_all()?;
             data.reverse();
-            chain.write_all(&data).unwrap()
+            chain.write_all(&data)
         }
     }
 
@@ -405,6 +415,28 @@ pub(crate) mod tests {
         assert_eq!(used(&ram, 0), (1, 0, 4));
         assert!(mmio.interrupt());
         mmio.write(0x064, 1, &mut ram);
+        assert!(!mmio.interrupt());
+    }
+
+    #[test]
+    fn a_huge_descriptor_needs_a_reset_instead_of_an_allocation() {
+        let mut mmio = Mmio::new(Box::new(Echo));
+        let mut ram = Ram(vec![0; 0x8000]);
+        bring_up(&mut mmio, &mut ram, F_VERSION_1);
+        // A good chain, then one claiming 4 GiB, in the same notification.
+        ram.0[0x4000..0x4002].copy_from_slice(b"ok");
+        put_desc(&mut ram, 0, 0x4000, 2, queue::F_NEXT, 1);
+        put_desc(&mut ram, 1, 0x5000, 2, queue::F_WRITE, 0);
+        put_desc(&mut ram, 2, 0x4000, u32::MAX, 0, 0);
+        offer(&mut ram, 0);
+        offer(&mut ram, 2);
+        mmio.write(0x050, 0, &mut ram);
+        assert_eq!(used(&ram, 0), (1, 0, 2), "the first chain completes");
+        assert!(mmio.interrupt(), "and is signalled despite the failure");
+        assert_ne!(mmio.read(0x070, 4) as u32 & status::DEVICE_NEEDS_RESET, 0);
+        // Further notifications do nothing until a reset.
+        mmio.write(0x064, 1, &mut ram);
+        mmio.write(0x050, 0, &mut ram);
         assert!(!mmio.interrupt());
     }
 

@@ -44,7 +44,7 @@ fn guest_dir() -> PathBuf {
 struct Counter(u64);
 
 impl Entropy for Counter {
-    fn fill(&mut self, buf: &mut [u8]) {
+    fn fill(&mut self, buf: &mut [u8]) -> bool {
         for b in buf {
             self.0 = self
                 .0
@@ -52,6 +52,7 @@ impl Entropy for Counter {
                 .wrapping_add(1);
             *b = (self.0 >> 56) as u8;
         }
+        true
     }
 }
 
