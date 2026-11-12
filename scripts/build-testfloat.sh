@@ -8,7 +8,11 @@
 # SoftFloat is built with its RISC-V specialisation, so expected NaN results
 # are RISC-V's canonical NaN, and tininess is detected after rounding.
 #
-# Requires a host C compiler and make.
+# Requires make and a GCC-compatible `gcc` (on macOS, the clang that Xcode's
+# command-line tools install as `gcc` works). SoftFloat and TestFloat ship
+# per-platform build directories; this script always uses Linux-x86_64-GCC,
+# which is portable C for any 64-bit little-endian host despite its name
+# (its platform.h only declares little-endian byte order and GCC builtins).
 
 set -euo pipefail
 
@@ -21,6 +25,17 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SRC=$ROOT/target/testfloat-src
 OUT=$ROOT/target/testfloat
 JOBS=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
+
+case "$(uname -m)" in
+  x86_64 | amd64 | aarch64 | arm64 | riscv64 | ppc64le | loongarch64) ;;
+  *)
+    echo "error: $(uname -m) is not a 64-bit little-endian host this build supports" >&2
+    exit 1 ;;
+esac
+if ! command -v gcc > /dev/null; then
+  echo "error: gcc not found (a GCC-compatible compiler named gcc is needed)" >&2
+  exit 1
+fi
 
 checkout() { # repo rev dir
   if [ ! -d "$3/.git" ]; then

@@ -79,9 +79,11 @@ bash scripts/build-testfloat.sh   # testfloat_gen in target/testfloat/
 cargo test --release -p rvpod-core --test testfloat -- --nocapture
 ```
 
-Level 1 is 63 million cases across every operation and rounding mode and
-takes about half a minute; `TESTFLOAT_LEVEL=2` runs the far longer level 2.
-The test is skipped in debug builds.
+Level 1 is about 250 million cases across every operation and rounding
+mode, run in parallel on every core; `TESTFLOAT_LEVEL=2` runs the far
+longer level 2. The test is skipped in debug builds. The generator builds on
+any 64-bit little-endian host with a GCC-compatible `gcc` (on macOS, the
+`gcc` that Xcode's command-line tools provide is clang and works).
 
 ### WebAssembly
 

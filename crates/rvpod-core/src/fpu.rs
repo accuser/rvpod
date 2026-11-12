@@ -266,6 +266,24 @@ const fn shift_right(sig: u128, shift: u32) -> (u128, Option<Ordering>) {
     (kept, order)
 }
 
+/// Divides the magnitude `sig` by `2^shift` and rounds the quotient to an
+/// integer with `rm`, returning it and whether it was inexact. A negative
+/// `shift` multiplies instead (exactly; the caller ensures it fits). This is
+/// the one place ties and sticky bits are resolved.
+fn round_shifted(sig: u128, shift: i32, negative: bool, rm: Rounding) -> (u128, bool) {
+    if shift <= 0 {
+        return (sig << (-shift) as u32, false);
+    }
+    let (kept, rest) = shift_right(sig, shift as u32);
+    match rest {
+        None => (kept, false),
+        Some(order) => (
+            kept + u128::from(rm.rounds_up(negative, order, kept & 1 == 1)),
+            true,
+        ),
+    }
+}
+
 /// Rounds `±sig × 2^exp` (exact, apart from a sticky bit already folded into
 /// the low bits of `sig`) to format `F`, raising overflow, underflow and
 /// inexact as needed. `sig` must be non-zero.
@@ -278,20 +296,7 @@ fn round_pack<F: Format>(negative: bool, sig: u128, exp: i32, rm: Rounding) -> F
     let normal_lsb = lead - precision + 1;
     let lsb = normal_lsb.max(F::MIN_LSB);
 
-    let round = |lsb: i32| -> (u128, bool) {
-        let shift = lsb - exp;
-        if shift <= 0 {
-            return (sig << (-shift) as u32, false);
-        }
-        let (kept, rest) = shift_right(sig, shift as u32);
-        match rest {
-            None => (kept, false),
-            Some(order) => (
-                kept + u128::from(rm.rounds_up(negative, order, kept & 1 == 1)),
-                true,
-            ),
-        }
-    };
+    let round = |lsb: i32| round_shifted(sig, lsb - exp, negative, rm);
 
     let (mut m, inexact) = round(lsb);
     let mut lsb = lsb;
@@ -527,9 +532,10 @@ pub fn mul_add<F: Format>(
     negate_addend: bool,
     rm: Rounding,
 ) -> Flagged<u64> {
+    // Negate the addend before decoding it, so every use sees its sign.
+    let c = if negate_addend { c ^ F::SIGN } else { c };
     let (x, y, z) = (unpack::<F>(a), unpack::<F>(b), unpack::<F>(c));
     let product_negative = ((a ^ b) & F::SIGN != 0) != negate_product;
-    let c = if negate_addend { c ^ F::SIGN } else { c };
     let addend_negative = c & F::SIGN != 0;
     let inf_times_zero = matches!(
         (x, y),
@@ -765,18 +771,7 @@ pub fn to_int<F: Format>(a: u64, int: Int, rm: Rounding) -> Flagged<u64> {
             if exp + (128 - sig.leading_zeros() as i32) > 127 {
                 return saturate(negative);
             }
-            let (magnitude, inexact) = if exp >= 0 {
-                (sig << exp as u32, false)
-            } else {
-                let (kept, rest) = shift_right(sig, (-exp) as u32);
-                match rest {
-                    None => (kept, false),
-                    Some(order) => (
-                        kept + u128::from(rm.rounds_up(negative, order, kept & 1 == 1)),
-                        true,
-                    ),
-                }
-            };
+            let (magnitude, inexact) = round_shifted(sig, -exp, negative, rm);
             let value = if negative {
                 -(magnitude as i128)
             } else {
@@ -883,6 +878,27 @@ mod tests {
         for (bits, class) in cases {
             assert_eq!(classify::<Single>(bits), 1 << class, "{bits:#x}");
         }
+    }
+
+    #[test]
+    fn negated_fused_forms_negate_an_infinite_addend() {
+        let rne = Rounding::NearestEven;
+        let (inf, one) = (Single::INFINITY, 0x3f80_0000);
+        // FMSUB: 1 × 1 − ∞ = −∞.
+        assert_eq!(
+            mul_add::<Single>(one, one, inf, false, true, rne),
+            (inf | Single::SIGN, 0)
+        );
+        // FNMADD: −(1 × 1) − ∞ = −∞.
+        assert_eq!(
+            mul_add::<Single>(one, one, inf, true, true, rne),
+            (inf | Single::SIGN, 0)
+        );
+        // FMSUB: ∞ × 1 − ∞ is invalid.
+        assert_eq!(
+            mul_add::<Single>(inf, one, inf, false, true, rne),
+            (Single::CANONICAL_NAN, flags::NV)
+        );
     }
 
     #[test]
