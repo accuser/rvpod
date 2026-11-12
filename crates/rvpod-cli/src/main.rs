@@ -2,8 +2,8 @@
 //!
 //! ```text
 //! rvpod run <elf> [--trace] [--halt-on-ebreak] [--max-steps N] [--ram-mib N]
-//! rvpod linux <Image> [--initrd FILE] [--append CMDLINE] [--exit-on TEXT]
-//!                     [--max-steps N] [--ram-mib N]
+//! rvpod linux <Image> [--initrd FILE] [--disk FILE[,ro]]... [--append CMDLINE]
+//!                     [--exit-on TEXT] [--max-steps N] [--ram-mib N]
 //! ```
 //!
 //! `run` loads a bare-metal ELF program (such as a `riscv-tests` binary)
@@ -13,21 +13,27 @@
 //! trapping, which suits hand-written programs with no trap handler.
 //!
 //! `linux` boots a kernel `Image` with an optional initramfs and connects
-//! the guest console to the terminal. `--exit-on` stops as soon as the
-//! console prints the given text, for automated boot tests.
+//! the guest console to the terminal. Each `--disk` attaches a file as a
+//! virtio-blk disk (`/dev/vda`, `/dev/vdb`, ... in order), read-only with
+//! `,ro`. The guest also gets a virtio-rng device fed from the host's
+//! `/dev/urandom` (with a warning if that cannot be opened). `--exit-on` stops as soon as the console prints the given
+//! text, for automated boot tests.
 
-use std::io::{self, BufWriter, Read, Write};
+use std::fs::File;
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::process::ExitCode;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rvpod_core::Stop;
+use rvpod_devices::virtio::{Block, Disk, DiskError, Entropy, Rng};
 use rvpod_machine::{LinuxImage, Machine, Outcome};
 
 const USAGE: &str = "usage:
   rvpod run <elf> [--trace] [--halt-on-ebreak] [--max-steps N] [--ram-mib N]
-  rvpod linux <Image> [--initrd FILE] [--append CMDLINE] [--exit-on TEXT] [--max-steps N] [--ram-mib N]";
+  rvpod linux <Image> [--initrd FILE] [--disk FILE[,ro]]... [--append CMDLINE] [--exit-on TEXT]
+              [--max-steps N] [--ram-mib N]";
 
 const DEFAULT_CMDLINE: &str = "console=ttyS0 earlycon=sbi";
 /// Steps between console flushes and input polls in `linux` mode.
@@ -40,6 +46,8 @@ struct Args {
     trace: bool,
     halt_on_ebreak: bool,
     initrd: Option<String>,
+    /// Disk image paths and whether each is read-only.
+    disks: Vec<(String, bool)>,
     append: Option<String>,
     exit_on: Option<String>,
     max_steps: Option<u64>,
@@ -61,6 +69,13 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--halt-on-ebreak" => parsed.halt_on_ebreak = true,
             "--initrd" => parsed.initrd = Some(value(args.next(), "--initrd")?),
             "--append" => parsed.append = Some(value(args.next(), "--append")?),
+            "--disk" => {
+                let spec = value(args.next(), "--disk")?;
+                parsed.disks.push(match spec.strip_suffix(",ro") {
+                    Some(path) => (path.to_owned(), true),
+                    None => (spec, false),
+                });
+            }
             "--exit-on" => parsed.exit_on = Some(value(args.next(), "--exit-on")?),
             "--max-steps" => parsed.max_steps = Some(number(args.next(), "--max-steps")?),
             "--ram-mib" => parsed.ram_mib = Some(number(args.next(), "--ram-mib")?),
@@ -140,6 +155,59 @@ fn run_elf(args: &Args) -> Result<ExitCode, String> {
     })
 }
 
+/// A disk image file.
+struct FileDisk {
+    file: File,
+    len: u64,
+}
+
+impl FileDisk {
+    fn open(path: &str, read_only: bool) -> Result<Self, String> {
+        let file = File::options()
+            .read(true)
+            .write(!read_only)
+            .open(path)
+            .map_err(|e| format!("{path}: {e}"))?;
+        let len = file.metadata().map_err(|e| format!("{path}: {e}"))?.len();
+        Ok(Self { file, len })
+    }
+}
+
+impl Disk for FileDisk {
+    fn size(&self) -> u64 {
+        self.len
+    }
+
+    fn read(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), DiskError> {
+        self.file
+            .seek(SeekFrom::Start(offset))
+            .map_err(|_| DiskError)?;
+        self.file.read_exact(buf).map_err(|_| DiskError)
+    }
+
+    fn write(&mut self, offset: u64, data: &[u8]) -> Result<(), DiskError> {
+        self.file
+            .seek(SeekFrom::Start(offset))
+            .map_err(|_| DiskError)?;
+        self.file.write_all(data).map_err(|_| DiskError)
+    }
+
+    fn flush(&mut self) -> Result<(), DiskError> {
+        self.file.sync_data().map_err(|_| DiskError)
+    }
+}
+
+/// The operating system's entropy, read from `/dev/urandom`.
+struct OsEntropy(File);
+
+impl Entropy for OsEntropy {
+    fn fill(&mut self, buf: &mut [u8]) -> bool {
+        // A failed read hands the guest nothing rather than stopping the
+        // emulator; the guest's driver asks again later.
+        self.0.read_exact(buf).is_ok()
+    }
+}
+
 /// Reads stdin on a thread, so the machine can poll for input between
 /// slices without blocking.
 fn spawn_stdin_reader() -> mpsc::Receiver<Vec<u8>> {
@@ -156,6 +224,27 @@ fn spawn_stdin_reader() -> mpsc::Receiver<Vec<u8>> {
     rx
 }
 
+/// Attaches each `--disk` as a virtio-blk device, then a virtio-rng device
+/// fed from the host's entropy.
+fn attach_devices(machine: &mut Machine, args: &Args) -> Result<(), String> {
+    for (index, (path, read_only)) in args.disks.iter().enumerate() {
+        let disk = FileDisk::open(path, *read_only)?;
+        let id = format!("rvpod-disk{index}");
+        machine
+            .add_virtio(Box::new(Block::new(Box::new(disk), *read_only, &id)))
+            .map_err(|e| e.to_string())?;
+    }
+    match File::open("/dev/urandom") {
+        Ok(urandom) => {
+            machine
+                .add_virtio(Box::new(Rng::new(Box::new(OsEntropy(urandom)))))
+                .map_err(|e| e.to_string())?;
+        }
+        Err(e) => eprintln!("rvpod: no virtio-rng device: /dev/urandom: {e}"),
+    }
+    Ok(())
+}
+
 fn run_linux(args: &Args) -> Result<ExitCode, String> {
     let kernel = read(&args.file)?;
     let initrd = args.initrd.as_deref().map(read).transpose()?;
@@ -166,6 +255,7 @@ fn run_linux(args: &Args) -> Result<ExitCode, String> {
     // Sleep through idle time instead of skipping it, so an idle guest
     // costs no host CPU and its clock keeps pace with the wall clock.
     machine.pace_idle = true;
+    attach_devices(&mut machine, args)?;
     machine
         .boot_linux(&LinuxImage {
             kernel: &kernel,

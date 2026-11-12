@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use rvpod_core::{Bus, BusFault, Size};
+use rvpod_devices::virtio::{self, GuestMemory, Mmio};
 use rvpod_devices::{Clint, Plic, Uart16550, clint, plic, uart};
 
 /// Where RAM starts (as on QEMU `virt`).
@@ -14,6 +15,12 @@ pub const PLIC_BASE: u64 = 0x0c00_0000;
 pub const UART_BASE: u64 = 0x1000_0000;
 /// The UART's PLIC interrupt source.
 pub const UART_IRQ: usize = 10;
+/// The first of the virtio-mmio slots, each [`virtio::SIZE`] bytes apart.
+pub const VIRTIO_BASE: u64 = 0x1000_1000;
+/// How many virtio-mmio slots the board has.
+pub const VIRTIO_SLOTS: usize = 8;
+/// The PLIC interrupt source of virtio slot 0; slot n uses this plus n.
+pub const VIRTIO_IRQ: usize = 1;
 
 #[derive(Debug)]
 pub(crate) struct SystemBus {
@@ -23,6 +30,8 @@ pub(crate) struct SystemBus {
     pub clint: Clint,
     pub plic: Plic,
     pub uart: Uart16550,
+    /// The populated virtio-mmio slots, from slot 0 up.
+    pub virtio: Vec<Mmio>,
     /// The platform timer, in ticks of the timebase.
     pub mtime: u64,
     /// A PLIC or UART register was touched, so the interrupt lines must be
@@ -39,6 +48,7 @@ impl SystemBus {
             clint: Clint::default(),
             plic: Plic::default(),
             uart: Uart16550::default(),
+            virtio: Vec::new(),
             mtime: 0,
             irq_dirty: false,
         }
@@ -50,6 +60,46 @@ impl SystemBus {
         let end = start.checked_add(len)?;
         (end <= self.ram.len()).then_some(start..end)
     }
+}
+
+/// RAM as virtio devices see it: guest physical addresses from [`RAM_BASE`].
+struct Dma<'a>(&'a mut [u8]);
+
+impl Dma<'_> {
+    fn range(&self, addr: u64, len: usize) -> Option<Range<usize>> {
+        let start = usize::try_from(addr.checked_sub(RAM_BASE)?).ok()?;
+        let end = start.checked_add(len)?;
+        (end <= self.0.len()).then_some(start..end)
+    }
+}
+
+impl GuestMemory for Dma<'_> {
+    fn read(&mut self, addr: u64, buf: &mut [u8]) -> bool {
+        match self.range(addr, buf.len()) {
+            Some(range) => {
+                buf.copy_from_slice(&self.0[range]);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn write(&mut self, addr: u64, data: &[u8]) -> bool {
+        match self.range(addr, data.len()) {
+            Some(range) => {
+                self.0[range].copy_from_slice(data);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// The populated virtio slot and offset `addr` falls in, if any.
+fn virtio_slot(addr: u64, populated: usize) -> Option<(usize, u64)> {
+    let offset = within(addr, VIRTIO_BASE, VIRTIO_SLOTS as u64 * virtio::SIZE)?;
+    let slot = (offset / virtio::SIZE) as usize;
+    (slot < populated).then_some((slot, offset % virtio::SIZE))
 }
 
 /// The offset of `addr` within `[base, base + size)`, if it falls there.
@@ -78,6 +128,9 @@ impl Bus for SystemBus {
             self.irq_dirty = true;
             return Ok(u64::from(self.uart.read(offset)));
         }
+        if let Some((slot, offset)) = virtio_slot(addr, self.virtio.len()) {
+            return Ok(self.virtio[slot].read(offset, len));
+        }
         Err(BusFault { addr })
     }
 
@@ -104,6 +157,13 @@ impl Bus for SystemBus {
         if let Some(offset) = within(addr, UART_BASE, uart::SIZE) {
             self.irq_dirty = true;
             self.uart.write(offset, value as u8);
+            return Ok(());
+        }
+        if let Some((slot, offset)) = virtio_slot(addr, self.virtio.len()) {
+            // A queue notification reads and writes RAM, and may raise or
+            // (on an interrupt acknowledgement) lower the device's line.
+            self.irq_dirty = true;
+            self.virtio[slot].write(offset, value as u32, &mut Dma(&mut self.ram));
             return Ok(());
         }
         Err(BusFault { addr })

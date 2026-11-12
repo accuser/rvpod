@@ -7,7 +7,12 @@
 //! | CLINT    | `0x0200_0000` | 64 KiB        |
 //! | PLIC     | `0x0c00_0000` | 4 MiB         |
 //! | UART0    | `0x1000_0000` | 256 B, IRQ 10 |
+//! | virtio n | `0x1000_1000` + n × `0x1000` | 4 KiB each, IRQ 1 + n |
 //! | RAM      | `0x8000_0000` | configurable  |
+//!
+//! Up to eight virtio-mmio devices (disks, an entropy source) are added
+//! with [`Machine::add_virtio`] before boot; the device tree lists the
+//! populated slots.
 //!
 //! Bare-metal programs (such as `riscv-tests`) are loaded with
 //! [`Machine::load_elf`] and report through the HTIF `tohost` word. A Linux
@@ -35,12 +40,16 @@ pub mod elf;
 pub mod fdt;
 mod linux;
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt;
 
-pub use bus::{CLINT_BASE, PLIC_BASE, RAM_BASE, UART_BASE, UART_IRQ};
+pub use bus::{
+    CLINT_BASE, PLIC_BASE, RAM_BASE, UART_BASE, UART_IRQ, VIRTIO_BASE, VIRTIO_IRQ, VIRTIO_SLOTS,
+};
 pub use linux::{LinuxImage, TIMEBASE_HZ};
 use rvpod_core::{Event, Hart, Privilege, Stop, Trap, irq};
+use rvpod_devices::virtio::{Mmio, VirtioDevice};
 pub use rvpod_sbi::Reset;
 
 use crate::bus::SystemBus;
@@ -105,6 +114,16 @@ impl From<ElfError> for LoadError {
     }
 }
 
+/// Every virtio-mmio slot is already in use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotsFull;
+
+impl fmt::Display for SlotsFull {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "all {VIRTIO_SLOTS} virtio slots are in use")
+    }
+}
+
 /// A complete rvpod machine.
 #[derive(Debug)]
 pub struct Machine {
@@ -134,6 +153,21 @@ impl Machine {
             external_mip: 0,
             reset: None,
         }
+    }
+
+    /// Puts `device` in the next free virtio-mmio slot and returns the slot.
+    /// Devices must be added before [`Machine::boot_linux`], which lists
+    /// them in the device tree; Linux names disks in slot order
+    /// (`/dev/vda`, `/dev/vdb`, ...).
+    ///
+    /// # Errors
+    /// [`SlotsFull`] if all [`VIRTIO_SLOTS`] are taken.
+    pub fn add_virtio(&mut self, device: Box<dyn VirtioDevice + Send>) -> Result<usize, SlotsFull> {
+        if self.bus.virtio.len() >= VIRTIO_SLOTS {
+            return Err(SlotsFull);
+        }
+        self.bus.virtio.push(Mmio::new(device));
+        Ok(self.bus.virtio.len() - 1)
     }
 
     /// The current platform time, in ticks of [`TIMEBASE_HZ`].
@@ -250,6 +284,9 @@ impl Machine {
         if core::mem::take(&mut self.bus.irq_dirty) {
             let plic = &mut self.bus.plic;
             plic.set_level(UART_IRQ, self.bus.uart.interrupt());
+            for (slot, device) in self.bus.virtio.iter().enumerate() {
+                plic.set_level(VIRTIO_IRQ + slot, device.interrupt());
+            }
             self.external_mip =
                 u64::from(plic.interrupt(0)) << irq::MEI | u64::from(plic.interrupt(1)) << irq::SEI;
         }
@@ -397,6 +434,27 @@ mod tests {
                 len: 9
             })
         );
+    }
+
+    #[test]
+    fn virtio_slots_are_mapped_in_order_and_limited() {
+        use rvpod_core::{Bus, Size};
+        use rvpod_devices::virtio::{Block, MemoryDisk};
+        let disk = || Box::new(Block::new(Box::new(MemoryDisk(vec![0; 4096])), false, "t"));
+        let mut machine = Machine::new(4096);
+        assert_eq!(machine.add_virtio(disk()), Ok(0));
+        let bus = &mut machine.bus;
+        assert_eq!(bus.load(VIRTIO_BASE, Size::Word), Ok(0x7472_6976));
+        assert_eq!(bus.load(VIRTIO_BASE + 8, Size::Word), Ok(2));
+        // Slot 1 is empty, so it is not mapped.
+        assert!(bus.load(VIRTIO_BASE + 0x1000, Size::Word).is_err());
+        for slot in 1..VIRTIO_SLOTS {
+            assert_eq!(machine.add_virtio(disk()), Ok(slot));
+        }
+        assert_eq!(machine.add_virtio(disk()), Err(SlotsFull));
+        let dtb = machine.device_tree("", None);
+        let text = String::from_utf8_lossy(&dtb);
+        assert_eq!(text.matches("virtio,mmio").count(), VIRTIO_SLOTS);
     }
 
     #[test]

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Builds the guest into target/linux/: a Linux kernel Image, and an
-# initramfs holding an Alpine riscv64 userland (busybox, musl and python3)
-# with guest/init as PID 1.
+# Builds the guest into target/linux/: a Linux kernel Image, an initramfs
+# holding an Alpine riscv64 userland (busybox, musl and python3) with
+# guest/init as PID 1, and a small ext4 disk for the boot test.
 #
 # Requires a RISC-V Linux cross-compiler for the kernel and its build
 # dependencies. On Debian or Ubuntu:
 #
-#   sudo apt-get install gcc-riscv64-linux-gnu bc flex bison libelf-dev cpio
+#   sudo apt-get install gcc-riscv64-linux-gnu bc flex bison libelf-dev cpio e2fsprogs
 #
 # The userland comes from guest/alpine.lock (see scripts/alpine-lock.py):
 # each file is downloaded, checked against its pinned SHA-256 and unpacked.
@@ -133,6 +133,14 @@ printf 'dir /dev 755 0 0\nnod /dev/console 600 0 0 c 5 1\n' > "$KERNEL_BUILD/con
   "$KERNEL_BUILD/gen_init_cpio" "$KERNEL_BUILD/console.list"
   (cd "$ROOTFS" && find . -mindepth 1 | LC_ALL=C sort | cpio -o -H newc -R 0:0 --quiet)
 } > "$OUT/initramfs.cpio"
+
+# A small ext4 disk for the boot test to mount, read and write.
+test_disk_dir=$KERNEL_BUILD/test-disk
+rm -rf "$test_disk_dir"
+mkdir -p "$test_disk_dir"
+echo "hello from the disk" > "$test_disk_dir/hello.txt"
+rm -f "$OUT/test-disk.ext4"
+mkfs.ext4 -q -F -L rvpod-test -d "$test_disk_dir" "$OUT/test-disk.ext4" 8M
 
 echo "built $(du -h "$OUT/Image" | cut -f1) Image and $(du -h "$OUT/initramfs.cpio" | cut -f1) initramfs in ${OUT#"$ROOT"/}"
 exit $missing
