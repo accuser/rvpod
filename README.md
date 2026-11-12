@@ -4,12 +4,12 @@ A riscv64 system emulator in Rust that compiles to WebAssembly, boots a
 minimal Linux kernel in a browser tab, and runs unmodified riscv64 OCI
 containers with `crun` — entirely client-side.
 
-> **Status: phase 3 (floating point) in progress.** The hart runs
-> RV64IMAFDC in M, S and U mode with interrupts and Sv39, on a board with a
-> CLINT, PLIC and 16550 UART, and the SBI is served from Rust. F and D are
-> computed in software and pass Berkeley TestFloat. A Linux 6.18 kernel
-> boots to a shell natively in under two seconds; next is a kernel with FPU
-> support and a hard-float userland.
+> **Status: phase 3 (floating point) complete.** The hart runs RV64IMAFDC
+> in M, S and U mode with interrupts and Sv39, on a board with a CLINT, PLIC
+> and 16550 UART, and the SBI is served from Rust. F and D are computed in
+> software and pass Berkeley TestFloat. A Linux 6.18 kernel boots natively to
+> an Alpine busybox shell, and `python3` runs from the initramfs. Next is
+> phase 4: virtio and booting Alpine from disk.
 
 ## Roadmap
 
@@ -95,17 +95,19 @@ CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime run --dir=$PWD::$PWD" \
 
 ```sh
 # Debian or Ubuntu
-sudo apt-get install gcc-riscv64-linux-gnu bc flex bison libelf-dev cpio rsync
+sudo apt-get install gcc-riscv64-linux-gnu bc flex bison libelf-dev cpio
 
 bash scripts/build-linux.sh     # kernel Image and initramfs in target/linux/
 cargo run --release -p rvpod-cli -- linux target/linux/Image \
   --initrd target/linux/initramfs.cpio
 ```
 
-The guest console is connected to the terminal. Until the F and D
-extensions land in phase 3, the kernel is built without FPU support and
-`/init` is a small soft-float shell (`guest/init.c`); try `cat /proc/cpuinfo`
-and `poweroff`. The boot test drives the same guest:
+The guest console is connected to the terminal. The initramfs is Alpine's
+riscv64 minirootfs plus `python3` and its dependencies, and `/init`
+(`guest/init`) starts a busybox shell; try `cat /proc/cpuinfo`, `python3`,
+and `poweroff -f` to finish. The Alpine files are pinned by SHA-256 in
+`guest/alpine.lock`; to change the package set, edit `guest/packages` and
+run `scripts/alpine-lock.py`. The boot test drives the same guest:
 
 ```sh
 cargo test --release -p rvpod-machine --test linux_boot -- --nocapture

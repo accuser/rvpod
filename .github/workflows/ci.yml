@@ -92,7 +92,7 @@ jobs:
       - name: Install the RISC-V Linux cross-compiler
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q gcc-riscv64-linux-gnu bc flex bison libelf-dev cpio rsync
+          sudo apt-get install -y -q gcc-riscv64-linux-gnu bc flex bison libelf-dev cpio
       - name: Cache the guest kernel and initramfs
         id: guest
         uses: actions/cache@v4
@@ -103,7 +103,7 @@ jobs:
         if: steps.guest.outputs.cache-hit != 'true'
         run: bash scripts/build-linux.sh
 
-      - name: Boot Linux to a shell and power off
+      - name: Boot Linux to a shell, run python3 and power off
         env:
           RVPOD_REQUIRE_LINUX: 1
         run: cargo test --release -p rvpod-machine --test linux_boot -- --nocapture

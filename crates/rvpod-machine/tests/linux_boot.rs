@@ -1,4 +1,5 @@
-//! Boots the phase 2 Linux guest and talks to its shell.
+//! Boots the Linux guest (Alpine's busybox and python3) and talks to its
+//! shell.
 //!
 //! Build the guest first with `scripts/build-linux.sh`, which writes
 //! `target/linux/Image` and `target/linux/initramfs.cpio`. If they are
@@ -20,12 +21,12 @@ use std::time::{Duration, Instant};
 
 use rvpod_machine::{LinuxImage, Machine, Outcome, Reset};
 
-const RAM_SIZE: usize = 128 << 20;
-/// Enough for the kernel to boot and the shell to answer, with headroom.
-const STEP_BUDGET: u64 = 500_000_000;
+const RAM_SIZE: usize = 512 << 20;
+/// Enough for the kernel to boot, or Python to start, with headroom.
+const STEP_BUDGET: u64 = 2_000_000_000;
 const SLICE: u64 = 1_000_000;
 /// Wall-clock limit for each wait. Generous for a debug build on a slow
-/// runner; a release build needs about two seconds for the whole test.
+/// runner; a release build needs a few seconds for the whole test.
 const WAIT_LIMIT: Duration = Duration::from_mins(5);
 const PROMPT: &str = "rvpod# ";
 
@@ -99,10 +100,18 @@ fn boots_to_a_shell_and_powers_off() {
     run_until(&mut machine, &mut console, PROMPT);
 
     machine.console_input(b"cat /proc/cpuinfo\n");
-    run_until(&mut machine, &mut console, "rv64imac");
+    run_until(&mut machine, &mut console, "rv64imafdc");
     run_until(&mut machine, &mut console, PROMPT);
 
-    machine.console_input(b"poweroff\n");
+    // Hard-float userland: Python's float formatting and maths exercise the
+    // F and D extensions end to end.
+    machine.console_input(
+        b"python3 -c 'import math; print(\"py\", math.fsum([0.1] * 10), 2 ** 0.5)'\n",
+    );
+    run_until(&mut machine, &mut console, "\npy 1.0 1.4142135623730951");
+    run_until(&mut machine, &mut console, PROMPT);
+
+    machine.console_input(b"poweroff -f\n");
     let deadline = Instant::now() + WAIT_LIMIT;
     let outcome = loop {
         assert!(Instant::now() < deadline, "no shutdown after poweroff");
