@@ -1,8 +1,10 @@
 //! The instruction trace format.
 //!
 //! Each retired instruction is printed as one line in the style of Spike's
-//! `--log-commits` output, so a trace from rvpod and a trace from Spike can
-//! be compared line by line:
+//! `--log-commits` output, with the aim that a trace from rvpod and a trace
+//! from Spike can be compared line by line. The match has not yet been
+//! checked against a real Spike log; that happens when lock-step comparison
+//! lands in phase 2.
 //!
 //! ```text
 //! core   0: 3 0x0000000080000000 (0x00000297) x5  0x0000000080000000
@@ -10,10 +12,11 @@
 //!
 //! Fields: hart, privilege level (0 = U, 1 = S, 3 = M), pc, raw instruction
 //! (four hex digits for a compressed instruction), then the destination
-//! register write if there was one. A trap prints as
+//! register write if there was one. A trap prints as two lines:
 //!
 //! ```text
-//! core   0: exception trap_user_ecall, epc 0x0000000080000048, tval 0x0000000000000000
+//! core   0: exception trap_user_ecall, epc 0x0000000080000048
+//! core   0:           tval 0x0000000000000000
 //! ```
 //!
 //! Memory and CSR writes are not traced yet; they will be added for

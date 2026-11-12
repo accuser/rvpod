@@ -79,8 +79,9 @@ CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime run --dir=$PWD::$PWD" \
 cargo run -p rvpod-cli -- run target/riscv-tests/rv64ui-p-addi --trace
 ```
 
-`--trace` prints one line per retired instruction in the style of Spike's
-`--log-commits` output, for line-by-line comparison against Spike.
+`--trace` prints each retired instruction and trap in the style of Spike's
+`--log-commits` output. An exact match with Spike has not been verified yet;
+lock-step comparison against Spike arrives in phase 2.
 
 ## Licence
 

@@ -88,6 +88,8 @@ impl Hart {
     /// [`Hart::ebreak_halts`]); the architectural state is then unchanged.
     pub fn step<B: Bus>(&mut self, bus: &mut B) -> Result<Event, Stop> {
         let pc = self.pc;
+        // The privilege the instruction executes in, before MRET changes it.
+        let privilege = self.privilege;
         let (raw, decoded) = match self.cache.get(pc) {
             Some(hit) => hit,
             None => match Self::fetch(bus, pc) {
@@ -105,7 +107,6 @@ impl Hart {
                 if let Some((rd, value)) = effect.rd {
                     self.x[usize::from(rd)] = value;
                 }
-                let privilege = self.privilege;
                 self.pc = effect.next_pc;
                 self.instret += 1;
                 self.csr.retire();
@@ -274,14 +275,21 @@ impl Hart {
                     CsrSrc::Reg(r) => (self.reg(r), op == CsrOp::Write || r != 0),
                     CsrSrc::Imm(imm) => (u64::from(imm), op == CsrOp::Write || imm != 0),
                 };
-                let old = self
-                    .csr
-                    .read(csr, self.privilege)
-                    .map_err(|IllegalCsr| illegal)?;
+                // CSRRW/CSRRWI with rd = x0 must not read the CSR, so a
+                // read side effect or read-only access check cannot fire.
+                let reads = !(op == CsrOp::Write && rd == 0);
+                csr::check_access(csr, self.privilege).map_err(|IllegalCsr| illegal)?;
+                if writes && csr::is_read_only(csr) {
+                    return Err(illegal);
+                }
+                let old = if reads {
+                    self.csr
+                        .read(csr, self.privilege)
+                        .map_err(|IllegalCsr| illegal)?
+                } else {
+                    0
+                };
                 if writes {
-                    if csr::is_read_only(csr) {
-                        return Err(illegal);
-                    }
                     let new = match op {
                         CsrOp::Write => operand,
                         CsrOp::Set => old | operand,
@@ -618,9 +626,28 @@ mod tests {
             panic!("expected a trap")
         };
         assert_eq!(trap.cause, 8);
+        assert_eq!(trap.privilege, Privilege::User);
         hart.csr.mepc += 4;
-        retired(hart.step(&mut bus).unwrap());
+        // MRET executes in M-mode, so the trace must say so even though it
+        // returns to U-mode.
+        let mret = retired(hart.step(&mut bus).unwrap());
+        assert_eq!(mret.privilege, Privilege::Machine);
         assert_eq!((hart.pc, hart.privilege), (4, Privilege::User));
+    }
+
+    #[test]
+    fn csrrw_to_x0_writes_without_reading() {
+        // csrrw x0, mscratch, a0; csrrw x0, satp, a0
+        let mut bus = Flat::with_program(&[0x3405_1073, 0x1805_1073]);
+        let mut hart = Hart::new(0);
+        hart.x[10] = 0x1234;
+        assert_eq!(retired(hart.step(&mut bus).unwrap()).rd, None);
+        assert_eq!(hart.csr.mscratch, 0x1234);
+        // A CSR that does not exist is still illegal, even with no read.
+        let Event::Trap(trap) = hart.step(&mut bus).unwrap() else {
+            panic!("expected a trap")
+        };
+        assert_eq!(trap.cause, 2);
     }
 
     #[test]

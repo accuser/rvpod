@@ -86,9 +86,12 @@ pub struct Csrs {
     pub menvcfg: u64,
     pub mcycle: u64,
     pub minstret: u64,
-    /// Set when the current instruction wrote `mcycle` or `minstret`, so the
-    /// written value is not then incremented.
-    counter_written: bool,
+    /// Set when the current instruction wrote `mcycle`, so the written value
+    /// is not then incremented. Each counter has its own flag: writing one
+    /// does not stop the other counting.
+    mcycle_written: bool,
+    /// As `mcycle_written`, for `minstret`.
+    minstret_written: bool,
 }
 
 impl Default for Csrs {
@@ -105,7 +108,8 @@ impl Default for Csrs {
             menvcfg: 0,
             mcycle: 0,
             minstret: 0,
-            counter_written: false,
+            mcycle_written: false,
+            minstret_written: false,
         }
     }
 }
@@ -114,6 +118,52 @@ impl Default for Csrs {
 #[must_use]
 pub const fn is_read_only(csr: u16) -> bool {
     (csr >> 10) & 0b11 == 0b11
+}
+
+/// Returns `true` if `csr` names a CSR this hart implements. `time` arrives
+/// with the CLINT in phase 2.
+#[must_use]
+pub const fn exists(csr: u16) -> bool {
+    csr != TIME
+        && matches!(
+            csr,
+            CYCLE..=HPMCOUNTER31
+                | MSTATUS
+                | MISA
+                | MIE
+                | MTVEC
+                | MCOUNTEREN
+                | MENVCFG
+                | MSCRATCH
+                | MEPC
+                | MCAUSE
+                | MTVAL
+                | MCYCLE
+                | MINSTRET
+                | MIP
+                | MCOUNTINHIBIT
+                | MHPMEVENT3..=MHPMEVENT31
+                | MHPMCOUNTER3..=MHPMCOUNTER31
+                | PMPCFG0..=PMPCFG15
+                | PMPADDR0..=PMPADDR63
+                | MVENDORID
+                | MARCHID
+                | MIMPID
+                | MHARTID
+                | MCONFIGPTR
+        )
+}
+
+/// Checks that `privilege` may access `csr` at all, without reading it.
+///
+/// # Errors
+/// [`IllegalCsr`] if the CSR does not exist or needs a higher privilege.
+pub const fn check_access(csr: u16, privilege: Privilege) -> Result<(), IllegalCsr> {
+    if (privilege as u16) < (csr >> 8) & 0b11 || !exists(csr) {
+        Err(IllegalCsr)
+    } else {
+        Ok(())
+    }
 }
 
 impl Csrs {
@@ -132,9 +182,7 @@ impl Csrs {
     /// # Errors
     /// [`IllegalCsr`] if the CSR does not exist or `privilege` may not access it.
     pub fn read(&self, csr: u16, privilege: Privilege) -> Result<u64, IllegalCsr> {
-        if (privilege as u16) < (csr >> 8) & 0b11 {
-            return Err(IllegalCsr);
-        }
+        check_access(csr, privilege)?;
         Ok(match csr {
             CYCLE..=HPMCOUNTER31 => {
                 let index = u32::from(csr - CYCLE);
@@ -144,7 +192,6 @@ impl Csrs {
                 match csr {
                     CYCLE => self.mcycle,
                     INSTRET => self.minstret,
-                    TIME => return Err(IllegalCsr), // phase 2, with the CLINT
                     _ => 0,
                 }
             }
@@ -171,7 +218,7 @@ impl Csrs {
             | MIMPID
             | MHARTID
             | MCONFIGPTR => 0,
-            _ => return Err(IllegalCsr),
+            _ => unreachable!("check_access rejects CSRs that do not exist"),
         })
     }
 
@@ -205,11 +252,11 @@ impl Csrs {
             MTVAL => self.mtval = value,
             MCYCLE => {
                 self.mcycle = value;
-                self.counter_written = true;
+                self.mcycle_written = true;
             }
             MINSTRET => {
                 self.minstret = value;
-                self.counter_written = true;
+                self.minstret_written = true;
             }
             // misa is not writable; the rest read as zero.
             _ => {}
@@ -218,17 +265,18 @@ impl Csrs {
 
     /// Called once per retired instruction.
     pub(crate) fn retire(&mut self) {
-        if self.counter_written {
-            self.counter_written = false;
-        } else {
+        if !core::mem::take(&mut self.mcycle_written) {
             self.mcycle = self.mcycle.wrapping_add(1);
+        }
+        if !core::mem::take(&mut self.minstret_written) {
             self.minstret = self.minstret.wrapping_add(1);
         }
     }
 
     /// Called when an instruction traps instead of retiring.
     pub(crate) fn discard_step(&mut self) {
-        self.counter_written = false;
+        self.mcycle_written = false;
+        self.minstret_written = false;
     }
 }
 
@@ -265,6 +313,31 @@ mod tests {
         assert_eq!(csrs.mepc, 0x8000_0002);
         csrs.write(addr::MTVEC, 0x8000_0003);
         assert_eq!(csrs.mtvec, 0x8000_0000);
+    }
+
+    #[test]
+    fn writing_one_counter_does_not_stop_the_other() {
+        let mut csrs = Csrs::default();
+        csrs.write(addr::MCYCLE, 100);
+        csrs.retire();
+        assert_eq!((csrs.mcycle, csrs.minstret), (100, 1));
+        csrs.write(addr::MINSTRET, 50);
+        csrs.retire();
+        assert_eq!((csrs.mcycle, csrs.minstret), (101, 50));
+        csrs.retire();
+        assert_eq!((csrs.mcycle, csrs.minstret), (102, 51));
+    }
+
+    #[test]
+    fn exists_matches_read() {
+        let csrs = Csrs::default();
+        for csr in 0..=0xfff {
+            assert_eq!(
+                exists(csr),
+                csrs.read(csr, Privilege::Machine).is_ok(),
+                "{csr:#x}"
+            );
+        }
     }
 
     #[test]

@@ -4,8 +4,9 @@
 //! rvpod run <elf> [--trace] [--halt-on-ebreak] [--max-steps N] [--ram-mib N]
 //! ```
 //!
-//! `--trace` prints one line per retired instruction or trap to stdout in
-//! the Spike commit-log format, ready to diff against `spike --log-commits`.
+//! `--trace` prints each retired instruction and trap to stdout in the
+//! style of Spike's `--log-commits` output. An exact match with Spike is not
+//! yet verified; lock-step comparison arrives in phase 2.
 //! `--halt-on-ebreak` stops at `EBREAK` instead of trapping, which suits
 //! hand-written test programs with no trap handler.
 

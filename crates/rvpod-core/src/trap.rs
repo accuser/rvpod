@@ -93,10 +93,29 @@ impl fmt::Display for Trap {
             11 => "trap_machine_ecall",
             _ => "trap_unknown",
         };
-        write!(
-            f,
-            "core   0: exception {name}, epc {:#018x}, tval {:#018x}",
-            self.pc, self.tval
-        )
+        // Two lines, as Spike prints them.
+        writeln!(f, "core   0: exception {name}, epc {:#018x}", self.pc)?;
+        write!(f, "core   0:           tval {:#018x}", self.tval)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::string::ToString;
+
+    #[test]
+    fn traps_print_as_two_lines() {
+        let trap = Trap {
+            privilege: Privilege::User,
+            pc: 0x8000_0048,
+            cause: Exception::EnvironmentCall.cause(Privilege::User),
+            tval: 0,
+        };
+        assert_eq!(
+            trap.to_string(),
+            "core   0: exception trap_user_ecall, epc 0x0000000080000048\n\
+             core   0:           tval 0x0000000000000000"
+        );
     }
 }
