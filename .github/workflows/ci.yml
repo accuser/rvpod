@@ -29,6 +29,7 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets
       - run: cargo clippy --workspace --all-targets --target wasm32-wasip1
+      - run: cargo clippy -p rvpod-agent --target riscv64gc-unknown-linux-musl
 
   test:
     name: Test (native and wasm32-wasip1)
