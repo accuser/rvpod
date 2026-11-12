@@ -4,9 +4,10 @@ A riscv64 system emulator in Rust that compiles to WebAssembly, boots a
 minimal Linux kernel in a browser tab, and runs unmodified riscv64 OCI
 containers with `crun` — entirely client-side.
 
-> **Status: phase 0 (foundations).** The workspace, conformance harness,
-> ELF loader, trace format and CI are in place. The hart implements `LUI`,
-> `ADDI` and `EBREAK` only; phase 1 fills in RV64IMAC.
+> **Status: phase 1 (user-level ISA) complete.** The hart runs RV64IMAC
+> with Zicsr and Zifencei in machine and user mode, with traps to M-mode
+> and a decode cache. All `rv64ui`, `rv64um`, `rv64ua` and `rv64uc` `-p`
+> tests pass. Next is phase 2: S-mode, Sv39 and the platform devices.
 
 ## Roadmap
 
@@ -78,8 +79,9 @@ CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime run --dir=$PWD::$PWD" \
 cargo run -p rvpod-cli -- run target/riscv-tests/rv64ui-p-addi --trace
 ```
 
-`--trace` prints one line per retired instruction in the style of Spike's
-`--log-commits` output, for line-by-line comparison against Spike.
+`--trace` prints each retired instruction and trap in the style of Spike's
+`--log-commits` output. An exact match with Spike has not been verified yet;
+lock-step comparison against Spike arrives in phase 2.
 
 ## Licence
 

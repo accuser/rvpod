@@ -23,6 +23,7 @@ fn program(words: &[u32]) -> Vec<u8> {
 #[test]
 fn builds_constants_with_lui_and_addi() {
     let mut machine = Machine::new(4096);
+    machine.hart.ebreak_halts = true;
     machine
         .load_raw(
             RAM_BASE,

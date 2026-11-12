@@ -1,8 +1,10 @@
 //! The instruction trace format.
 //!
 //! Each retired instruction is printed as one line in the style of Spike's
-//! `--log-commits` output, so a trace from rvpod and a trace from Spike can
-//! be compared line by line:
+//! `--log-commits` output, with the aim that a trace from rvpod and a trace
+//! from Spike can be compared line by line. The match has not yet been
+//! checked against a real Spike log; that happens when lock-step comparison
+//! lands in phase 2.
 //!
 //! ```text
 //! core   0: 3 0x0000000080000000 (0x00000297) x5  0x0000000080000000
@@ -10,12 +12,19 @@
 //!
 //! Fields: hart, privilege level (0 = U, 1 = S, 3 = M), pc, raw instruction
 //! (four hex digits for a compressed instruction), then the destination
-//! register write if there was one. Memory writes and CSR writes will be
-//! added when those instructions exist.
+//! register write if there was one. A trap prints as two lines:
+//!
+//! ```text
+//! core   0: exception trap_user_ecall, epc 0x0000000080000048
+//! core   0:           tval 0x0000000000000000
+//! ```
+//!
+//! Memory and CSR writes are not traced yet; they will be added for
+//! lock-step comparison against Spike in phase 2.
 
 use core::fmt;
 
-use crate::hart::Retired;
+use crate::hart::{Event, Retired};
 
 /// RISC-V privilege levels, numbered as in the specification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +47,15 @@ impl fmt::Display for Retired {
             write!(f, " x{rd:<2} {value:#018x}")?;
         }
         Ok(())
+    }
+}
+
+impl fmt::Display for Event {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Event::Retired(retired) => retired.fmt(f),
+            Event::Trap(trap) => trap.fmt(f),
+        }
     }
 }
 

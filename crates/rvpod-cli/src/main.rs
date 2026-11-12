@@ -1,11 +1,14 @@
 //! `rvpod` — the native runner.
 //!
 //! ```text
-//! rvpod run <elf> [--trace] [--max-steps N] [--ram-mib N]
+//! rvpod run <elf> [--trace] [--halt-on-ebreak] [--max-steps N] [--ram-mib N]
 //! ```
 //!
-//! `--trace` prints one line per retired instruction to stdout in the
-//! Spike commit-log format, ready to diff against `spike --log-commits`.
+//! `--trace` prints each retired instruction and trap to stdout in the
+//! style of Spike's `--log-commits` output. An exact match with Spike is not
+//! yet verified; lock-step comparison arrives in phase 2.
+//! `--halt-on-ebreak` stops at `EBREAK` instead of trapping, which suits
+//! hand-written test programs with no trap handler.
 
 use std::io::{self, BufWriter, Write};
 use std::process::ExitCode;
@@ -13,11 +16,13 @@ use std::process::ExitCode;
 use rvpod_core::Stop;
 use rvpod_machine::{Machine, Outcome};
 
-const USAGE: &str = "usage: rvpod run <elf> [--trace] [--max-steps N] [--ram-mib N]";
+const USAGE: &str =
+    "usage: rvpod run <elf> [--trace] [--halt-on-ebreak] [--max-steps N] [--ram-mib N]";
 
 struct RunArgs {
     elf: String,
     trace: bool,
+    halt_on_ebreak: bool,
     max_steps: u64,
     ram_mib: usize,
 }
@@ -32,12 +37,14 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<RunArgs, String>
     let mut run = RunArgs {
         elf: String::new(),
         trace: false,
+        halt_on_ebreak: false,
         max_steps: 10_000_000,
         ram_mib: 128,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--trace" => run.trace = true,
+            "--halt-on-ebreak" => run.halt_on_ebreak = true,
             "--max-steps" => run.max_steps = number(args.next(), "--max-steps")?,
             "--ram-mib" => run.ram_mib = number(args.next(), "--ram-mib")?,
             flag if flag.starts_with("--") => return Err(format!("unknown option `{flag}`")),
@@ -60,15 +67,16 @@ fn number<T: std::str::FromStr>(value: Option<String>, flag: &str) -> Result<T, 
 fn run(args: &RunArgs) -> Result<ExitCode, String> {
     let image = std::fs::read(&args.elf).map_err(|e| format!("{}: {e}", args.elf))?;
     let mut machine = Machine::new(args.ram_mib << 20);
+    machine.hart.ebreak_halts = args.halt_on_ebreak;
     machine
         .load_elf(&image)
         .map_err(|e| format!("{}: {e}", args.elf))?;
 
     let mut out = BufWriter::new(io::stdout().lock());
-    let outcome = machine.run(args.max_steps, |retired| {
+    let outcome = machine.run(args.max_steps, |event| {
         if args.trace {
             // A closed pipe (e.g. `| head`) just ends the trace early.
-            let _ = writeln!(out, "{retired}");
+            let _ = writeln!(out, "{event}");
         }
     });
     let _ = out.flush();
@@ -96,18 +104,6 @@ fn run(args: &RunArgs) -> Result<ExitCode, String> {
         Outcome::Stopped(Stop::Breakpoint { .. }) => {
             summary("stopped at EBREAK".into());
             ExitCode::SUCCESS
-        }
-        Outcome::Stopped(Stop::Unimplemented { raw, len, .. }) => {
-            let width = usize::from(len) * 2;
-            summary(format!(
-                "stopped at unimplemented instruction {raw:#0w$x}",
-                w = width + 2
-            ));
-            ExitCode::from(3)
-        }
-        Outcome::Stopped(Stop::FetchFault(fault)) => {
-            summary(format!("stopped: instruction fetch {fault}"));
-            ExitCode::from(3)
         }
         Outcome::StepLimit => {
             summary("step limit reached".into());
