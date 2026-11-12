@@ -259,18 +259,18 @@ impl Hart {
         if privilege == Privilege::Machine || self.csr.satp >> 60 != SATP_MODE_SV39 {
             return Ok(vaddr);
         }
-        if let Some(paddr) = self.tlb.get(vaddr, access) {
-            return Ok(paddr);
-        }
         let ctx = Context {
             satp: self.csr.satp,
             user: privilege == Privilege::User,
             sum: status & mstatus::SUM != 0,
             mxr: status & mstatus::MXR != 0,
         };
-        let paddr = mmu::walk(bus, &ctx, vaddr, access)?;
-        self.tlb.insert(vaddr, paddr, access);
-        Ok(paddr)
+        if let Some(paddr) = self.tlb.get(vaddr, access, &ctx) {
+            return Ok(paddr);
+        }
+        let translation = mmu::walk(bus, &ctx, vaddr, access)?;
+        self.tlb.insert(vaddr, translation, access);
+        Ok(translation.paddr)
     }
 
     /// Translates every page an access of `len` bytes at `vaddr` touches.
@@ -323,7 +323,10 @@ impl Hart {
 
     /// Stores the low `size` bytes of `value` at virtual address `vaddr`.
     /// Both pages of a page-crossing store are translated before any byte is
-    /// written, so a fault leaves memory unchanged.
+    /// written, so a page fault leaves memory unchanged. An access fault
+    /// part-way through (the second page maps to unmapped physical memory)
+    /// can leave the earlier bytes written, which the specification allows.
+    /// Such a store to a device register would reach it one byte at a time.
     fn store<B: Bus>(
         &mut self,
         bus: &mut B,
@@ -406,7 +409,6 @@ impl Hart {
         let vectored = interrupt && base & 0b11 == 1;
         self.pc = (base & !0b11) + if vectored { 4 * code } else { 0 };
         self.reservation = None;
-        self.tlb.flush();
         Trap {
             privilege: from,
             target: self.privilege,
@@ -625,11 +627,11 @@ impl Hart {
         })
     }
 
-    /// Switches privilege on `MRET`/`SRET`.
+    /// Switches privilege on `MRET`/`SRET`. TLB entries re-check privilege
+    /// on every hit, so nothing needs flushing.
     fn return_to(&mut self, target: Privilege) {
         self.privilege = target;
         self.reservation = None;
-        self.tlb.flush();
     }
 
     /// `LR`, `SC` and the AMOs. Returns the value for `rd`.
@@ -1055,6 +1057,129 @@ mod tests {
             panic!("expected a trap")
         };
         assert_eq!((trap.cause, trap.target), (11, Privilege::Machine));
+    }
+
+    // Sv39 fixtures: a root table at 0x1000, a middle table at 0x2000 and a
+    // leaf table at 0x3000 mapping virtual 0x40_0000 + n * 4 KiB to the
+    // physical pages in `pages`.
+    const SV39_ROOT: u64 = 0x1000;
+    const PTE_RWXAD: u64 = 0b1100_1111; // V, R, W, X, A, D
+    const PTE_U: u64 = 1 << 4;
+
+    fn sv39_memory(pages: &[(u64, u64)]) -> Flat {
+        let mut bus = Flat(alloc::vec![0; 0x10000]);
+        let pointer = |ppn: u64| ppn << 10 | 1;
+        bus.store(SV39_ROOT, Size::Double, pointer(0x2)).unwrap();
+        bus.store(0x2000 + 2 * 8, Size::Double, pointer(0x3))
+            .unwrap();
+        for (i, &(ppn, flags)) in pages.iter().enumerate() {
+            bus.store(0x3000 + 8 * i as u64, Size::Double, ppn << 10 | flags)
+                .unwrap();
+        }
+        bus
+    }
+
+    fn supervisor_with_sv39() -> Hart {
+        let mut hart = Hart::new(0);
+        hart.privilege = Privilege::Supervisor;
+        hart.csr.satp = crate::mmu::SATP_MODE_SV39 << 60 | SV39_ROOT >> 12;
+        hart
+    }
+
+    fn put_words(bus: &mut Flat, at: u64, words: &[u32]) {
+        for (i, &w) in words.iter().enumerate() {
+            bus.store(at + 4 * i as u64, Size::Word, u64::from(w))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn page_crossing_store_and_load_split_across_physical_pages() {
+        // Virtual 0x40_0000 -> 0x8000, 0x40_1000 -> 0xa000 (not adjacent),
+        // code at 0x40_2000 -> 0xc000.
+        let mut bus = sv39_memory(&[(0x8, PTE_RWXAD), (0xa, PTE_RWXAD), (0xc, PTE_RWXAD)]);
+        // sd a1, 0(a0); ld a2, 0(a0)
+        put_words(&mut bus, 0xc000, &[0x00b5_3023, 0x0005_3603]);
+        let mut hart = supervisor_with_sv39();
+        hart.pc = 0x40_2000;
+        hart.x[10] = 0x40_0ffc;
+        hart.x[11] = 0x1122_3344_5566_7788;
+
+        retired(hart.step(&mut bus).unwrap());
+        assert_eq!(bus.load(0x8ffc, Size::Word).unwrap(), 0x5566_7788);
+        assert_eq!(bus.load(0xa000, Size::Word).unwrap(), 0x1122_3344);
+        retired(hart.step(&mut bus).unwrap());
+        assert_eq!(hart.x[12], 0x1122_3344_5566_7788);
+    }
+
+    #[test]
+    fn page_crossing_store_with_an_unmapped_second_page_writes_nothing() {
+        let mut bus = sv39_memory(&[(0x8, PTE_RWXAD), (0xa, 0), (0xc, PTE_RWXAD)]);
+        put_words(&mut bus, 0xc000, &[0x00b5_3023]);
+        let mut hart = supervisor_with_sv39();
+        hart.pc = 0x40_2000;
+        hart.x[10] = 0x40_0ffc;
+        hart.x[11] = u64::MAX;
+        hart.csr.mtvec = 0x100;
+        let Event::Trap(trap) = hart.step(&mut bus).unwrap() else {
+            panic!("expected a page fault")
+        };
+        assert_eq!((trap.cause, trap.tval), (15, 0x40_1000));
+        assert_eq!(bus.load(0x8ffc, Size::Word).unwrap(), 0);
+    }
+
+    #[test]
+    fn fetch_straddling_a_page_is_never_cached() {
+        // Code page 0x40_0000 -> 0xc000 and its successor -> 0xe000.
+        let mut bus = sv39_memory(&[(0xc, PTE_RWXAD), (0xe, PTE_RWXAD)]);
+        // addi a3, x0, 0x123 split across the page boundary.
+        bus.store(0xcffe, Size::Half, 0x0693).unwrap();
+        bus.store(0xe000, Size::Half, 0x1230).unwrap();
+        let mut hart = supervisor_with_sv39();
+        hart.pc = 0x40_0ffe;
+        retired(hart.step(&mut bus).unwrap());
+        assert_eq!(hart.x[13], 0x123);
+
+        // Change the second half behind the hart's back: a cached copy
+        // would still say 0x123.
+        bus.store(0xe000, Size::Half, 0x4560).unwrap();
+        hart.pc = 0x40_0ffe;
+        retired(hart.step(&mut bus).unwrap());
+        assert_eq!(hart.x[13], 0x456);
+    }
+
+    #[test]
+    fn mprv_mpp_and_sum_changes_need_no_tlb_flush() {
+        // A user data page; code runs untranslated in M-mode at 0x0.
+        let mut bus = sv39_memory(&[(0x8, PTE_RWXAD | PTE_U)]);
+        // ld a2, 0(a0); ld a2, 0(a0); ld a2, 0(a0)
+        put_words(&mut bus, 0, &[0x0005_3603; 3]);
+        bus.store(0x8000, Size::Double, 42).unwrap();
+        let mut hart = Hart::new(0);
+        hart.csr.satp = crate::mmu::SATP_MODE_SV39 << 60 | SV39_ROOT >> 12;
+        hart.csr.mtvec = 0x100;
+        hart.x[10] = 0x40_0000;
+
+        // MPRV with MPP = U: the load is translated as U-mode and allowed.
+        hart.csr.mstatus |= mstatus::MPRV;
+        retired(hart.step(&mut bus).unwrap());
+        assert_eq!(hart.x[12], 42);
+
+        // MPP = S without SUM: the cached translation must not be reused.
+        hart.csr.mstatus |= 1 << mstatus::MPP_SHIFT;
+        let Event::Trap(trap) = hart.step(&mut bus).unwrap() else {
+            panic!("expected a load page fault")
+        };
+        assert_eq!(trap.cause, 13);
+
+        // With SUM, S-mode may load from the user page again. (The trap
+        // left MPP = M, so set it afresh.)
+        hart.pc = 8;
+        hart.csr.mstatus &= !mstatus::MPP;
+        hart.csr.mstatus |= mstatus::MPRV | 1 << mstatus::MPP_SHIFT | mstatus::SUM;
+        hart.x[12] = 0;
+        retired(hart.step(&mut bus).unwrap());
+        assert_eq!(hart.x[12], 42);
     }
 
     #[test]
