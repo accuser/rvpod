@@ -9,12 +9,14 @@
 //! `riscv-tests.pass` lists the tests that must pass. The harness fails if
 //! any of them fails, and reports tests that pass but are not yet listed so
 //! they can be added: the list only ever grows.
+//!
+//! Run with `-- --nocapture` for a per-suite summary. Set
+//! `RVPOD_RISCV_TESTS_VERBOSE=1` to also see why each failing test failed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 
-use rvpod_core::Stop;
 use rvpod_machine::{Machine, Outcome};
 
 const RAM_SIZE: usize = 16 << 20;
@@ -42,7 +44,7 @@ fn describe(outcome: Outcome) -> String {
         Outcome::Exited { code } => format!("failed test case {code}"),
         Outcome::UnsupportedHostCall { value } => format!("unsupported HTIF call {value:#x}"),
         Outcome::Stopped(stop) => format!("{stop:x?}"),
-        Outcome::StepLimit => format!("no result after {MAX_STEPS} instructions"),
+        Outcome::StepLimit => format!("no result after {MAX_STEPS} steps"),
     }
 }
 
@@ -74,7 +76,8 @@ fn riscv_tests() {
     let expected = expected_passes();
     let mut passed = BTreeSet::new();
     let mut regressions = Vec::new();
-    let mut blockers: BTreeMap<String, usize> = BTreeMap::new();
+    let mut suites: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut failures = Vec::new();
 
     for name in &names {
         let image = fs::read(dir.join(name)).expect("readable test binary");
@@ -84,19 +87,20 @@ fn riscv_tests() {
             Err(e) => panic!("{name}: {e}"),
         };
 
-        if let Outcome::Stopped(Stop::Unimplemented { raw, len, .. }) = outcome {
-            let key = if len == 2 {
-                format!("compressed, quadrant {}", raw & 0b11)
-            } else {
-                format!("opcode {:#04x}", raw & 0x7f)
-            };
-            *blockers.entry(key).or_insert(0) += 1;
-        }
+        // "rv64mi-p-ld-misaligned" belongs to suite "rv64mi-p".
+        let suite = name.splitn(3, '-').take(2).collect::<Vec<_>>().join("-");
+        let tally = suites.entry(suite).or_default();
+        tally.1 += 1;
 
         if outcome == (Outcome::Exited { code: 0 }) {
             passed.insert(name.clone());
-        } else if expected.contains(name) {
-            regressions.push(format!("{name}: {}", describe(outcome)));
+            tally.0 += 1;
+        } else {
+            let failure = format!("{name}: {}", describe(outcome));
+            if expected.contains(name) {
+                regressions.push(failure.clone());
+            }
+            failures.push(failure);
         }
     }
 
@@ -107,10 +111,12 @@ fn riscv_tests() {
     let newly_passing: Vec<_> = passed.difference(&expected).collect();
 
     eprintln!("riscv-tests: {} of {} pass", passed.len(), names.len());
-    if !blockers.is_empty() {
-        eprintln!("first unimplemented instruction, by major opcode:");
-        for (key, count) in &blockers {
-            eprintln!("  {key}: {count} tests");
+    for (suite, (pass, total)) in &suites {
+        eprintln!("  {suite:<10} {pass:>3} / {total}");
+    }
+    if std::env::var_os("RVPOD_RISCV_TESTS_VERBOSE").is_some() {
+        for failure in &failures {
+            eprintln!("  FAIL {failure}");
         }
     }
     if !newly_passing.is_empty() {

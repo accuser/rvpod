@@ -1,6 +1,6 @@
 //! The rvpod board: RAM, the physical memory map, devices and boot.
 //!
-//! # Phase 0 status
+//! # Status
 //!
 //! The board is a single hart and RAM at [`RAM_BASE`], plus the HTIF
 //! `tohost` convention that `riscv-tests` and other bare-metal test programs
@@ -17,7 +17,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use rvpod_core::{Bus, BusFault, Hart, Retired, Size, Stop};
+use rvpod_core::{Bus, BusFault, Event, Hart, Size, Stop};
 
 use crate::elf::{Elf, ElfError};
 
@@ -33,7 +33,7 @@ pub enum Outcome {
     /// The program wrote a `tohost` value that is not an exit request (an
     /// HTIF system call), which rvpod does not support.
     UnsupportedHostCall { value: u64 },
-    /// The hart stopped without retiring an instruction.
+    /// The hart returned control to the host (see [`Hart::ebreak_halts`]).
     Stopped(Stop),
     /// The step budget ran out first.
     StepLimit,
@@ -141,6 +141,7 @@ impl Machine {
                 len: bytes.len() as u64,
             })?;
         self.bus.ram[range].copy_from_slice(bytes);
+        self.hart.flush_decode_cache();
         Ok(())
     }
 
@@ -168,18 +169,19 @@ impl Machine {
             ram[..segment.data.len()].copy_from_slice(segment.data);
             ram[segment.data.len()..].fill(0);
         }
+        self.hart.flush_decode_cache();
         self.hart.pc = elf.entry;
         self.bus.tohost = elf.symbol("tohost");
         Ok(())
     }
 
-    /// Runs until the program exits, the hart stops, or `max_steps`
-    /// instructions have retired. `on_retire` sees every retired instruction,
-    /// for tracing.
-    pub fn run(&mut self, max_steps: u64, mut on_retire: impl FnMut(&Retired)) -> Outcome {
+    /// Runs until the program exits, the hart stops, or `max_steps` steps
+    /// (retired instructions plus traps) have run. `on_event` sees every
+    /// step, for tracing.
+    pub fn run(&mut self, max_steps: u64, mut on_event: impl FnMut(&Event)) -> Outcome {
         for _ in 0..max_steps {
             match self.hart.step(&mut self.bus) {
-                Ok(retired) => on_retire(&retired),
+                Ok(event) => on_event(&event),
                 Err(stop) => return Outcome::Stopped(stop),
             }
             if let Some(value) = self.bus.host_request.take() {
