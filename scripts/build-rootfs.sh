@@ -32,7 +32,11 @@ AGENT=$ROOT/target/riscv64gc-unknown-linux-musl/release/rvpod-agent
 
 echo "building rvpod and the guest agent"
 cargo build --quiet --release --manifest-path "$ROOT/Cargo.toml" -p rvpod-cli
-cargo build --quiet --release --manifest-path "$ROOT/Cargo.toml" -p rvpod-agent \
+# RUSTFLAGS, if set (CI sets it), replaces .cargo/config.toml's per-target
+# rustflags instead of adding to them, so the static-linking flags are
+# added here too. With --target, RUSTFLAGS does not reach host build scripts.
+RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static -C strip=symbols" \
+  cargo build --quiet --release --manifest-path "$ROOT/Cargo.toml" -p rvpod-agent \
   --target riscv64gc-unknown-linux-musl
 
 for needed in "$OUT/Image" "$RVPOD" "$AGENT"; do
