@@ -417,7 +417,14 @@ regression threshold, which needs a baseline of several runs, is future work.
 
 First recorded figures (`bench.json` of the run named under the table):
 
-BENCH_TABLE
+| Engine | Version | Boot cold (s) | Boot warm (s) | Boot MIPS | Workload MIPS |
+| --- | --- | ---: | ---: | ---: | ---: |
+| chromium | 153.0.8010.12 | 4.6 | 4.4 | 15.7 | 17.2 |
+| firefox | 155.0 | 6.1 | 5.3 | 12.9 | 14.6 |
+| webkit | 26.6 | 5.2 | 4.7 | 15.2 | 18.3 |
+| native | rvpod-machine 0.0.1 | n/a | 2.8 | 22.1 | 23.4 |
+
+2026-11-13, commit `c5869c1` (the `bench` workflow's run on pull request 12), GitHub-hosted `ubuntu-24.04` runner (AMD EPYC 7763, 2 cores, 8 GiB). Native has no network or cache, so its boot is warm. Figures on a hosted runner vary by tens of per cent from run to run.
 
 #### Checking in Safari
 
