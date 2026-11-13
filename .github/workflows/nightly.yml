@@ -7,6 +7,8 @@ name: Nightly
 #   key leaves out the emulator, so this is what notices a change that breaks
 #   provisioning inside rvpod. It also notices when a pinned Alpine download
 #   disappears from the mirrors.
+# - The benchmark (bench.yml): boot time and MIPS in each browser and natively.
+#   It records figures and never fails for being slow.
 #
 # A scheduled run goes ahead only if main has changed in the last day, and on
 # Sundays regardless (to catch upstream downloads going away). Run it by hand
@@ -145,9 +147,15 @@ jobs:
           path: target/linux/*.log
           if-no-files-found: ignore
 
+  bench:
+    name: Benchmark
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    uses: ./.github/workflows/bench.yml
+
   report:
     name: Report a failure
-    needs: [plan, testfloat, guest]
+    needs: [plan, testfloat, guest, bench]
     if: failure() && github.event_name == 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 5

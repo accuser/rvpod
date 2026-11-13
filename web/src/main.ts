@@ -43,6 +43,11 @@ function showStats(stats: Stats): void {
     `${show(busy)} MIPS running, ${show(mips(stats.wallMs))} MIPS overall, ` +
     `guest clock ${stats.guestSeconds.toFixed(1)} s`;
   if (busy !== undefined) document.body.dataset.mips = busy.toFixed(2);
+  // The raw counters, for the benchmark, which needs differences of them.
+  const data = document.body.dataset;
+  data.instret = String(stats.instret);
+  data.busyMs = stats.busyMs.toFixed(2);
+  data.wallMs = stats.wallMs.toFixed(2);
 }
 
 /** The manifest `scripts/chunk-rootfs.sh` makes and the dev server serves. */

@@ -1,5 +1,6 @@
-import { expect, test, type Page } from "@playwright/test";
+import { webkit } from "@playwright/test";
 
+import { expect, test, type Page } from "./fixtures.ts";
 import { counters, run, screenLines, waitForPrompt } from "./helpers.ts";
 
 // These tests boot Alpine from its root disk: chunks fetched on demand from
@@ -9,7 +10,7 @@ import { counters, run, screenLines, waitForPrompt } from "./helpers.ts";
 /** Every test but the first needs only one of the two servers. */
 test.beforeEach(({}, info) => {
   test.skip(
-    info.project.name !== "chromium-isolated" && !info.title.startsWith("boots Alpine"),
+    info.project.name.includes("not-isolated") && !info.title.startsWith("boots Alpine"),
     "one project is enough",
   );
 });
@@ -201,14 +202,29 @@ test("a damaged overlay map is reported as damaged, not as a new image", async (
   await page.keyboard.type("poweroff -f\n");
   await expect(page.locator("body")).toHaveAttribute("data-state", "stopped", { timeout: 30_000 });
 
-  // The worker has released its files, so the page may damage the map.
+  // The worker has released its files, so the page may damage the map. It
+  // does so from a worker of its own: WebKit has no OPFS on the main thread,
+  // and a sync handle works the same in every engine.
   await page.evaluate(async () => {
-    const root = await navigator.storage.getDirectory();
-    const dir = await (await (await root.getDirectoryHandle("rvpod")).getDirectoryHandle("machines")).getDirectoryHandle("default");
-    const file = await dir.getFileHandle("rootfs.overlay.map");
-    const writable = await file.createWritable();
-    await writable.write(new Uint8Array([1, 2, 3, 4, 5]));
-    await writable.close();
+    const source = `
+      onmessage = async () => {
+        const root = await navigator.storage.getDirectory();
+        const dir = await (await (await root.getDirectoryHandle("rvpod")).getDirectoryHandle("machines")).getDirectoryHandle("default");
+        const file = await dir.getFileHandle("rootfs.overlay.map");
+        const handle = await file.createSyncAccessHandle();
+        handle.truncate(0);
+        handle.write(new Uint8Array([1, 2, 3, 4, 5]), { at: 0 });
+        handle.flush();
+        handle.close();
+        postMessage("done");
+      };`;
+    const worker = new Worker(URL.createObjectURL(new Blob([source])));
+    await new Promise<void>((resolve, reject) => {
+      worker.onmessage = () => resolve();
+      worker.onerror = (event) => reject(new Error(event.message));
+      worker.postMessage(null);
+    });
+    worker.terminate();
   });
 
   await page.reload();
@@ -278,4 +294,48 @@ test("what a guest flush costs in OPFS", async ({ page }) => {
       `100 x (append 4 KiB; sync): ${flushes} flushes, ${(after.flushMs - idle.flushMs).toFixed(1)} ms in OPFS ` +
       `(${((after.flushMs - idle.flushMs) / Math.max(flushes, 1)).toFixed(2)} ms each), ${seconds.toFixed(1)} s wall`,
   );
+});
+
+// WebKit's Private Browsing (and Playwright's default, ephemeral WebKit
+// context) gives no OPFS: `getDirectory()` fails. The page must say so in
+// words, not with "UnknownError". This needs the ephemeral context that the
+// other tests avoid (see fixtures.ts), so it makes its own.
+test("a private WebKit context, with no OPFS, says so instead of failing obscurely", async ({ baseURL }, info) => {
+  test.skip(!info.project.name.startsWith("webkit"), "only WebKit refuses OPFS in private browsing");
+  const browser = await webkit.launch();
+  try {
+    const page = await (await browser.newContext({ baseURL })).newPage();
+    await page.goto("/");
+    await expect(page.locator("body")).toHaveAttribute("data-state", "error", { timeout: 30_000 });
+    await expect
+      .poll(async () => (await screenLines(page)).join("\n"), { timeout: 5_000 })
+      .toContain("would not open its private file system");
+    // The way out the message names works: the initramfs needs no storage.
+    await page.goto("/?boot=initramfs");
+    await waitForPrompt(page);
+  } finally {
+    await browser.close();
+  }
+});
+
+// Every engine counts a sparse file at its full length against the origin's
+// quota (Chromium 539 MiB, Firefox 275 MiB after a boot, with the first
+// layout, which put unit `i` at byte `i` × unit). The cache and the overlay
+// now keep units in the order they arrive, so storage costs what was
+// written. The image is 256 MiB; a boot should cost a few MiB.
+test("storage costs what was written, not the size of the image", async ({ page }, info) => {
+  await boot(page);
+  await page.locator("#terminal").click();
+  await run(page, "echo x > /root/x; sync; echo synced-$((6*7))", "synced-42");
+  const c = await counters(page);
+  expect(c.fetched).toBeGreaterThan(0);
+  const usage = async () => (await page.evaluate(() => navigator.storage.estimate())).usage ?? 0;
+  // The estimate is made lazily, so wait for it to notice the files.
+  await expect.poll(usage, { message: "storage usage showing", timeout: 30_000 }).toBeGreaterThan(1 << 20);
+  const used = await usage();
+  console.log(
+    `[storage ${info.project.name}] ${(used / 2 ** 20).toFixed(1)} MiB used for ${c.fetched} chunks ` +
+      `and a ${(c.overlay / 1024).toFixed(0)} KiB overlay (image: 256 MiB)`,
+  );
+  expect(used).toBeLessThan(48 << 20);
 });

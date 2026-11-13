@@ -34,6 +34,27 @@ export class DiskInUseError extends Error {
   }
 }
 
+/**
+ * The browser would not hand out its private file system. WebKit does this
+ * in Private Browsing, where `getDirectory()` fails with an "unknown
+ * transient reason" that tells a user nothing, and a browser with site data
+ * blocked may do the same. A machine on a disk cannot run without it, so the
+ * page says what to do instead.
+ */
+export class StorageUnavailableError extends Error {
+  constructor(cause?: unknown) {
+    super(
+      "this browser would not open its private file system, which a machine with a disk needs " +
+        "(Private Browsing and blocked site data both do this). Use a normal window, or add " +
+        `?boot=initramfs to the address to run without a disk, keeping nothing${
+          cause instanceof Error ? ` (${cause.name}: ${cause.message})` : ""
+        }`,
+      { cause },
+    );
+    this.name = "StorageUnavailableError";
+  }
+}
+
 /** The files of one disk, as numbers in the handle table. */
 export interface DiskFileIds {
   cacheData: number;
@@ -92,16 +113,28 @@ export function installFiles(): void {
 }
 
 async function directory(path: string[]): Promise<FileSystemDirectoryHandle> {
-  let dir = await navigator.storage.getDirectory();
+  let dir: FileSystemDirectoryHandle;
+  try {
+    dir = await navigator.storage.getDirectory();
+  } catch (error) {
+    throw new StorageUnavailableError(error);
+  }
   for (const name of path) dir = await dir.getDirectoryHandle(name, { create: true });
   return dir;
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** Whether `error` is the browser refusing because another handle is open. */
+/**
+ * Whether `error` is the browser refusing because another handle is open.
+ * Chromium and Firefox say `NoModificationAllowedError`; WebKit says
+ * `InvalidStateError` (measured with Playwright's WebKit 26).
+ */
 function isLocked(error: unknown): boolean {
-  return error instanceof DOMException && error.name === "NoModificationAllowedError";
+  return (
+    error instanceof DOMException &&
+    (error.name === "NoModificationAllowedError" || error.name === "InvalidStateError")
+  );
 }
 
 /** A deadline shared by every wait of one call. */
@@ -162,8 +195,12 @@ export async function openDiskFiles(
   disk: string,
   reset: boolean,
 ): Promise<DiskFileIds> {
-  if (!navigator.storage?.getDirectory) {
-    throw new Error("this browser has no Origin Private File System");
+  if (
+    !navigator.storage?.getDirectory ||
+    typeof FileSystemFileHandle === "undefined" ||
+    typeof FileSystemFileHandle.prototype.createSyncAccessHandle !== "function"
+  ) {
+    throw new StorageUnavailableError();
   }
   const patience = { deadline: performance.now() + LOCK_PATIENCE_MS };
   try {

@@ -87,7 +87,7 @@ pub struct Base {
 
 impl Base {
     /// Opens the base for `manifest`, with its cache in `data` (chunk `i`
-    /// at byte `i × chunk size`) and `map` (which chunks are cached). A
+    /// in its own slot) and `map` (which chunks are cached). A
     /// cache made for another manifest, or a damaged one, is emptied; the
     /// [`Start`] says which.
     ///
@@ -190,9 +190,8 @@ impl Base {
             return Err(SupplyError::HashMismatch(index));
         }
         if !self.cache.has(index as u64) {
-            let unit = index as u64;
             self.cache
-                .write(unit * self.manifest.chunk_size(), bytes, unit, unit)
+                .write(index as u64 * self.manifest.chunk_size(), bytes)
                 .map_err(SupplyError::Store)?;
             self.supplied += 1;
         }

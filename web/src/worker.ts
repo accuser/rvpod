@@ -152,7 +152,7 @@ function sleep(ms: number | null): Promise<void> {
     }
     if (ms !== null) timer = setTimeout(done, ms);
     if (inputRing) {
-      // No `waitAsync` here (Firefox): ask the page for a wake-up message,
+      // No timed `waitAsync` here (older Firefox, or WebKit): ask the page for a wake-up message,
       // then look once more in case input landed before the flag was set.
       inputRing.setSleeping(true);
       if (inputRing.available() > 0) done();
@@ -269,7 +269,10 @@ async function boot(message: StartMessage): Promise<WebVm | undefined> {
     );
   } catch (error) {
     closeFiles();
-    const why = error instanceof Error && error.name === "DiskInUseError" ? error.message : String(error);
+    // These two have messages written for the person at the page.
+    const plain =
+      error instanceof Error && (error.name === "DiskInUseError" || error.name === "StorageUnavailableError");
+    const why = plain ? (error as Error).message : String(error);
     postExit("error", `could not start: ${why}`);
     return undefined;
   }

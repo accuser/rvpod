@@ -25,11 +25,14 @@
  * ## Waking the consumer
  *
  * The producer calls `Atomics.notify` on WRITE after every write, which wakes
- * a consumer parked in `Atomics.waitAsync`. Firefox has no `waitAsync`, so a
- * consumer there raises SLEEPING before it sleeps (and checks the ring once
- * more, to close the race); a producer that sees SLEEPING set sends a
- * `postMessage` wake-up. The flag keeps those messages rare: one per sleep,
- * not one per byte.
+ * a consumer parked in `Atomics.waitAsync`. A consumer that cannot use
+ * `waitAsync` for a timed sleep raises SLEEPING before it sleeps (and checks
+ * the ring once more, to close the race); a producer that sees SLEEPING set
+ * sends a `postMessage` wake-up. The flag keeps those messages rare: one per
+ * sleep, not one per byte.
+ *
+ * Which engines need that: older Firefox has no `waitAsync` at all, and
+ * WebKit has it but does not honour its timeout (see {@link timedWaitsWork}).
  */
 
 const WRITE = 0;
@@ -43,11 +46,26 @@ export const INPUT_RING_BYTES = 16 * 1024;
 export const OUTPUT_RING_BYTES = 256 * 1024;
 
 /**
- * Whether `Atomics.waitAsync` exists (it does not in Firefox). Looked up on
- * each call, so a test can remove it to exercise the Firefox path.
+ * Whether `Atomics.waitAsync` exists (older Firefox has none). Looked up on
+ * each call, so a test can remove it to exercise the fallback.
  */
 export function hasWaitAsync(): boolean {
   return typeof Atomics.waitAsync === "function";
+}
+
+/**
+ * Whether `Atomics.waitAsync` can be trusted to time out. WebKit's does not
+ * reliably: a wait with a finite timeout sometimes never settles, or settles
+ * seconds late, though `Atomics.notify` always wakes it (measured with
+ * Playwright's WebKit 26: a 200 ms wait stayed pending for over a second).
+ * A guest sleeping until its next timer would then sleep through it. Waits
+ * with no timeout are fine, so only timed ones take the fallback there.
+ */
+export function timedWaitsWork(): boolean {
+  if (!hasWaitAsync()) return false;
+  const agent = typeof navigator === "undefined" ? "" : navigator.userAgent;
+  // Every browser on iOS is WebKit and says so; Chromium-based ones also say Chrome.
+  return !(agent.includes("AppleWebKit") && !/Chrom(e|ium)\//.test(agent));
 }
 
 export class Ring {
@@ -115,11 +133,12 @@ export class Ring {
 
   /**
    * Consumer: a promise that settles when data may be waiting, or after
-   * `timeoutMs`. Returns `null` where `Atomics.waitAsync` does not exist; the
-   * caller then sleeps by other means and uses {@link Ring.setSleeping}.
+   * `timeoutMs`. Returns `null` where that cannot be done with
+   * `Atomics.waitAsync` (see {@link timedWaitsWork}); the caller then sleeps
+   * by other means and uses {@link Ring.setSleeping}.
    */
   waitForData(timeoutMs: number): Promise<void> | null {
-    if (!hasWaitAsync()) return null;
+    if (!(timeoutMs === Infinity ? hasWaitAsync() : timedWaitsWork())) return null;
     const write = Atomics.load(this.header, WRITE);
     if (write !== Atomics.load(this.header, READ)) return Promise.resolve();
     const result = Atomics.waitAsync(this.header, WRITE, write, timeoutMs);
@@ -128,7 +147,7 @@ export class Ring {
 
   /** Producer: like {@link Ring.waitForData}, but for room to write. */
   waitForSpace(timeoutMs: number): Promise<void> | null {
-    if (!hasWaitAsync()) return null;
+    if (!(timeoutMs === Infinity ? hasWaitAsync() : timedWaitsWork())) return null;
     const read = Atomics.load(this.header, READ);
     if (this.free() > 0) return Promise.resolve();
     const result = Atomics.waitAsync(this.header, READ, read, timeoutMs);

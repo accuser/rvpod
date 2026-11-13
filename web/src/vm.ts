@@ -11,7 +11,7 @@
  * The main thread only moves bytes and draws; the machine lives in the
  * worker (`worker.ts`).
  *
- * Known limitation: where `Atomics.waitAsync` is missing (Firefox), the page
+ * Known limitation: where `Atomics.waitAsync` is missing (older Firefox), the page
  * drains the output ring on a 10 ms `setInterval`. Browsers throttle timers
  * in background tabs to about once a second, so a chatty guest can fill the
  * 256 KiB ring there, and the worker then pauses it until the tab is visible
@@ -85,7 +85,7 @@ export interface VmOptions {
   transport?: "auto" | Transport;
   /**
    * For tests: make the page and the worker behave as if `Atomics.waitAsync`
-   * did not exist, as in Firefox.
+   * did not exist, as in older Firefox.
    */
   withoutWaitAsync?: boolean;
   /** For tests: panic the machine after a few slices, to check the crash is reported. */
@@ -297,8 +297,8 @@ export class RvpodVm {
     if (!ring || this.backlog.length === 0) return;
     const written = ring.write(this.backlog);
     this.backlog = this.backlog.subarray(written);
-    // Firefox's worker cannot park in `waitAsync`: if it is asleep, say so.
-    if (written > 0 && !hasWaitAsync() && ring.isSleeping()) this.post({ type: "wake" });
+    // A worker that sleeps without `waitAsync` has raised the flag: wake it.
+    if (written > 0 && ring.isSleeping()) this.post({ type: "wake" });
     if (this.backlog.length > 0 && this.retry === undefined) {
       // The ring is full (a big paste). Try again shortly.
       this.retry = setTimeout(() => {

@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page } from "./fixtures.ts";
 
 import { screenLines } from "./helpers.ts";
 
@@ -102,13 +102,14 @@ async function bootAndRunUname(
 }
 
 test("boots the initramfs to a busybox shell and runs uname -m", async ({ page, baseURL }, info) => {
-  await bootAndRunUname(page, `${baseURL}/?boot=initramfs`, info.project.name, info.project.name === "chromium-isolated");
+  await bootAndRunUname(page, `${baseURL}/?boot=initramfs`, info.project.name, !info.project.name.includes("not-isolated"));
 });
 
-// Firefox has no Atomics.waitAsync: the worker then sleeps with setTimeout and
-// the page wakes it with a message. Chromium can exercise that path too.
+// Where `Atomics.waitAsync` is missing (older Firefox) or cannot time out
+// (WebKit), the worker sleeps with setTimeout and the page wakes it with a
+// message. This takes that path in every engine, whatever it has natively.
 test("boots and takes input without Atomics.waitAsync", async ({ page, baseURL }, info) => {
-  test.skip(info.project.name !== "chromium-isolated", "needs the rings");
+  test.skip(info.project.name.includes("not-isolated"), "needs the rings");
   await bootAndRunUname(page, `${baseURL}/?waitasync=off&boot=initramfs`, "no waitAsync", true);
 });
 

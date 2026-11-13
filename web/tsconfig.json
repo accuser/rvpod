@@ -13,6 +13,6 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["src", "tests", "*.ts", "*.mjs"],
+  "include": ["src", "tests", "bench", "*.ts", "*.mjs"],
   "exclude": ["node_modules", "dist", "pkg"]
 }

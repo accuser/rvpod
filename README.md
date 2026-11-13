@@ -4,9 +4,11 @@ A riscv64 system emulator in Rust that compiles to WebAssembly, boots a
 minimal Linux kernel in a browser tab, and runs unmodified riscv64 OCI
 containers with `crun` — entirely client-side.
 
-> **Status: phase 5 (browser) under way; 5b boots Alpine from its root disk
-> in a tab, with changes that survive a reload. Phase 4 (storage) is
-> complete.** The hart runs RV64IMAFDC in M,
+> **Status: phase 5 (browser) is complete bar one manual check: Alpine boots
+> from its root disk in Chromium, Firefox and WebKit (in CI), with changes that
+> survive a reload, and the first MIPS figures are recorded below. Real
+> Safari is a one-off check by hand ("Checking in Safari"). Phase 4 (storage)
+> is complete.** The hart runs RV64IMAFDC in M,
 > S and U mode with interrupts and Sv39, on a board with a CLINT, PLIC,
 > 16550 UART and virtio-mmio block and entropy devices; the SBI is served
 > from Rust. F and D are computed in software and pass Berkeley TestFloat. A
@@ -14,7 +16,7 @@ containers with `crun` — entirely client-side.
 > `python3` and a working `apk` database, and the host can run commands in
 > the guest through the guest agent. The browser build runs the same machine in a Web Worker behind an xterm.js
 > terminal, with its root disk fetched in verified chunks and cached in the
-> browser's private file system; cross-browser tests (5c) come next.
+> browser's private file system.
 
 ## Roadmap
 
@@ -211,9 +213,9 @@ The page boots Alpine from the root disk, with 256 MiB of RAM, when the
 manifest is there. `?boot=initramfs` boots the initramfs instead (512 MiB,
 unpacked into RAM), as does a missing manifest. `?ram=N` sets the RAM in MiB,
 `?machine=NAME` picks another machine's overlay. A cold boot to a prompt takes
-about 5 s in Chromium and fetches 13 chunks, 3.4 MB; the page's header shows
-the speed in MIPS (about 17 in Chromium on the development machine), the
-chunks fetched and cached, and the size of the overlay.
+about 4 to 5 s in each engine and fetches 13 chunks, 3.4 MB; the page's header
+shows the speed in MIPS (see "Speed" below), the chunks fetched and cached, and
+the size of the overlay.
 
 How it works:
 
@@ -223,8 +225,9 @@ How it works:
 - **Waiting.** With `pace_idle` on, a guest in `WFI` returns `Waiting` or
   `Idle`. The worker sleeps to the timer deadline or until input arrives
   (`Atomics.waitAsync` on the input ring, or `setTimeout` plus a wake-up
-  message where that is missing, as in Firefox), then advances the guest
-  clock by the time really waited. It never blocks with `Atomics.wait`.
+  message where that is missing or cannot be trusted: see "Engines"), then
+  advances the guest clock by the time really waited. It never blocks with
+  `Atomics.wait`.
 - **Console.** On a cross-origin isolated page, keystrokes and output travel
   through two single-producer, single-consumer ring buffers over
   `SharedArrayBuffer` (layout in `web/src/ring.ts`), with no `postMessage`
@@ -271,12 +274,15 @@ requested twice. Requests wait in order, so a pending one holds back those
 behind it. A native `Disk` such as the CLI's file never answers `Pending`, so
 it is unaffected.
 
-*The cache.* Verified chunks are written to an OPFS file (chunk `i` at byte
-`i` × chunk size, a sparse file) with a bitmap of which are present, so a reload
-fetches nothing it already has. The cache is made durable (data, then bitmap)
-each time the fetches catch up, and at least every 8 chunks (2 MiB) or 2 s while
-they go on, so a tab closed mid-fetch loses at most that much, which is
-fetched again. A flush writes only the bitmap bytes that changed. The header
+*The cache.* Verified chunks are written to an OPFS file, each in the next free
+slot in the order they arrive, with a map that says which chunk is in which slot,
+so a reload fetches nothing it already has. The layout is dense, not chunk `i` at
+byte `i` × chunk size, because every engine counts a sparse file at its full
+length against the origin's storage quota (see "Storage cost" below). The cache is
+made durable (data, then map) each time the fetches catch up, and at least every
+8 chunks (2 MiB) or 2 s while they go on, so a tab closed mid-fetch loses at most
+that much, which is fetched again. A flush writes only the map entries that are
+new. The header
 shows "N chunks cached (fetched on demand)": most of the image is never read, and
 a write of whole blocks needs nothing from the base, so the cache stays well
 below the image's chunk count.
@@ -284,15 +290,17 @@ below the image's chunk count.
 *The overlay.* Guest writes never touch the base. They go to a per-machine
 overlay file in 4 KiB blocks, the size of ext4's blocks and of a guest page, so
 the guest's own writes are almost always whole blocks and need no read of the
-base; the bitmap for a 256 MiB disk is 8 KiB. A write that covers only part
-of a block merges with the block as it is now. Reads take an overlay block if
+base. The overlay is dense too: blocks take slots in the order they are first
+written, and the map holds 8 bytes per block written. A write that covers only
+part of a block merges with the block as it is now. Reads take an overlay block if
 there is one, else the base.
 
-*Consistency.* A block is marked present only after its data is written, and the
-bitmap reaches storage only after the data has been flushed (the sync handle's
-`flush()`), on every virtio-blk `FLUSH` the guest sends. Bits only ever turn
-on, so a half-written bitmap is as good as either whole one, and no persisted
-bit can name a block whose data never reached storage. Everything the guest
+*Consistency.* A block is marked present only after its data is written, and its
+map entry reaches storage only after the data has been flushed (the sync handle's
+`flush()`), on every virtio-blk `FLUSH` the guest sends. The map is an append-only
+log whose entries each carry a check value, and it is read until the first bad
+entry, so a torn write just ends the log early (those blocks were never flushed
+anyway), and no persisted entry can name a block whose data never reached storage. Everything the guest
 flushed (what `sync`, `fsync` and ext4's journal commits ask for) survives a
 reload or a crash. Writes it never flushed may be lost when the tab closes,
 exactly as a real disk's volatile write cache loses them. The page also asks
@@ -300,11 +308,11 @@ the worker to flush when it is hidden, as a best effort that nothing depends on.
 The cache and the overlay are keyed to the manifest's hash (the SHA-256 of its
 bytes): given a different base image, they are discarded, the page says so, and
 the machine starts fresh. A map that is merely unreadable (wrong size, bad
-magic, impossible bits) is told apart from that: it is also discarded for now,
+magic, an entry that cannot be ours) is told apart from that: it is also discarded for now,
 but the page says the overlay was damaged, not that the image is new. A flush
 makes the overlay's data durable whenever anything was written, even over
-blocks it already held (a rewritten journal block, say), and rewrites the
-bitmap only when a block was added.
+blocks it already held (a rewritten journal block, say), and appends to the
+map only when a block was added.
 
 *Reset* stops the machine, deletes the overlay (not the cache: that holds the
 base image, not the guest's changes) and boots again from the clean image.
@@ -315,20 +323,146 @@ them, and then reports "the disk of machine ... is open in another tab". The
 cache is shared by every machine, so this holds whichever machine a tab asks
 for.
 
+#### Engines
+
+The suite runs in Playwright's Chromium, Firefox and WebKit, on Linux, on
+every pull request (`browser` job, one per engine). Each engine runs against
+both dev servers, one cross-origin isolated and one not. Playwright's WebKit is
+the engine Safari uses, not Safari: see "Checking in Safari". What each engine
+needed:
+
+| | Chromium 153 | Firefox 155 | WebKit 26 (Playwright) |
+| --- | --- | --- | --- |
+| `Atomics.waitAsync` | works | works (older Firefox has none) | exists, but a timed wait often never settles |
+| OPFS sync handles in a worker | yes | yes | yes, in a persistent profile only |
+| `getDirectory()` on the main thread | yes | yes | no |
+| Second open of a locked file | `NoModificationAllowedError` | `NoModificationAllowedError` | `InvalidStateError` |
+| Sparse file in `estimate()` | full length | full length | full length |
+| SharedArrayBuffer with COOP/COEP, module workers, 512 MiB initramfs | yes | yes | yes |
+
+- **WebKit's `waitAsync` timeout.** `Atomics.notify` always wakes a `waitAsync`
+  waiter, but a wait with a finite timeout stayed pending for over a second
+  (a 200 ms wait), and 3 of 20 timed 20 ms waits took 5 s between them. The
+  worker sleeps to the guest's next timer with a timed wait, so the guest
+  slept through its timers: the disk boot stalled before probing the disk, and
+  keystrokes echoed late. Timed waits therefore take the same path as a browser
+  with no `waitAsync` at all (`setTimeout`, plus a wake-up message from the page
+  when it writes input; `timedWaitsWork()` in `web/src/ring.ts`). Untimed waits
+  (the page waiting for output) are fine in WebKit and still use `waitAsync`.
+  Every engine takes that path in the test that removes `waitAsync`.
+- **Locked files.** A second tab, or a worker not yet dead, gets
+  `NoModificationAllowedError` in Chromium and Firefox and `InvalidStateError`
+  in WebKit; both mean "locked" (`isLocked` in `web/src/opfs.ts`).
+- **No OPFS in a private window.** WebKit's Private Browsing, which is also
+  Playwright's default for WebKit, fails `getDirectory()` with
+  "UnknownError: ... unknown transient reason". The page now says so in words
+  and names the way out (`?boot=initramfs`, which needs no storage). The tests
+  run WebKit in a persistent profile (`web/tests/fixtures.ts`), and one test
+  checks the message in a private context. There is no storage-less fallback
+  for a machine with a disk: holding the whole cache in RAM would cost memory
+  and keep nothing, so it is an error with a way out instead.
+- **Sparse files.** The first layout put chunk or block `i` at byte
+  `i` × unit of its OPFS file. All three engines count a file at its full
+  length against the origin's quota, so one boot, which writes a few MiB, cost
+  539 MiB in Chromium and 275 MiB in Firefox (`navigator.storage.estimate()`,
+  with the cache and the overlay each holding a unit near the end of a 256 MiB
+  image). The layout is now dense (see "The cache" above): a boot costs about
+  4 to 7 MiB in each engine, and a test holds it under 48 MiB. A map written by
+  the old layout is read as damaged and discarded, so the page says "damaged"
+  once and starts from the base image.
+- **`goto` before the page's module has run.** WebKit fires `load` before
+  `main.ts`, which awaits at its top level, has made the terminal. The tests
+  wait for it.
+
 The tests boot from the initramfs (against two dev servers, one isolated and
 one not, and once more with `Atomics.waitAsync` removed) and from the root disk
 (a cold boot; a file that survives a reload; a warm boot with no chunk
-requests; Reset; a corrupted chunk; a second tab). They need the chunked disk
+requests; Reset; a corrupted chunk; a second tab; a damaged overlay map; a
+stalled fetch; what storage costs). They need the chunked disk
 (`scripts/chunk-rootfs.sh`). Each test gets a fresh browser context, so its
-OPFS is its own. Playwright's Chromium is installed with
-`npx playwright install chromium`:
+OPFS is its own. Playwright's browsers are installed with
+`npx playwright install` (add `--with-deps` on a fresh Linux machine):
 
 ```sh
 cd web
-npx tsc --noEmit                 # type-check
-npx playwright install chromium  # once
-npx playwright test
+npx tsc --noEmit                                  # type-check
+npx playwright install chromium firefox webkit    # once
+npx playwright test                               # all six projects
+npx playwright test --project=firefox-isolated    # one
 ```
+
+#### Speed
+
+`npm run bench` (in `web/`, after `npm run build`) boots Alpine from the root
+disk in each engine, runs a fixed shell workload, `scripts/bench-workload.sh`
+(a counting loop and a SHA-256 of 512 KiB, about 277 million instructions,
+which prints a checksum so a run that did not do the work is not recorded),
+three times, and records:
+
+- the boot time to the prompt, cold (an empty OPFS: every chunk fetched) and
+  warm (after a clean shutdown and a reload: nothing fetched);
+- "running" MIPS: instructions retired per second spent inside the
+  interpreter, which leaves out the time the guest sleeps, over the boot and
+  over the workload (the median of three runs).
+
+The same boot and workload run natively with
+`RVPOD_BENCH=1 RVPOD_BENCH_OUT=web/bench-results cargo test --release -p rvpod-machine --test bench -- --nocapture`.
+`node bench/report.mjs` joins the results into `bench.json` and a table. In CI,
+`bench.yml` does all of this on a hosted runner and writes the table to the job
+summary and `bench.json` to an artefact. It runs nightly, by hand, and on a
+pull request labelled `bench`, not on every push: it is minutes of runner time,
+and a hosted runner's speed varies too much for one run to say anything about
+a change. It is a record, not a gate: nothing fails for being slow. A
+regression threshold, which needs a baseline of several runs, is future work.
+
+First recorded figures (`bench.json` of the run named under the table):
+
+BENCH_TABLE
+
+#### Checking in Safari
+
+Playwright's WebKit is the same engine as Safari's but a different build and
+a different platform, so the phase's "Safari" exit criterion needs one
+manual check in real Safari on a Mac. It takes about five minutes.
+
+Safari treats `http://127.0.0.1` as a secure context, which OPFS and
+`SharedArrayBuffer` need, but not a Linux machine's address. So either run the
+dev server on the Mac, or keep it where the guest is built and forward its
+port:
+
+```sh
+# On the machine with the build (see "Running in the browser" above):
+cd web && npm run serve          # http://127.0.0.1:4173/
+
+# On the Mac, if that is another machine (leave this running):
+ssh -L 4173:127.0.0.1:4173 USER@BUILD-HOST
+```
+
+To serve from the Mac itself, copy `target/linux/Image`, `target/web/rootfs/`,
+`web/dist/`, `web/index.html` and `web/serve.mjs` there, keeping the layout of
+`web/`, and run `node serve.mjs --assets DIR --disk DIR` with Node 22. Then, in
+a normal Safari window (not a Private one, which refuses OPFS: the page says so):
+
+1. Open `http://127.0.0.1:4173/`. The header should show `State: running` and
+   `Console: shared-memory rings`; an `rvpod# ` prompt should appear in about
+   5 s. If it says `postMessage (not cross-origin isolated)`, the headers did
+   not arrive (check that nothing sits between Safari and the server).
+2. Type `cat /etc/alpine-release` (3.24.x) and `uname -m` (`riscv64`).
+3. Persistence: `echo kept > /root/persist.txt; sync`, wait a second, reload
+   (Cmd-R). The prompt returns, with no chunks fetched
+   (`0 fetched this session`), and `cat /root/persist.txt` prints `kept`.
+4. Reset: click "Reset (deletes changes)". The notice says the disk started
+   from the clean base image, and `cat /root/persist.txt` reports that the file
+   does not exist.
+5. Open the page in a second tab: it should say the disk is open in another
+   tab, and the first tab should carry on.
+6. In Safari's Develop menu, Show Web Inspector, the Console should show no
+   errors, and Storage should show the page's file system use of a few MiB
+   (not 256 MiB).
+
+Note the Safari version, the macOS version and anything that differs from the
+above. The tests in CI cover the same things in WebKit on Linux, so a
+difference points at Safari or macOS, and is worth a note in the issue tracker.
 
 ### Comparing against Spike
 

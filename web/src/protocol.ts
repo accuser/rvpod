@@ -37,7 +37,7 @@ export interface StartMessage {
   wasmUrl: string;
   /** The rings, if the console runs over shared memory. */
   rings?: { input: SharedArrayBuffer; output: SharedArrayBuffer };
-  /** For tests: remove `Atomics.waitAsync` in the worker, as in Firefox. */
+  /** For tests: remove `Atomics.waitAsync` in the worker, as in older Firefox. */
   withoutWaitAsync?: boolean;
   /** For tests: panic the machine after a few slices, to check the crash is reported. */
   crashForTesting?: boolean;

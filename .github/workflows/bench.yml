@@ -1,0 +1,110 @@
+name: Benchmark
+
+# How fast the emulator runs, in each browser and natively: boot time to the
+# shell prompt (cold and warm) and "running" MIPS over a fixed workload
+# (scripts/bench-workload.sh). The figures go to the job summary and to the
+# `bench-results` artifact (bench.json). It records; it never fails for being
+# slow, because a hosted runner's speed varies too much for a threshold to
+# mean anything yet.
+#
+# Not on every push: a run boots the guest nine times in browsers and
+# measures the machine, which is minutes of an otherwise idle runner, and
+# nothing in a pull request needs it. It runs
+#
+# - nightly, from nightly.yml (which calls this workflow);
+# - by hand from the Actions tab;
+# - on a pull request when it is labelled `bench`.
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  bench:
+    name: Benchmark (browsers and native)
+    if: github.event_name != 'pull_request' || github.event.label.name == 'bench'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+
+      # The key of ci.yml's `linux` job, so the guest is not built again.
+      - name: Restore the guest kernel, initramfs and root disk
+        id: guest
+        uses: actions/cache/restore@v4
+        with:
+          path: target/linux
+          key: linux-${{ runner.os }}-${{ hashFiles('scripts/build-linux.sh', 'scripts/build-rootfs.sh', 'guest/**', 'crates/rvpod-agent/**', 'crates/rvpod-agent-protocol/**', '.cargo/config.toml') }}
+      - name: Build the kernel, initramfs and root disk (cache miss)
+        if: steps.guest.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q gcc-riscv64-linux-gnu bc flex bison libelf-dev cpio e2fsprogs fakeroot
+          bash scripts/build-linux.sh
+          bash scripts/build-rootfs.sh
+      - run: bash scripts/chunk-rootfs.sh
+
+      - name: Cache wasm-bindgen-cli
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/wasm-bindgen
+            ~/.cargo/bin/wasm-bindgen-test-runner
+            ~/.cargo/bin/wasm2es6js
+          key: wasm-bindgen-cli-${{ runner.os }}-${{ hashFiles('crates/rvpod-web/Cargo.toml') }}
+      - name: Build the wasm module
+        run: bash scripts/build-web.sh
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install the web package and the browsers
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+          npx playwright install --with-deps chromium firefox webkit
+
+      # Native first, on the idle runner, then the browsers one after another.
+      - name: Native
+        env:
+          RVPOD_BENCH: 1
+          RVPOD_BENCH_OUT: web/bench-results
+        run: cargo test --release -p rvpod-machine --test bench -- --nocapture
+      - name: Browsers
+        working-directory: web
+        run: npm run bench
+      - name: Report
+        working-directory: web
+        run: node bench/report.mjs --summary
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-results
+          path: web/bench-results/
+          if-no-files-found: error
+      - name: Keep traces and screenshots
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-failure
+          path: |
+            web/test-results/
+          if-no-files-found: ignore

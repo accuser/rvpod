@@ -127,7 +127,7 @@ impl ChunkedDisk {
         self.base.persist()
     }
 
-    /// Makes the cache and the overlay durable, data before bitmaps. The
+    /// Makes the cache and the overlay durable, data before maps. The
     /// guest's `FLUSH` does this.
     ///
     /// # Errors
@@ -206,7 +206,7 @@ impl ChunkedDisk {
         }
         let at = (offset - start) as usize;
         blocks[at..at + data.len()].copy_from_slice(data);
-        self.overlay.write(start, &blocks, first, last)
+        self.overlay.write(start, &blocks)
     }
 
     /// Reads a range whose base chunks are all available, merging the
@@ -289,7 +289,7 @@ impl Disk for ChunkedDisk {
         let (first, last) = (offset / BLOCK, (end - 1) / BLOCK);
         let (start, stop) = (first * BLOCK, (last + 1) * BLOCK);
         let result = if offset == start && end == stop {
-            self.overlay.write(start, data, first, last)
+            self.overlay.write(start, data)
         } else {
             self.write_partial(offset, data)
         };
@@ -632,7 +632,7 @@ mod tests {
         write(&mut disk, &remote, 8192, &[0x33; 4096]);
 
         // Reload (clean close): the unflushed write is in the data file but
-        // not in the persisted bitmap, so it does not count.
+        // not in the persisted map, so it does not count.
         let (mut disk, opened) = stores.open(&remote);
         assert_eq!(
             (opened.overlay, opened.cache),

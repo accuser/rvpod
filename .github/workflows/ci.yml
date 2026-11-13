@@ -116,11 +116,18 @@ jobs:
           RVPOD_REQUIRE_LINUX: 1
         run: cargo test --release -p rvpod-machine --test linux_boot -- --nocapture --test-threads 1
 
+  # The same suite in each engine: Playwright's Chromium, Firefox and WebKit
+  # on Linux. Playwright's WebKit is not Safari (see "Checking in Safari" in
+  # the README), but it is the same engine and finds what is engine-specific.
   browser:
-    name: Browser (Chromium)
+    name: Browser (${{ matrix.browser }})
     runs-on: ubuntu-24.04
     needs: linux
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
     steps:
       - uses: actions/checkout@v5
       - name: Install toolchain from rust-toolchain.toml
@@ -176,17 +183,17 @@ jobs:
           npx tsc --noEmit
           npm run test:unit
           npm run build
-      - name: Install Chromium
+      - name: Install ${{ matrix.browser }}
         working-directory: web
-        run: npx playwright install --with-deps chromium
-      - name: Boot to a shell in Chromium from the initramfs and from the root disk (cross-origin isolated, and not)
+        run: npx playwright install --with-deps ${{ matrix.browser }}
+      - name: Boot to a shell in ${{ matrix.browser }} from the initramfs and from the root disk (cross-origin isolated, and not), and keep changes across a reload
         working-directory: web
-        run: npx playwright test
+        run: npx playwright test --project=${{ matrix.browser }}-isolated --project=${{ matrix.browser }}-not-isolated
       - name: Upload traces and screenshots
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: playwright-results
+          name: playwright-results-${{ matrix.browser }}
           path: |
             web/test-results/
             web/playwright-report/
