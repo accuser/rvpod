@@ -10,6 +10,8 @@
 //! CSRs (`fflags`, `frm`, `fcsr`) behind `mstatus.FS`. Any other address is
 //! illegal.
 
+use rvpod_state::{Reader, StateError, Writer};
+
 use crate::mmu::{SATP_MODE_BARE, SATP_MODE_SV39};
 use crate::trace::Privilege;
 use crate::trap::irq;
@@ -559,6 +561,96 @@ impl Csrs {
     }
 }
 
+impl Csrs {
+    /// Writes every field, in a fixed order. `mip` is saved as its two
+    /// halves (software-writable and device-driven) because the machine
+    /// recomputes only the second.
+    pub fn save_state(&self, w: &mut Writer) {
+        for v in [
+            self.mstatus,
+            self.medeleg,
+            self.mideleg,
+            self.mie,
+            self.mip_sw,
+            self.mip_hw,
+            self.mtvec,
+            self.mcounteren,
+            self.menvcfg,
+            self.mscratch,
+            self.mepc,
+            self.mcause,
+            self.mtval,
+            self.stvec,
+            self.scounteren,
+            self.senvcfg,
+            self.sscratch,
+            self.sepc,
+            self.scause,
+            self.stval,
+            self.satp,
+            self.stimecmp,
+            self.time,
+            self.mcycle,
+            self.minstret,
+        ] {
+            w.u64(v);
+        }
+        w.u8(self.fflags);
+        w.u8(self.frm);
+        w.bool(self.mcycle_written);
+        w.bool(self.minstret_written);
+    }
+
+    /// Reads what [`Csrs::save_state`] wrote.
+    ///
+    /// # Errors
+    /// [`StateError`] if the input is short or holds a value no write could
+    /// have left (a rounding mode above 7, flags above `NV`, an unsupported
+    /// `satp` mode).
+    pub fn load_state(r: &mut Reader<'_>) -> Result<Self, StateError> {
+        let mut next = || r.u64();
+        let csrs = Self {
+            mstatus: next()?,
+            medeleg: next()?,
+            mideleg: next()?,
+            mie: next()?,
+            mip_sw: next()?,
+            mip_hw: next()?,
+            mtvec: next()?,
+            mcounteren: next()?,
+            menvcfg: next()?,
+            mscratch: next()?,
+            mepc: next()?,
+            mcause: next()?,
+            mtval: next()?,
+            stvec: next()?,
+            scounteren: next()?,
+            senvcfg: next()?,
+            sscratch: next()?,
+            sepc: next()?,
+            scause: next()?,
+            stval: next()?,
+            satp: next()?,
+            stimecmp: next()?,
+            time: next()?,
+            mcycle: next()?,
+            minstret: next()?,
+            fflags: r.u8()?,
+            frm: r.u8()?,
+            mcycle_written: r.bool()?,
+            minstret_written: r.bool()?,
+        };
+        if csrs.fflags & !FFLAGS_MASK != 0 || csrs.frm & !FRM_MASK != 0 {
+            return Err(StateError::Invalid("a floating-point CSR out of range"));
+        }
+        let mode = csrs.satp >> 60;
+        if mode != SATP_MODE_BARE && mode != SATP_MODE_SV39 {
+            return Err(StateError::Invalid("an unsupported satp mode"));
+        }
+        Ok(csrs)
+    }
+}
+
 const fn legal_tvec(value: u64) -> u64 {
     if value & 0b11 >= 2 {
         value & !0b11
@@ -678,6 +770,37 @@ mod tests {
         assert_eq!((csrs.mcycle, csrs.minstret), (101, 50));
         csrs.retire();
         assert_eq!((csrs.mcycle, csrs.minstret), (102, 51));
+    }
+
+    #[test]
+    fn state_round_trips_and_rejects_impossible_values() {
+        let mut csrs = Csrs::default();
+        csrs.write(MSTATUS, mstatus::SIE | mstatus::SUM | mstatus::FS);
+        csrs.write(MIDELEG, 1 << irq::STI);
+        csrs.write(SATP, 8 << 60 | 0x1234);
+        csrs.write(MEPC, 0x8000_1000);
+        csrs.mip_hw = 1 << irq::MTI;
+        csrs.time = 99;
+        csrs.stimecmp = 1234;
+        csrs.frm = 3;
+        csrs.fflags = 0x11;
+        let mut w = Writer::new();
+        csrs.save_state(&mut w);
+        let bytes = w.into_vec();
+        let mut r = Reader::new(&bytes);
+        let loaded = Csrs::load_state(&mut r).unwrap();
+        assert_eq!(r.finish(), Ok(()));
+        let mut again = Writer::new();
+        loaded.save_state(&mut again);
+        assert_eq!(again.as_bytes(), &bytes[..]);
+        assert_eq!(loaded.mstatus, csrs.mstatus);
+        assert_eq!(loaded.mip(), csrs.mip());
+
+        let mut bad = bytes.clone();
+        let frm_at = bad.len() - 3;
+        bad[frm_at] = 9;
+        assert!(Csrs::load_state(&mut Reader::new(&bad)).is_err());
+        assert!(Csrs::load_state(&mut Reader::new(&bytes[..10])).is_err());
     }
 
     #[test]

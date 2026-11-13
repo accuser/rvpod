@@ -1,0 +1,12 @@
+[package]
+name = "rvpod-state"
+description = "The small binary encoding rvpod's components save their state with"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

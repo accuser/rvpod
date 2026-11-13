@@ -12,6 +12,7 @@ publish.workspace = true
 rvpod-core.workspace = true
 rvpod-devices.workspace = true
 rvpod-sbi.workspace = true
+rvpod-state.workspace = true
 
 [dev-dependencies]
 rvpod-agent-protocol.workspace = true

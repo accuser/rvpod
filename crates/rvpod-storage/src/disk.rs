@@ -18,7 +18,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use rvpod_devices::virtio::{Disk, DiskError, Ready};
 
 use crate::base::{Base, SupplyError};
-use crate::manifest::{BLOCK, Chunk, Manifest, to_hex};
+use crate::manifest::{BLOCK, Chunk, Digest, Manifest, to_hex};
+use crate::overlay::{OverlayDelta, OverlayDisk};
 use crate::store::{Store, StoreError};
 use crate::tracked::{Start, Tracked};
 
@@ -303,6 +304,40 @@ impl Disk for ChunkedDisk {
     }
 }
 
+impl OverlayDisk for ChunkedDisk {
+    fn base_id(&self) -> Digest {
+        *self.base.manifest().id()
+    }
+
+    fn image_size(&self) -> u64 {
+        self.size_bytes()
+    }
+
+    fn export_overlay(&mut self) -> Result<OverlayDelta, StoreError> {
+        let blocks: Vec<u64> = self.overlay.present().collect();
+        let mut data = vec![0u8; blocks.len() * BLOCK as usize];
+        for (block, buf) in blocks.iter().zip(data.chunks_exact_mut(BLOCK as usize)) {
+            self.overlay.read(block * BLOCK, buf)?;
+        }
+        Ok(OverlayDelta { blocks, data })
+    }
+
+    fn import_overlay(&mut self, delta: &OverlayDelta) -> Result<(), StoreError> {
+        delta
+            .check(self.size_bytes())
+            .map_err(|why| StoreError(why.to_owned()))?;
+        self.overlay.reset()?;
+        for (block, bytes) in delta
+            .blocks
+            .iter()
+            .zip(delta.data.chunks_exact(BLOCK as usize))
+        {
+            self.overlay.write(block * BLOCK, bytes)?;
+        }
+        self.overlay.persist()
+    }
+}
+
 /// A disk the host keeps a handle on after giving it to the device, so it
 /// can take wanted chunks and supply them while the machine owns the disk.
 #[derive(Debug)]
@@ -326,6 +361,21 @@ impl<T> Shared<T> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl<T: OverlayDisk> OverlayDisk for Shared<T> {
+    fn base_id(&self) -> Digest {
+        self.lock().base_id()
+    }
+    fn image_size(&self) -> u64 {
+        self.lock().image_size()
+    }
+    fn export_overlay(&mut self) -> Result<OverlayDelta, StoreError> {
+        self.lock().export_overlay()
+    }
+    fn import_overlay(&mut self, delta: &OverlayDelta) -> Result<(), StoreError> {
+        self.lock().import_overlay(delta)
     }
 }
 
@@ -464,6 +514,46 @@ mod tests {
             }
         }
         disk.write(offset, data).unwrap();
+    }
+
+    #[test]
+    fn an_overlay_is_exported_and_replaced_wholesale_and_survives_a_reload() {
+        let remote = remote(image());
+        let stores = Stores::default();
+        let (mut a, _) = stores.open(&remote);
+        write(&mut a, &remote, 4096 * 5, &[0xab; 4096]);
+        write(&mut a, &remote, 4096 * 9 + 100, &[0xcd; 20]);
+        assert_eq!(a.base_id(), *remote.manifest.id());
+        let delta = a.export_overlay().unwrap();
+        assert_eq!(delta.blocks, [5, 9]);
+        assert_eq!(delta.check(a.image_size()), Ok(()));
+
+        // Another disk, with its own writes, takes the delta in their place.
+        let other = Stores::default();
+        let (mut b, _) = other.open(&remote);
+        write(&mut b, &remote, 4096 * 20, &[1; 4096]);
+        b.import_overlay(&delta).unwrap();
+        assert_eq!(b.export_overlay().unwrap(), delta);
+        same(
+            &read(&mut b, &remote, 4096 * 9 + 90, 40)[10..30],
+            &[0xcd; 20],
+        );
+        same(
+            &read(&mut b, &remote, 4096 * 20, 8),
+            &remote.image[4096 * 20..4096 * 20 + 8],
+        );
+
+        // The import was made durable: a reload finds it.
+        drop(b);
+        let (mut again, opened) = other.open(&remote);
+        assert_eq!(opened.overlay, Start::Resumed);
+        assert_eq!(again.export_overlay().unwrap(), delta);
+
+        // A delta that does not fit the image is refused, changing nothing.
+        let mut bad = delta.clone();
+        bad.blocks[1] = 4096;
+        assert!(again.import_overlay(&bad).is_err());
+        assert_eq!(again.export_overlay().unwrap(), delta);
     }
 
     #[test]

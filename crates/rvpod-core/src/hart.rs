@@ -1,5 +1,7 @@
 //! Hart state, the interpreter step, address translation and trap entry.
 
+use rvpod_state::{Reader, StateError, Writer};
+
 use crate::bus::{Bus, Size};
 use crate::cache::DecodeCache;
 use crate::csr::{Csrs, IllegalCsr, is_read_only, mstatus};
@@ -63,6 +65,78 @@ pub struct Hart {
     /// Decoded instructions, keyed by physical address.
     cache: DecodeCache,
     tlb: Tlb,
+}
+
+/// State saved for a snapshot.
+///
+/// Not saved, because they are pure optimisations: the decoded-instruction
+/// cache and the TLB. [`Hart::load_state`] flushes both. Everything the guest
+/// can observe is: registers, `pc`, privilege, every CSR, the LR/SC
+/// reservation, and the host-visible flags.
+impl Hart {
+    /// Writes the hart's state.
+    pub fn save_state(&self, w: &mut Writer) {
+        for &v in &self.x {
+            w.u64(v);
+        }
+        for &v in &self.f {
+            w.u64(v);
+        }
+        w.u64(self.pc);
+        w.u8(self.privilege as u8);
+        self.csr.save_state(w);
+        w.u64(self.instret);
+        w.bool(self.ebreak_halts);
+        w.bool(self.sbi_in_host);
+        w.bool(self.waiting);
+        w.opt_u64(self.reservation);
+    }
+
+    /// Replaces the hart's state with what [`Hart::save_state`] wrote. The
+    /// caches are flushed. Nothing changes if this fails.
+    ///
+    /// # Errors
+    /// [`StateError`] if the input is short or holds a state no hart can
+    /// be in (a bad privilege level, a non-zero `x0`).
+    pub fn load_state(&mut self, r: &mut Reader<'_>) -> Result<(), StateError> {
+        let mut x = [0u64; 32];
+        for v in &mut x {
+            *v = r.u64()?;
+        }
+        let mut f = [0u64; 32];
+        for v in &mut f {
+            *v = r.u64()?;
+        }
+        let pc = r.u64()?;
+        let privilege = match r.u8()? {
+            0 => Privilege::User,
+            1 => Privilege::Supervisor,
+            3 => Privilege::Machine,
+            _ => return Err(StateError::Invalid("a privilege level that does not exist")),
+        };
+        let csr = Csrs::load_state(r)?;
+        let instret = r.u64()?;
+        let ebreak_halts = r.bool()?;
+        let sbi_in_host = r.bool()?;
+        let waiting = r.bool()?;
+        let reservation = r.opt_u64()?;
+        if x[0] != 0 {
+            return Err(StateError::Invalid("x0 is not zero"));
+        }
+        self.x = x;
+        self.f = f;
+        self.pc = pc;
+        self.privilege = privilege;
+        self.csr = csr;
+        self.instret = instret;
+        self.ebreak_halts = ebreak_halts;
+        self.sbi_in_host = sbi_in_host;
+        self.waiting = waiting;
+        self.reservation = reservation;
+        self.flush_decode_cache();
+        self.flush_tlb();
+        Ok(())
+    }
 }
 
 /// Why the hart returned control to the host instead of stepping.
@@ -1222,6 +1296,55 @@ mod tests {
         let mret = retired(hart.step(&mut bus).unwrap());
         assert_eq!(mret.privilege, Privilege::Machine);
         assert_eq!((hart.pc, hart.privilege), (4, Privilege::User));
+    }
+
+    #[test]
+    fn state_round_trips_and_a_restored_hart_carries_on_identically() {
+        // addi a0, a0, 1 ; sw a0, 64(x0) ; lr.d a1, (x0) ; jal x0, -12
+        let words = [0x0015_0513, 0x04a0_2023, 0x1000_35af, 0xff5f_f06f];
+        let mut bus = Flat::with_program(&words);
+        let mut hart = Hart::new(0);
+        hart.privilege = Privilege::Supervisor;
+        hart.f[3] = 0x4000_0000_0000_0000;
+        for _ in 0..7 {
+            hart.step(&mut bus).unwrap();
+        }
+        let mut w = Writer::new();
+        hart.save_state(&mut w);
+        let bytes = w.into_vec();
+
+        let mut other = Hart::new(0x1234);
+        other.load_state(&mut Reader::new(&bytes)).unwrap();
+        let mut again = Writer::new();
+        other.save_state(&mut again);
+        assert_eq!(again.as_bytes(), &bytes[..], "save, load, save is stable");
+        assert_eq!(other.reservation, hart.reservation);
+
+        let mut bus2 = Flat::with_program(&words);
+        bus2.0.clone_from(&bus.0);
+        for _ in 0..9 {
+            hart.step(&mut bus).unwrap();
+            other.step(&mut bus2).unwrap();
+        }
+        assert_eq!(
+            (hart.pc, hart.x, hart.instret),
+            (other.pc, other.x, other.instret)
+        );
+    }
+
+    #[test]
+    fn a_bad_hart_state_changes_nothing() {
+        let mut hart = Hart::new(0);
+        hart.x[5] = 77;
+        let mut w = Writer::new();
+        hart.save_state(&mut w);
+        let mut bytes = w.into_vec();
+        // The privilege byte follows 64 registers and pc.
+        bytes[64 * 8 + 8] = 2;
+        let mut victim = Hart::new(0x40);
+        assert!(victim.load_state(&mut Reader::new(&bytes)).is_err());
+        assert_eq!((victim.pc, victim.x[5]), (0x40, 0));
+        assert!(victim.load_state(&mut Reader::new(&bytes[..100])).is_err());
     }
 
     #[test]

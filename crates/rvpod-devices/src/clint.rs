@@ -11,6 +11,8 @@
 //! and applies any write to `mtime` itself (see [`Write::SetTime`]).
 
 /// Size of the CLINT's MMIO region.
+use rvpod_state::{Reader, StateError, Writer};
+
 pub const SIZE: u64 = 0x1_0000;
 
 const MSIP: u64 = 0x0000;
@@ -42,6 +44,23 @@ pub enum Write {
 }
 
 impl Clint {
+    /// Writes `msip` and `mtimecmp`. (`mtime` belongs to the machine.)
+    pub fn save_state(&self, w: &mut Writer) {
+        w.bool(self.msip);
+        w.u64(self.mtimecmp);
+    }
+
+    /// Reads what [`Clint::save_state`] wrote.
+    ///
+    /// # Errors
+    /// [`StateError`] if the input is short or malformed.
+    pub fn load_state(r: &mut Reader<'_>) -> Result<Self, StateError> {
+        Ok(Self {
+            msip: r.bool()?,
+            mtimecmp: r.u64()?,
+        })
+    }
+
     /// Reads `len` bytes (4 or 8) at `offset`. Unmapped offsets read as zero.
     #[must_use]
     pub fn read(&self, offset: u64, len: usize, mtime: u64) -> u64 {
@@ -106,6 +125,20 @@ mod tests {
         assert!(!clint.mtip(0xfff));
         assert!(clint.mtip(0x1000));
         assert_eq!(clint.read(MTIMECMP + 4, 4, 0), 0);
+    }
+
+    #[test]
+    fn state_round_trips() {
+        let clint = Clint {
+            msip: true,
+            mtimecmp: 0x1234_5678_9abc,
+        };
+        let mut w = Writer::new();
+        clint.save_state(&mut w);
+        let mut r = Reader::new(w.as_bytes());
+        assert_eq!(Clint::load_state(&mut r), Ok(clint));
+        assert_eq!(r.finish(), Ok(()));
+        assert!(Clint::load_state(&mut Reader::new(&w.as_bytes()[..5])).is_err());
     }
 
     #[test]

@@ -6,6 +6,7 @@
 //! so neither is handled here.
 
 use alloc::vec::Vec;
+use rvpod_state::{Reader, StateError, Writer};
 
 use super::{GuestMemory, QUEUE_SIZE_MAX};
 
@@ -53,6 +54,40 @@ impl Default for Queue {
             next_avail: 0,
             next_used: 0,
         }
+    }
+}
+
+impl Queue {
+    /// Writes the queue's configuration and the device's progress through it.
+    pub fn save_state(&self, w: &mut Writer) {
+        w.u16(self.size);
+        w.bool(self.ready);
+        w.u64(self.desc);
+        w.u64(self.driver);
+        w.u64(self.device);
+        w.u16(self.next_avail);
+        w.u16(self.next_used);
+    }
+
+    /// Reads what [`Queue::save_state`] wrote.
+    ///
+    /// # Errors
+    /// [`StateError`] if the input is short, or the size is not a power of
+    /// two within [`QUEUE_SIZE_MAX`].
+    pub fn load_state(r: &mut Reader<'_>) -> Result<Self, StateError> {
+        let queue = Self {
+            size: r.u16()?,
+            ready: r.bool()?,
+            desc: r.u64()?,
+            driver: r.u64()?,
+            device: r.u64()?,
+            next_avail: r.u16()?,
+            next_used: r.u16()?,
+        };
+        if !queue.size.is_power_of_two() || queue.size > QUEUE_SIZE_MAX {
+            return Err(StateError::Invalid("a queue size that is not allowed"));
+        }
+        Ok(queue)
     }
 }
 

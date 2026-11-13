@@ -39,6 +39,7 @@ mod bus;
 pub mod elf;
 pub mod fdt;
 mod linux;
+mod state;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -52,6 +53,7 @@ use rvpod_core::{Event, Hart, Privilege, Stop, Trap, irq};
 use rvpod_devices::virtio::console::{self, Console};
 use rvpod_devices::virtio::{Mmio, VirtioDevice};
 pub use rvpod_sbi::Reset;
+pub use state::{MachineState, RestoreError, SaveError};
 
 use crate::bus::SystemBus;
 use crate::elf::{Elf, ElfError};

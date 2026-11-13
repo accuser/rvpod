@@ -1,0 +1,26 @@
+[package]
+name = "rvpod-snapshot"
+description = "rvpod snapshots: the whole machine and its disk overlay in one versioned file"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[dependencies]
+rvpod-machine.workspace = true
+rvpod-state.workspace = true
+rvpod-storage.workspace = true
+# Pure Rust, so the same decoder runs in the browser. Its encoder is a fast
+# one (Fastest level only), used where a C compiler is not available.
+ruzstd = "0.9.1"
+crc32fast = "1"
+
+[dev-dependencies]
+rvpod-agent-protocol.workspace = true
+rvpod-devices.workspace = true
+
+[lints]
+workspace = true

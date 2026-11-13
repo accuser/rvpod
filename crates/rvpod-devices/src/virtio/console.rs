@@ -16,6 +16,8 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::any::Any;
 
+use rvpod_state::{Reader, StateError, Writer};
+
 use super::{BadQueue, Chain, VirtioDevice};
 
 /// The queue that carries bytes to the guest.
@@ -97,6 +99,24 @@ impl VirtioDevice for Console {
     fn reset(&mut self) {
         self.input.clear();
         self.output.clear();
+    }
+
+    fn save_state(&self, w: &mut Writer) {
+        let input: Vec<u8> = self.input.iter().copied().collect();
+        w.bytes(&input);
+        w.bytes(&self.output);
+    }
+
+    fn load_state(&mut self, r: &mut Reader<'_>) -> Result<(), StateError> {
+        let input: VecDeque<u8> = r.bytes()?.iter().copied().collect();
+        let output = r.bytes()?.to_vec();
+        r.finish()?;
+        if input.len() > BUFFER_LIMIT || output.len() > BUFFER_LIMIT {
+            return Err(StateError::Invalid("a console buffer over its limit"));
+        }
+        self.input = input;
+        self.output = output;
+        Ok(())
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {

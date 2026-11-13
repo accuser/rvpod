@@ -20,6 +20,8 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::any::Any;
 
+use rvpod_state::{Reader, StateError, Writer};
+
 pub use block::{Block, Disk, DiskError, MemoryDisk, Ready};
 pub use console::Console;
 pub use queue::{BadQueue, Chain, MAX_CHAIN_BYTES, Processed, Queue};
@@ -79,6 +81,31 @@ pub trait VirtioDevice {
     fn process(&mut self, queue: usize, chain: &mut Chain<'_>) -> Result<u32, BadQueue>;
     /// Returns the device to its initial state when the driver resets it.
     fn reset(&mut self) {}
+    /// Writes what the device's own state is, beyond the transport's: the
+    /// bytes it is holding for the guest, say. Nothing by default. Host
+    /// backends (a disk, an entropy source) are not state; the host
+    /// re-attaches them.
+    fn save_state(&self, _w: &mut Writer) {}
+    /// Reads what [`VirtioDevice::save_state`] wrote. It must read and
+    /// check everything before it changes anything, so that a failure
+    /// leaves the device as it was.
+    ///
+    /// # Errors
+    /// [`StateError`] for input the device could not have written.
+    fn load_state(&mut self, r: &mut Reader<'_>) -> Result<(), StateError> {
+        r.finish()
+    }
+    /// Writes what identifies the device's configuration (a disk's
+    /// capacity, say), so a restore can check the host attached the same
+    /// thing. Nothing by default.
+    fn layout(&self, _w: &mut Writer) {}
+    /// Whether the device has work in flight on the host side (a request
+    /// waiting for data that is still being fetched). A snapshot refuses a
+    /// machine for which this is true: the host's half of the request would
+    /// be lost.
+    fn is_busy(&self) -> bool {
+        false
+    }
     /// The device as [`Any`], so the host can reach a concrete device
     /// behind the transport (to feed a console, say).
     fn as_any_mut(&mut self) -> &mut dyn Any;
@@ -147,6 +174,74 @@ impl Mmio {
     /// whose work starts on the host side, such as console input.
     pub fn kick(&mut self, queue: usize, memory: &mut dyn GuestMemory) {
         self.notify(queue, memory);
+    }
+
+    /// Writes the transport's registers, its queues and the device's own
+    /// state. The guest's view of the device is all here.
+    pub fn save_state(&self, w: &mut Writer) {
+        w.u32(self.device.device_id());
+        w.u32(self.device_features_sel);
+        w.u64(self.driver_features);
+        w.u32(self.driver_features_sel);
+        w.u32(self.queue_sel);
+        w.u32(self.interrupt_status);
+        w.u32(self.status);
+        w.u32(self.queues.len() as u32);
+        for queue in &self.queues {
+            queue.save_state(w);
+        }
+        let mut device = Writer::new();
+        self.device.save_state(&mut device);
+        w.nested(&device);
+    }
+
+    /// Reads what [`Mmio::save_state`] wrote into this transport, which must
+    /// wrap the same kind of device. Nothing changes if this fails.
+    ///
+    /// # Errors
+    /// [`StateError`] if the input is short or malformed, or was saved from a
+    /// different kind of device.
+    pub fn load_state(&mut self, r: &mut Reader<'_>) -> Result<(), StateError> {
+        if r.u32()? != self.device.device_id() {
+            return Err(StateError::Invalid("a different kind of virtio device"));
+        }
+        let device_features_sel = r.u32()?;
+        let driver_features = r.u64()?;
+        let driver_features_sel = r.u32()?;
+        let queue_sel = r.u32()?;
+        let interrupt_status = r.u32()?;
+        let status = r.u32()?;
+        if r.u32()? as usize != self.queues.len() {
+            return Err(StateError::Invalid("a different number of queues"));
+        }
+        let mut queues = Vec::with_capacity(self.queues.len());
+        for _ in 0..self.queues.len() {
+            queues.push(Queue::load_state(r)?);
+        }
+        let mut device = r.nested()?;
+        r.finish()?;
+        self.device.load_state(&mut device)?;
+        self.device_features_sel = device_features_sel;
+        self.driver_features = driver_features;
+        self.driver_features_sel = driver_features_sel;
+        self.queue_sel = queue_sel;
+        self.interrupt_status = interrupt_status;
+        self.status = status;
+        self.queues = queues;
+        Ok(())
+    }
+
+    /// Writes what identifies the device attached here: its ID and its own
+    /// configuration (see [`VirtioDevice::layout`]).
+    pub fn layout(&self, w: &mut Writer) {
+        w.u32(self.device.device_id());
+        self.device.layout(w);
+    }
+
+    /// Whether the device has work in flight on the host side.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        self.device.is_busy()
     }
 
     /// Whether the device's interrupt line is asserted.
@@ -302,6 +397,7 @@ impl Mmio {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::virtio::console::Console;
     use alloc::vec;
 
     /// Flat guest memory starting at address 0.
@@ -484,6 +580,68 @@ pub(crate) mod tests {
         mmio.write(0x064, 1, &mut ram);
         mmio.write(0x050, 0, &mut ram);
         assert!(!mmio.interrupt());
+    }
+
+    #[test]
+    fn transport_state_round_trips_and_a_restored_transport_carries_on() {
+        let mut a = Mmio::new(Box::new(Echo));
+        let mut ram = Ram(vec![0; 0x8000]);
+        bring_up(&mut a, &mut ram, F_VERSION_1);
+        ram.0[0x4000..0x4004].copy_from_slice(b"abcd");
+        put_desc(&mut ram, 0, 0x4000, 4, queue::F_NEXT, 1);
+        put_desc(&mut ram, 1, 0x5000, 4, queue::F_WRITE, 0);
+        offer(&mut ram, 0);
+        a.write(0x050, 0, &mut ram);
+        a.write(0x014, 1, &mut ram);
+        assert!(a.interrupt());
+
+        let mut w = Writer::new();
+        a.save_state(&mut w);
+        let bytes = w.into_vec();
+        let mut b = Mmio::new(Box::new(Echo));
+        b.load_state(&mut Reader::new(&bytes)).unwrap();
+        let mut again = Writer::new();
+        b.save_state(&mut again);
+        assert_eq!(again.as_bytes(), &bytes[..]);
+        assert!(b.interrupt());
+        assert_eq!(b.read(0x070, 4), a.read(0x070, 4));
+        assert_eq!(
+            b.read(0x010, 4),
+            a.read(0x010, 4),
+            "the feature selector too"
+        );
+
+        // Both take the next chain from the same place in the ring.
+        let mut ram_b = Ram(ram.0.clone());
+        ram.0[0x4000..0x4004].copy_from_slice(b"wxyz");
+        ram_b.0[0x4000..0x4004].copy_from_slice(b"wxyz");
+        offer(&mut ram, 0);
+        offer(&mut ram_b, 0);
+        a.write(0x050, 0, &mut ram);
+        b.write(0x050, 0, &mut ram_b);
+        assert_eq!(ram.0, ram_b.0);
+        assert_eq!(used(&ram_b, 1), (2, 0, 4));
+    }
+
+    #[test]
+    fn transport_state_for_another_device_or_damaged_is_refused() {
+        let mut a = Mmio::new(Box::new(Echo));
+        let mut w = Writer::new();
+        a.save_state(&mut w);
+        let bytes = w.into_vec();
+
+        let mut console = Mmio::new(Box::new(Console::default()));
+        assert!(console.load_state(&mut Reader::new(&bytes)).is_err());
+        // A queue size that is not a power of two.
+        let mut bad = bytes.clone();
+        let size_at = 4 + 4 + 8 + 4 + 4 + 4 + 4 + 4; // after the registers and the queue count
+        bad[size_at] = 3;
+        assert!(a.load_state(&mut Reader::new(&bad)).is_err());
+        assert!(
+            a.load_state(&mut Reader::new(&bytes[..bytes.len() - 1]))
+                .is_err()
+        );
+        assert!(a.load_state(&mut Reader::new(&bytes)).is_ok());
     }
 
     #[test]
