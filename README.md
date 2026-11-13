@@ -83,10 +83,26 @@ cargo test --release -p rvpod-core --test testfloat -- --nocapture
 ```
 
 Level 1 is about 250 million cases across every operation and rounding
-mode, run in parallel on every core; `TESTFLOAT_LEVEL=2` runs the far
-longer level 2. The test is skipped in debug builds. The generator builds on
-any 64-bit little-endian host with a GCC-compatible `gcc` (on macOS, the
-`gcc` that Xcode's command-line tools provide is clang and works).
+mode, run in parallel on every core. The test is skipped in debug builds. The
+generator builds on any 64-bit little-endian host with a GCC-compatible `gcc`
+(on macOS, the `gcc` that Xcode's command-line tools provide is clang and
+works).
+
+The nightly workflow (`.github/workflows/nightly.yml`) goes further, with
+about 3 billion cases a night. It uses these variables, which work locally
+too (the test file's documentation has the details):
+
+| Variable | Effect |
+| --- | --- |
+| `TESTFLOAT_LEVEL=2` | Level 2 for every operation except the fused multiply-adds. Their level 2 is out of reach (1.8 × 10¹¹ cases for one `f64_mulAdd` mode), so they stay at level 1. |
+| `TESTFLOAT_SEED=N` | Seeds the random operands. The nightly run uses the date. A failure prints its level and seed, so it can be reproduced. |
+| `TESTFLOAT_FMA_SEEDS=K` | Runs the fused multiply-adds with K seeds in a row, for more random cases. |
+| `TESTFLOAT_SHARD=K/N` | Checks every Nth job, starting from the Kth, so N runners can share the work. |
+
+The same workflow also builds the guest from scratch, without CI's cache, and
+boots it. CI's cache key leaves out the emulator, so this catches an emulator
+change that breaks provisioning inside rvpod. It also catches a pinned Alpine
+download disappearing from the mirrors.
 
 ### WebAssembly
 

@@ -1,0 +1,171 @@
+name: Nightly
+
+# The checks too slow for every push:
+#
+# - TestFloat at level 2, with a new seed each night, split across runners.
+# - The guest built from nothing, without CI's cache, then booted. CI's cache
+#   key leaves out the emulator, so this is what notices a change that breaks
+#   provisioning inside rvpod. It also notices when a pinned Alpine download
+#   disappears from the mirrors.
+#
+# A scheduled run goes ahead only if main has changed in the last day, and on
+# Sundays regardless (to catch upstream downloads going away). Run it by hand
+# from the Actions tab to choose the seed. A failed scheduled run opens an
+# issue labelled `nightly`, or comments on the one already open.
+
+on:
+  schedule:
+    - cron: "17 2 * * *" # 02:17 UTC
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: "TestFloat seed (default: today's date, YYYYMMDD)"
+        required: false
+      fma_seeds:
+        description: Seeds for the fused multiply-adds
+        required: false
+        default: "8"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.plan.outputs.run }}
+      seed: ${{ steps.plan.outputs.seed }}
+      fma_seeds: ${{ steps.plan.outputs.fma_seeds }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          SEED: ${{ inputs.seed }}
+          FMA_SEEDS: ${{ inputs.fma_seeds }}
+        run: |
+          seed=${SEED:-$(date -u +%Y%m%d)}
+          fma_seeds=${FMA_SEEDS:-8}
+          for value in "$seed" "$fma_seeds"; do
+            case "$value" in
+              '' | *[!0-9]*) echo "::error::not a number: $value"; exit 1 ;;
+            esac
+          done
+          run=true
+          if [ "$EVENT" = schedule ] && [ "$(date -u +%u)" != 7 ] &&
+            [ -z "$(git log --since='25 hours ago' --format=%H -1)" ]; then
+            run=false
+            echo "main has not changed since yesterday's run: skipping" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          {
+            echo "run=$run"
+            echo "seed=$seed"
+            echo "fma_seeds=$fma_seeds"
+          } >> "$GITHUB_OUTPUT"
+
+  testfloat:
+    name: TestFloat level 2 (shard ${{ matrix.shard }}/4)
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: nightly-testfloat
+          save-if: ${{ matrix.shard == 0 }}
+      - name: Cache TestFloat
+        id: testfloat
+        uses: actions/cache@v4
+        with:
+          path: target/testfloat
+          key: testfloat-${{ runner.os }}-${{ hashFiles('scripts/build-testfloat.sh') }}
+      - name: Build TestFloat
+        if: steps.testfloat.outputs.cache-hit != 'true'
+        run: bash scripts/build-testfloat.sh
+      - name: TestFloat (level 2, seed ${{ needs.plan.outputs.seed }})
+        env:
+          RVPOD_REQUIRE_TESTFLOAT: 1
+          TESTFLOAT_LEVEL: 2
+          TESTFLOAT_SEED: ${{ needs.plan.outputs.seed }}
+          TESTFLOAT_FMA_SEEDS: ${{ needs.plan.outputs.fma_seeds }}
+          TESTFLOAT_SHARD: ${{ matrix.shard }}/4
+        run: cargo test --release -p rvpod-core --test testfloat -- --nocapture
+
+  guest:
+    name: Build the guest from scratch and boot it
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: nightly-guest
+      - name: Install the RISC-V Linux cross-compiler
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q gcc-riscv64-linux-gnu bc flex bison libelf-dev cpio e2fsprogs fakeroot
+      # As a non-root user, as a developer would run it.
+      - name: Build the kernel, initramfs and root disk
+        run: |
+          bash scripts/build-linux.sh
+          bash scripts/build-rootfs.sh
+      - name: Boot from the initramfs and from the Alpine root disk, and drive the agent
+        env:
+          RVPOD_REQUIRE_LINUX: 1
+        run: cargo test --release -p rvpod-machine --test linux_boot -- --nocapture --test-threads 1
+      - name: Keep the provisioning log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: guest-logs
+          path: target/linux/*.log
+          if-no-files-found: ignore
+
+  report:
+    name: Report a failure
+    needs: [plan, testfloat, guest]
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SEED: ${{ needs.plan.outputs.seed }}
+          SHA: ${{ github.sha }}
+        run: |
+          body="The nightly run on ${SHA:0:12} failed (TestFloat seed $SEED): $RUN"
+          gh label create nightly --color B60205 --description "Nightly CI failures" --force
+          issue=$(gh issue list --label nightly --state open --json number --jq '.[0].number')
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" --body "$body"
+          else
+            gh issue create --label nightly --title "Nightly CI is failing" --body "$body"
+          fi
