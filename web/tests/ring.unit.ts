@@ -41,3 +41,32 @@ test("a waitAsync that never times out fails the probe", async () => {
     Atomics.waitAsync = saved;
   }
 });
+
+/** A waitAsync whose `slow`th call settles after 400 ms, past the probe's 250 ms bound. */
+function withOneSlowWait(slow: number): () => void {
+  const saved = Atomics.waitAsync;
+  let calls = 0;
+  Atomics.waitAsync = (() => {
+    const delay = ++calls === slow ? 400 : 10;
+    return { async: true, value: new Promise((resolve) => setTimeout(() => resolve("timed-out"), delay)) };
+  }) as typeof Atomics.waitAsync;
+  return () => {
+    Atomics.waitAsync = saved;
+  };
+}
+
+for (const [name, slow] of [
+  ["among the concurrent waits", 7],
+  ["in the sequential waits", 28],
+] as const) {
+  test(`one slow wait ${name} fails the probe`, async () => {
+    const restore = withOneSlowWait(slow);
+    try {
+      resetProbe();
+      assert.equal(await probeTimedWaits(), false);
+      assert.equal(timedWaitsMode(), "fallback");
+    } finally {
+      restore();
+    }
+  });
+}
