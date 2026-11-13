@@ -130,18 +130,24 @@ jobs:
       # The same key as the `linux` job's, so the guest is built once. This
       # job only restores: if it saved too, a miss here would cache a guest
       # without the root disk under the key `linux` uses.
-      - name: Restore the guest kernel and initramfs
+      - name: Restore the guest kernel, initramfs and root disk
         id: guest
         uses: actions/cache/restore@v4
         with:
           path: target/linux
           key: linux-${{ runner.os }}-${{ hashFiles('scripts/build-linux.sh', 'scripts/build-rootfs.sh', 'guest/**', 'crates/rvpod-agent/**', 'crates/rvpod-agent-protocol/**', '.cargo/config.toml') }}
-      - name: Build the kernel and initramfs (cache miss)
+      - name: Build the kernel, initramfs and root disk (cache miss)
         if: steps.guest.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q gcc-riscv64-linux-gnu bc flex bison libelf-dev cpio e2fsprogs fakeroot
           bash scripts/build-linux.sh
+          bash scripts/build-rootfs.sh
+
+      # The browser boots Alpine from this: the root disk cut into chunks
+      # named by hash, plus a manifest, which the dev server serves.
+      - name: Chunk the root disk
+        run: bash scripts/chunk-rootfs.sh
 
       # wasm-bindgen's CLI must match the crate's pin exactly; build-web.sh
       # installs it if it is missing or the wrong version.
@@ -173,7 +179,7 @@ jobs:
       - name: Install Chromium
         working-directory: web
         run: npx playwright install --with-deps chromium
-      - name: Boot to a shell in Chromium (cross-origin isolated, and not)
+      - name: Boot to a shell in Chromium from the initramfs and from the root disk (cross-origin isolated, and not)
         working-directory: web
         run: npx playwright test
       - name: Upload traces and screenshots

@@ -16,6 +16,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 rvpod-devices.workspace = true
 rvpod-machine.workspace = true
+rvpod-storage.workspace = true
 
 # Only for the browser build. WASI targets are `wasm32` too, so the gate also
 # names the (absent) operating system. Everywhere else the crate is plain Rust.

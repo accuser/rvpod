@@ -16,6 +16,7 @@ path = "src/main.rs"
 rvpod-core.workspace = true
 rvpod-devices.workspace = true
 rvpod-machine.workspace = true
+rvpod-storage.workspace = true
 
 [lints]
 workspace = true

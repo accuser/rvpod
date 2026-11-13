@@ -1,0 +1,18 @@
+[package]
+name = "rvpod-storage"
+description = "Chunked, verified base images with a copy-on-write overlay, for rvpod's virtio-blk disks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+rvpod-devices.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[lints]
+workspace = true

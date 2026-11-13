@@ -1,7 +1,13 @@
 // A small dev server: the page, the bundles, the wasm and the boot assets,
 // with the headers that make the page cross-origin isolated.
 //
-//   node serve.mjs [--port 4173] [--no-isolation] [--assets DIR]
+//   node serve.mjs [--port 4173] [--no-isolation] [--assets DIR] [--disk DIR]
+//
+// `--disk DIR` is the chunked root disk `scripts/chunk-rootfs.sh` makes
+// (`manifest.json` and `chunks/<sha-256>`), served under /disk/. Chunks are
+// named by their hash, so a CDN would let them be cached for ever; this
+// server sends `no-store` for everything instead, so that the tests see
+// every fetch the page makes.
 //
 // `--no-isolation` leaves out Cross-Origin-Opener-Policy and
 // Cross-Origin-Embedder-Policy, so the page cannot use SharedArrayBuffer and
@@ -23,10 +29,21 @@ const TYPES = {
 };
 
 /** Starts the server and resolves with it once it is listening. */
-export function startServer({ port = 4173, isolated = true, assets = join(here, "..", "target", "linux"), host = "127.0.0.1" } = {}) {
+export function startServer({
+  port = 4173,
+  isolated = true,
+  assets = join(here, "..", "target", "linux"),
+  disk = join(here, "..", "target", "web", "rootfs"),
+  host = "127.0.0.1",
+} = {}) {
   const routes = [
     { prefix: "/dist/", root: join(here, "dist") },
-    { prefix: "/assets/", root: resolve(assets), only: ["Image", "initramfs.cpio"] },
+    { prefix: "/assets/", root: resolve(assets), only: (name) => name === "Image" || name === "initramfs.cpio" },
+    {
+      prefix: "/disk/",
+      root: resolve(disk),
+      only: (name) => name === "manifest.json" || /^chunks\/[0-9a-f]{64}$/.test(name),
+    },
   ];
   const server = createServer((request, response) => {
     const headers = { "Cache-Control": "no-store" };
@@ -51,7 +68,7 @@ export function startServer({ port = 4173, isolated = true, assets = join(here, 
         }
         const target = join(root, name);
         // Stay inside the root, and serve only the listed assets from it.
-        if (target.startsWith(root + sep) && (!only || only.includes(name))) file = target;
+        if (target.startsWith(root + sep) && (!only || only(name.split(sep).join("/")))) file = target;
       }
     }
     let size;
@@ -85,7 +102,12 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   };
   const isolated = !args.includes("--no-isolation");
   const port = Number(option("--port") ?? 4173);
-  const server = await startServer({ port, isolated, assets: option("--assets") });
+  const server = await startServer({
+    port,
+    isolated,
+    assets: option("--assets"),
+    disk: option("--disk"),
+  });
   console.log(
     `rvpod: http://127.0.0.1:${port}/ (${isolated ? "cross-origin isolated" : "NOT cross-origin isolated"})`,
   );

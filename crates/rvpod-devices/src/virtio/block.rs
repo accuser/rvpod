@@ -46,10 +46,33 @@ const ID_LEN: usize = 20;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiskError;
 
+/// Whether a disk can serve a byte range now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ready {
+    /// Everything the range needs is at hand.
+    Ready,
+    /// Some of it is still on its way (fetched over a network, say). The
+    /// disk has noted what it needs; the host supplies it and then kicks
+    /// the queue, and the request is tried again.
+    Pending,
+}
+
 /// Backing storage for a virtio-blk device.
 pub trait Disk {
     /// The disk's size in bytes. Only whole sectors are visible.
     fn size(&self) -> u64;
+    /// Whether `len` bytes at `offset` can be read (`write` false) or
+    /// overwritten (`write` true) without waiting. The device asks before
+    /// every read and write, and leaves the request queued while the answer
+    /// is [`Ready::Pending`], so [`Disk::read`] and [`Disk::write`] stay
+    /// synchronous even when the data arrives asynchronously. A disk that
+    /// is always at hand never needs to override this.
+    ///
+    /// # Errors
+    /// [`DiskError`] if the range cannot be served at all.
+    fn ensure(&mut self, _offset: u64, _len: u64, _write: bool) -> Result<Ready, DiskError> {
+        Ok(Ready::Ready)
+    }
     /// Reads `buf.len()` bytes at byte `offset`.
     ///
     /// # Errors
@@ -133,6 +156,31 @@ impl Block {
         (end <= self.capacity() * SECTOR).then_some(offset)
     }
 
+    /// What the request in `chain` would touch: its type, byte offset and
+    /// length, or `None` if it touches no data or cannot be valid (those
+    /// are answered, with a status, by [`Block::process`]).
+    fn span(&self, chain: &mut Chain<'_>) -> Result<Option<(bool, u64, u64)>, BadQueue> {
+        let header = chain.read_prefix(16)?;
+        if header.len() < 16 || chain.writable_len() == 0 {
+            return Ok(None);
+        }
+        let kind = u32::from_le_bytes(header[0..4].try_into().unwrap_or_default());
+        let sector = u64::from_le_bytes(header[8..16].try_into().unwrap_or_default());
+        let (write, len) = match kind {
+            T_IN => (false, chain.writable_len() - 1),
+            T_OUT if !self.read_only => (true, chain.readable_len() - 16),
+            _ => return Ok(None),
+        };
+        if len > MAX_CHAIN_BYTES {
+            return Err(BadQueue);
+        }
+        // A range outside the disk is an I/O error, not something to wait for.
+        Ok(self
+            .range(sector, len as usize)
+            .filter(|_| len.is_multiple_of(SECTOR))
+            .map(|offset| (write, offset, len)))
+    }
+
     /// Carries out one request; `request` is the readable part after the
     /// header, `response` the writable part before the status byte.
     fn execute(&mut self, kind: u32, sector: u64, request: &[u8], response: &mut [u8]) -> u8 {
@@ -190,6 +238,15 @@ impl VirtioDevice for Block {
             *byte = config.get(offset as usize + i).copied().unwrap_or(0);
         }
         u64::from_le_bytes(value)
+    }
+
+    /// A read or write waits until the disk has everything it touches.
+    fn can_process(&mut self, _queue: usize, chain: &mut Chain<'_>) -> Result<bool, BadQueue> {
+        let Some((write, offset, len)) = self.span(chain)? else {
+            return Ok(true);
+        };
+        // A disk that fails here fails the request itself, with a status.
+        Ok(self.disk.ensure(offset, len, write) != Ok(Ready::Pending))
     }
 
     fn process(&mut self, _queue: usize, chain: &mut Chain<'_>) -> Result<u32, BadQueue> {
@@ -332,5 +389,92 @@ mod tests {
         mmio.write(0x050, 0, &mut ram);
         assert_eq!(&ram.0[0x5000..0x500f], b"rvpod-test-disk");
         assert_eq!(ram.0[0x7000], S_OK);
+    }
+
+    /// A disk that is not ready until the test says so, and notes what it
+    /// was asked for.
+    struct Slow {
+        inner: MemoryDisk,
+        arrived: alloc::sync::Arc<core::sync::atomic::AtomicBool>,
+        asked: alloc::sync::Arc<core::sync::atomic::AtomicU32>,
+    }
+
+    impl Disk for Slow {
+        fn size(&self) -> u64 {
+            self.inner.size()
+        }
+        fn ensure(&mut self, _offset: u64, _len: u64, _write: bool) -> Result<Ready, DiskError> {
+            use core::sync::atomic::Ordering::SeqCst;
+            self.asked.fetch_add(1, SeqCst);
+            Ok(if self.arrived.load(SeqCst) {
+                Ready::Ready
+            } else {
+                Ready::Pending
+            })
+        }
+        fn read(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), DiskError> {
+            self.inner.read(offset, buf)
+        }
+        fn write(&mut self, offset: u64, data: &[u8]) -> Result<(), DiskError> {
+            self.inner.write(offset, data)
+        }
+    }
+
+    #[test]
+    fn a_request_waits_in_the_queue_until_its_disk_is_ready() {
+        use core::sync::atomic::Ordering::SeqCst;
+        let arrived = alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let asked = alloc::sync::Arc::new(core::sync::atomic::AtomicU32::new(0));
+        let mut data = vec![0u8; 8 * SECTOR as usize];
+        data[3 * 512..4 * 512].fill(0x5a);
+        let block = Block::new(
+            Box::new(Slow {
+                inner: MemoryDisk(data),
+                arrived: arrived.clone(),
+                asked: asked.clone(),
+            }),
+            false,
+            "slow",
+        );
+        let mut mmio = Mmio::new(Box::new(block));
+        let mut ram = Ram(vec![0; 0x10000]);
+        bring_up(
+            &mut mmio,
+            &mut ram,
+            F_VERSION_1 | F_SIZE_MAX | F_SEG_MAX | F_FLUSH,
+        );
+
+        // A read of sector 3, then a flush behind it.
+        header(&mut ram, T_IN, 3);
+        put_desc(&mut ram, 0, 0x4000, 16, F_NEXT, 1);
+        put_desc(&mut ram, 1, 0x5000, 512, F_WRITE | F_NEXT, 2);
+        put_desc(&mut ram, 2, 0x7000, 1, F_WRITE, 0);
+        ram.0[0x7000] = 0xff;
+        offer(&mut ram, 0);
+        mmio.write(0x050, 0, &mut ram);
+
+        // Nothing completed: no status, no data, no used entry, no interrupt.
+        assert_eq!(ram.0[0x7000], 0xff);
+        assert!(ram.0[0x5000..0x5200].iter().all(|&b| b == 0));
+        assert_eq!(ram.0[0x3002..0x3004], [0, 0], "used index moved");
+        assert!(!mmio.interrupt());
+        assert_eq!(asked.load(SeqCst), 1);
+
+        // Another notification while it is still pending changes nothing.
+        mmio.write(0x050, 0, &mut ram);
+        assert_eq!(ram.0[0x7000], 0xff);
+        assert!(!mmio.interrupt());
+
+        // The data arrives and the host kicks the queue: now it completes.
+        arrived.store(true, SeqCst);
+        mmio.kick(0, &mut ram);
+        assert_eq!(ram.0[0x7000], S_OK);
+        assert!(ram.0[0x5000..0x5200].iter().all(|&b| b == 0x5a));
+        assert_eq!(used(&ram, 0), (1, 0, 513));
+        assert!(mmio.interrupt());
+
+        // It completes once only.
+        mmio.kick(0, &mut ram);
+        assert_eq!(ram.0[0x3002..0x3004], [1, 0]);
     }
 }

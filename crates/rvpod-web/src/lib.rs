@@ -16,8 +16,9 @@
 //! `wasm32-unknown-unknown`: WASI targets are `wasm32` too, so the gate also
 //! requires there to be no operating system.
 
-use rvpod_devices::virtio::{Entropy, Rng};
+use rvpod_devices::virtio::{Block, Entropy, Rng};
 use rvpod_machine::{LinuxImage, Machine, Outcome, Reset, TIMEBASE_HZ};
+use rvpod_storage::{ChunkedDisk, DiskStats, Shared};
 
 /// How a slice of the machine ended, as a small code the worker can switch on.
 ///
@@ -70,6 +71,9 @@ pub struct Vm {
     machine: Machine,
     wait_ticks: u64,
     error: String,
+    /// The root disk's virtio slot, and the handle the host keeps on the
+    /// disk the machine owns.
+    disk: Option<(usize, Shared<ChunkedDisk>)>,
 }
 
 impl core::fmt::Debug for Vm {
@@ -101,7 +105,111 @@ impl Vm {
             machine,
             wait_ticks: 0,
             error: String::new(),
+            disk: None,
         })
+    }
+
+    /// Attaches `disk` as the guest's next virtio-blk disk (`/dev/vda` if
+    /// it is the first). Do this before [`Vm::boot`], which lists devices
+    /// in the device tree.
+    ///
+    /// # Errors
+    /// Returns a message if there is no free virtio slot or a disk is
+    /// already attached.
+    pub fn attach_disk(&mut self, disk: ChunkedDisk) -> Result<(), String> {
+        if self.disk.is_some() {
+            return Err("a disk is already attached".into());
+        }
+        let shared = Shared::new(disk);
+        let slot = self
+            .machine
+            .add_virtio(Box::new(Block::new(
+                Box::new(shared.clone()),
+                false,
+                "rvpod-root",
+            )))
+            .map_err(|e| e.to_string())?;
+        self.disk = Some((slot, shared));
+        Ok(())
+    }
+
+    /// The chunks of the disk's base image the host should fetch now. A
+    /// guest request waits, queued, until they have been supplied.
+    pub fn take_wanted_chunks(&mut self) -> Vec<usize> {
+        self.disk
+            .as_ref()
+            .map_or_else(Vec::new, |(_, disk)| disk.lock().take_wanted())
+    }
+
+    /// Hands over a fetched chunk. Its SHA-256 is checked against the
+    /// manifest before anything uses or caches it; then the guest's
+    /// waiting requests are tried again.
+    ///
+    /// # Errors
+    /// Returns a message if the chunk is wrong or cannot be cached.
+    pub fn supply_chunk(&mut self, index: usize, bytes: &[u8]) -> Result<(), String> {
+        let Some((slot, disk)) = &self.disk else {
+            return Err("no disk is attached".into());
+        };
+        disk.lock()
+            .supply(index, bytes)
+            .map_err(|e| e.to_string())?;
+        self.machine.kick_virtio(*slot, 0);
+        Ok(())
+    }
+
+    /// Releases a chunk the host could not fetch, so a later read asks again.
+    pub fn give_up_chunk(&mut self, index: usize) {
+        if let Some((_, disk)) = &self.disk {
+            disk.lock().give_up(index);
+        }
+    }
+
+    /// The name chunk `index` is served under (its SHA-256 in hex).
+    #[must_use]
+    pub fn chunk_name(&self, index: usize) -> Option<String> {
+        let (_, disk) = self.disk.as_ref()?;
+        disk.lock().chunk_name(index)
+    }
+
+    /// Makes everything durable now: the guest's writes so far, and the
+    /// fetched chunks. A best effort for a page that is being hidden; the
+    /// guest's own flushes are what its data's safety rests on.
+    ///
+    /// # Errors
+    /// Returns a message if the storage fails.
+    pub fn flush_disk(&mut self) -> Result<(), String> {
+        match &self.disk {
+            Some((_, disk)) => disk.lock().persist().map_err(|e| e.to_string()),
+            None => Ok(()),
+        }
+    }
+
+    /// Makes the fetched chunks durable. (The guest's own flushes make its
+    /// writes durable.)
+    ///
+    /// # Errors
+    /// Returns a message if the storage fails.
+    pub fn persist_disk(&mut self) -> Result<(), String> {
+        match &self.disk {
+            Some((_, disk)) => disk.lock().persist_cache().map_err(|e| e.to_string()),
+            None => Ok(()),
+        }
+    }
+
+    /// Counters for the page, if a disk is attached.
+    #[must_use]
+    pub fn disk_stats(&self) -> Option<(DiskStats, usize)> {
+        let (_, disk) = self.disk.as_ref()?;
+        let disk = disk.lock();
+        Some((disk.stats(), disk.outstanding()))
+    }
+
+    /// The last storage failure the guest could only see as an I/O error.
+    #[must_use]
+    pub fn disk_error(&self) -> Option<String> {
+        let (_, disk) = self.disk.as_ref()?;
+        disk.lock().last_error().map(str::to_owned)
     }
 
     /// Loads the kernel (and initramfs, if any) and points the hart at it.
@@ -215,6 +323,43 @@ mod tests {
         );
         assert_eq!(vm.classify(Outcome::Exited { code: 0 }), Status::Error);
         assert!(vm.error().contains("pc 0x"));
+    }
+
+    /// A disk over in-memory files: 8 chunks of 16 KiB, two of them data.
+    fn test_disk() -> ChunkedDisk {
+        use rvpod_storage::{DiskFiles, MemoryStore, chunk_image};
+        let mut image = vec![0u8; 8 * 16 * 1024];
+        image[..16 * 1024].fill(1);
+        image[3 * 16 * 1024..4 * 16 * 1024].fill(2);
+        let made = chunk_image(&image[..], image.len() as u64, 16, |_, _| Ok(())).unwrap();
+        let files = DiskFiles {
+            cache_data: Box::new(MemoryStore::new()),
+            cache_map: Box::new(MemoryStore::new()),
+            overlay_data: Box::new(MemoryStore::new()),
+            overlay_map: Box::new(MemoryStore::new()),
+        };
+        ChunkedDisk::open(made.manifest, files).unwrap().0
+    }
+
+    #[test]
+    fn a_disk_is_attached_once_and_reports_its_counters() {
+        let mut vm = Vm::new(1, None).unwrap();
+        assert!(vm.disk_stats().is_none());
+        assert!(vm.take_wanted_chunks().is_empty());
+        vm.attach_disk(test_disk()).unwrap();
+        assert!(vm.attach_disk(test_disk()).is_err(), "only one root disk");
+        let (stats, outstanding) = vm.disk_stats().unwrap();
+        assert_eq!(
+            (stats.chunks_total, stats.chunks_fetched, outstanding),
+            (2, 0, 0)
+        );
+        assert!(vm.chunk_name(0).is_some());
+        assert!(vm.chunk_name(1).is_none(), "a zero chunk has no file");
+        // A chunk nobody asked for, or with the wrong bytes, is refused.
+        assert!(vm.supply_chunk(0, &[0; 16 * 1024]).is_err());
+        assert!(vm.supply_chunk(1, &[]).is_err());
+        assert!(vm.disk_error().is_none());
+        vm.flush_disk().unwrap();
     }
 
     #[test]

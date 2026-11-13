@@ -1,19 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 
-import type { Terminal } from "@xterm/xterm";
-
-/** The text of the terminal's buffer, one string per line. */
-async function screenLines(page: Page): Promise<string[]> {
-  return page.evaluate(() => {
-    const term = (window as unknown as { rvpodDemo: { term: Terminal } }).rvpodDemo.term;
-    const buffer = term.buffer.active;
-    const lines: string[] = [];
-    for (let row = 0; row < buffer.length; row++) {
-      lines.push(buffer.getLine(row)?.translateToString(true) ?? "");
-    }
-    return lines;
-  });
-}
+import { screenLines } from "./helpers.ts";
 
 /** Boots to the prompt, types `uname -m` and checks the answer and the page's status. */
 async function bootAndRunUname(
@@ -30,7 +17,7 @@ async function bootAndRunUname(
   page.on("pageerror", (error) => pageErrors.push(String(error)));
 
   const loaded = Date.now();
-  await page.goto(url ?? "/");
+  await page.goto(url ?? "/?boot=initramfs");
   expect(await page.evaluate(() => crossOriginIsolated)).toBe(isolated);
 
   // The init script's prompt is `rvpod# `.
@@ -115,14 +102,14 @@ async function bootAndRunUname(
 }
 
 test("boots the initramfs to a busybox shell and runs uname -m", async ({ page, baseURL }, info) => {
-  await bootAndRunUname(page, baseURL, info.project.name, info.project.name === "chromium-isolated");
+  await bootAndRunUname(page, `${baseURL}/?boot=initramfs`, info.project.name, info.project.name === "chromium-isolated");
 });
 
 // Firefox has no Atomics.waitAsync: the worker then sleeps with setTimeout and
 // the page wakes it with a message. Chromium can exercise that path too.
 test("boots and takes input without Atomics.waitAsync", async ({ page, baseURL }, info) => {
   test.skip(info.project.name !== "chromium-isolated", "needs the rings");
-  await bootAndRunUname(page, `${baseURL}/?waitasync=off`, "no waitAsync", true);
+  await bootAndRunUname(page, `${baseURL}/?waitasync=off&boot=initramfs`, "no waitAsync", true);
 });
 
 // A panic in the machine is a wasm trap. The page must say so and stop,
@@ -130,7 +117,7 @@ test("boots and takes input without Atomics.waitAsync", async ({ page, baseURL }
 test("reports a crashed machine instead of hanging", async ({ page, baseURL }, info) => {
   const pageErrors: string[] = [];
   page.on("pageerror", (error) => pageErrors.push(String(error)));
-  await page.goto(`${baseURL}/?crash=1`);
+  await page.goto(`${baseURL}/?crash=1&boot=initramfs`);
   await expect(page.locator("body")).toHaveAttribute("data-state", "error", { timeout: 60_000 });
   await expect
     .poll(async () => (await screenLines(page)).join("\n"), { timeout: 5_000 })
