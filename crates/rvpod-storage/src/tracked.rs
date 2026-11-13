@@ -248,6 +248,36 @@ impl Tracked {
         Ok(Start::Resumed)
     }
 
+    /// Forgets every unit and empties both files, leaving a valid, empty
+    /// map for the same image. Used to replace the overlay wholesale (a
+    /// snapshot restore). Truncating the data first means a crash part-way
+    /// leaves a map that refers to data that is gone, which the next open
+    /// finds damaged and starts afresh from.
+    ///
+    /// # Errors
+    /// [`StoreError`] if the host fails.
+    pub fn reset(&mut self) -> Result<(), StoreError> {
+        self.slot_of.fill(ABSENT);
+        self.slots.clear();
+        self.persisted = 0;
+        self.data_dirty = false;
+        self.data.truncate(0)?;
+        self.data.flush()?;
+        self.map.truncate(0)?;
+        let header = self.header();
+        self.map.write(0, &header)?;
+        self.map.flush()
+    }
+
+    /// The units that hold data, in ascending order.
+    pub fn present(&self) -> impl Iterator<Item = u64> + '_ {
+        self.slot_of
+            .iter()
+            .enumerate()
+            .filter(|&(_, &slot)| slot != ABSENT)
+            .map(|(unit, _)| unit as u64)
+    }
+
     /// The size of a unit in bytes.
     #[must_use]
     pub fn unit(&self) -> u64 {

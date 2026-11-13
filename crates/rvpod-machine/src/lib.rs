@@ -19,6 +19,13 @@
 //! kernel is started with [`Machine::boot_linux`], which builds the device
 //! tree and serves the SBI from Rust instead of running M-mode firmware.
 //!
+//! # Snapshots
+//!
+//! [`Machine::save_state`] and [`Machine::restore_state`] save and restore
+//! everything the guest can observe except RAM and the host's backends; the
+//! `rvpod-snapshot` crate puts them, RAM and the disks in a file. The
+//! documentation at the top of `src/state.rs` lists what is and is not saved.
+//!
 //! # Time
 //!
 //! `mtime` advances by one tick per step, so time is deterministic: the
@@ -39,6 +46,7 @@ mod bus;
 pub mod elf;
 pub mod fdt;
 mod linux;
+mod state;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -52,6 +60,7 @@ use rvpod_core::{Event, Hart, Privilege, Stop, Trap, irq};
 use rvpod_devices::virtio::console::{self, Console};
 use rvpod_devices::virtio::{Mmio, VirtioDevice};
 pub use rvpod_sbi::Reset;
+pub use state::{MachineState, RestoreError, SaveError};
 
 use crate::bus::SystemBus;
 use crate::elf::{Elf, ElfError};

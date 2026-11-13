@@ -18,12 +18,13 @@
 //!
 //! # Requests
 //!
-//! Version 0 serves one request at a time:
+//! Version 1 serves one request at a time:
 //!
 //! | Request | Response |
 //! | --- | --- |
 //! | [`Request::Ping`] | [`Response::Pong`] with the agent's version |
 //! | [`Request::Run`] a command | [`Response::Exited`] with its status and output |
+//! | [`Request::Reseed`] fresh random bytes | [`Response::Reseeded`] saying how they were used |
 //! | [`Request::Shutdown`] | [`Response::ShuttingDown`], then the guest powers off |
 //!
 //! Any request the agent cannot carry out gets [`Response::Error`]. Request
@@ -38,7 +39,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 /// The protocol version this crate speaks.
-pub const VERSION: u32 = 0;
+pub const VERSION: u32 = 1;
 
 /// Marks the start of every frame.
 pub const MAGIC: [u8; 4] = *b"RVPA";
@@ -51,6 +52,14 @@ pub const MAX_PAYLOAD: u32 = 16 << 20;
 /// the agent returns; the rest is read and discarded, and the response says
 /// so ([`Response::Exited::truncated`]).
 pub const OUTPUT_LIMIT: usize = 1 << 20;
+
+/// The fewest bytes a [`Request::Reseed`] may carry: 256 bits, the strength
+/// the kernel wants before it treats its generator as seeded.
+pub const RESEED_MIN: usize = 32;
+
+/// The most bytes a [`Request::Reseed`] may carry (the kernel's pool is 4096
+/// bits, so more could not be credited anyway).
+pub const RESEED_MAX: usize = 512;
 
 // An Exited response (two capped streams plus fields) always fits a frame.
 const _: () = assert!(2 * OUTPUT_LIMIT + 64 <= MAX_PAYLOAD as usize);
@@ -72,6 +81,18 @@ pub enum Request {
         argv: Vec<String>,
         timeout_ms: u32,
     },
+    /// Mixes `entropy`, fresh bytes from the host's random-number generator
+    /// ([`RESEED_MIN`] to [`RESEED_MAX`] of them), into the guest kernel's
+    /// generator and makes it reseed now.
+    ///
+    /// A host sends this straight after restoring a snapshot, before it
+    /// sends anything else: every guest restored from one snapshot starts
+    /// with the same kernel random state, and this is what makes them
+    /// differ. The agent credits the bytes as entropy and forces a reseed
+    /// where the kernel allows it (`RNDADDENTROPY`, `RNDRESEEDCRNG`), and
+    /// otherwise writes them to `/dev/urandom`, which mixes them in without
+    /// credit; [`Response::Reseeded`] says which happened.
+    Reseed { id: u32, entropy: Vec<u8> },
     /// Syncs the disks and powers the guest off.
     Shutdown { id: u32 },
 }
@@ -100,6 +121,16 @@ pub enum Response {
         /// The command ran past its timeout and was killed.
         timed_out: bool,
     },
+    /// The entropy of a [`Request::Reseed`] is in the kernel's pool.
+    Reseeded {
+        id: u32,
+        /// The kernel credited the bytes as entropy (`RNDADDENTROPY`),
+        /// rather than only mixing them in by a write to `/dev/urandom`.
+        credited: bool,
+        /// The kernel's generator was made to reseed from the pool now
+        /// (`RNDRESEEDCRNG`) instead of at its next scheduled time.
+        reseeded: bool,
+    },
     ShuttingDown {
         id: u32,
     },
@@ -114,10 +145,12 @@ pub enum Response {
 const PING: u8 = 1;
 const RUN: u8 = 2;
 const SHUTDOWN: u8 = 3;
+const RESEED: u8 = 4;
 const READY: u8 = 0x80;
 const PONG: u8 = 0x81;
 const EXITED: u8 = 0x82;
 const SHUTTING_DOWN: u8 = 0x83;
+const RESEEDED: u8 = 0x84;
 const ERROR: u8 = 0xff;
 
 /// Why a payload could not be decoded.
@@ -218,7 +251,10 @@ impl Request {
     #[must_use]
     pub const fn id(&self) -> u32 {
         match self {
-            Self::Ping { id } | Self::Run { id, .. } | Self::Shutdown { id } => *id,
+            Self::Ping { id }
+            | Self::Run { id, .. }
+            | Self::Reseed { id, .. }
+            | Self::Shutdown { id } => *id,
         }
     }
 
@@ -238,6 +274,11 @@ impl Request {
                 for arg in argv {
                     w.bytes(arg.as_bytes());
                 }
+                w.0
+            }
+            Self::Reseed { id, entropy } => {
+                let mut w = Writer::new(RESEED, *id);
+                w.bytes(entropy);
                 w.0
             }
             Self::Shutdown { id } => Writer::new(SHUTDOWN, *id).0,
@@ -267,6 +308,10 @@ impl Request {
                     timeout_ms,
                 }
             }
+            RESEED => Self::Reseed {
+                id,
+                entropy: r.bytes()?,
+            },
             SHUTDOWN => Self::Shutdown { id },
             other => return Err(DecodeError::UnknownType(other)),
         };
@@ -283,6 +328,7 @@ impl Response {
             Self::Ready { .. } => NO_ID,
             Self::Pong { id, .. }
             | Self::Exited { id, .. }
+            | Self::Reseeded { id, .. }
             | Self::ShuttingDown { id }
             | Self::Error { id, .. } => *id,
         }
@@ -316,6 +362,16 @@ impl Response {
                 w.bool(*timed_out);
                 w.bytes(stdout);
                 w.bytes(stderr);
+                w.0
+            }
+            Self::Reseeded {
+                id,
+                credited,
+                reseeded,
+            } => {
+                let mut w = Writer::new(RESEEDED, *id);
+                w.bool(*credited);
+                w.bool(*reseeded);
                 w.0
             }
             Self::ShuttingDown { id } => Writer::new(SHUTTING_DOWN, *id).0,
@@ -354,6 +410,11 @@ impl Response {
                     timed_out,
                 }
             }
+            RESEEDED => Self::Reseeded {
+                id,
+                credited: r.bool()?,
+                reseeded: r.bool()?,
+            },
             SHUTTING_DOWN => Self::ShuttingDown { id },
             ERROR => Self::Error {
                 id,
@@ -446,6 +507,10 @@ mod tests {
                 argv: vec!["uname".to_string(), "-m".to_string()],
                 timeout_ms: 5000,
             },
+            Request::Reseed {
+                id: 4,
+                entropy: vec![7; 64],
+            },
             Request::Shutdown { id: 3 },
         ] {
             assert_eq!(Request::decode(&request.encode()), Ok(request));
@@ -456,7 +521,10 @@ mod tests {
     fn responses_round_trip() {
         for response in [
             Response::Ready { version: VERSION },
-            Response::Pong { id: 1, version: 0 },
+            Response::Pong {
+                id: 1,
+                version: VERSION,
+            },
             Response::Exited {
                 id: 2,
                 status: -1,
@@ -464,6 +532,11 @@ mod tests {
                 stderr: vec![],
                 truncated: true,
                 timed_out: false,
+            },
+            Response::Reseeded {
+                id: 5,
+                credited: true,
+                reseeded: false,
             },
             Response::ShuttingDown { id: 3 },
             Response::Error {

@@ -7,6 +7,7 @@
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use rvpod_state::{Reader, StateError, Writer};
 
 /// Size of the UART's MMIO region.
 pub const SIZE: u64 = 0x100;
@@ -51,6 +52,43 @@ pub struct Uart16550 {
 }
 
 impl Uart16550 {
+    /// Writes the registers, the receive FIFO and the bytes the guest has
+    /// transmitted that the host has not yet taken.
+    pub fn save_state(&self, w: &mut Writer) {
+        for v in [self.ier, self.lcr, self.mcr, self.scr, self.dll, self.dlm] {
+            w.u8(v);
+        }
+        w.bool(self.fifo_enabled);
+        w.bool(self.thre_pending);
+        let rx: Vec<u8> = self.rx.iter().copied().collect();
+        w.bytes(&rx);
+        w.bytes(&self.output);
+    }
+
+    /// Reads what [`Uart16550::save_state`] wrote.
+    ///
+    /// # Errors
+    /// [`StateError`] if the input is short or malformed.
+    pub fn load_state(r: &mut Reader<'_>) -> Result<Self, StateError> {
+        let (ier, lcr, mcr, scr, dll, dlm) = (r.u8()?, r.u8()?, r.u8()?, r.u8()?, r.u8()?, r.u8()?);
+        let fifo_enabled = r.bool()?;
+        let thre_pending = r.bool()?;
+        let rx = r.bytes()?.iter().copied().collect();
+        let output = r.bytes()?.to_vec();
+        Ok(Self {
+            rx,
+            output,
+            ier,
+            lcr,
+            mcr,
+            scr,
+            dll,
+            dlm,
+            fifo_enabled,
+            thre_pending,
+        })
+    }
+
     /// Queues bytes for the guest to receive.
     pub fn push(&mut self, bytes: &[u8]) {
         self.rx.extend(bytes);
@@ -153,6 +191,23 @@ mod tests {
         assert_eq!(uart.read(RBR_THR_DLL), b'h');
         assert_eq!(uart.read(RBR_THR_DLL), b'i');
         assert_eq!(uart.read(LSR) & LSR_DR, 0);
+    }
+
+    #[test]
+    fn state_round_trips_with_fifos_and_unread_output() {
+        let mut uart = Uart16550::default();
+        uart.write(IIR_FCR, 1);
+        uart.write(IER_DLM, IER_RDA | IER_THRE);
+        uart.write(LCR, 0x03);
+        uart.write(SCR, 0x5a);
+        uart.write(RBR_THR_DLL, b'q');
+        uart.push(b"pending");
+        let mut w = Writer::new();
+        uart.save_state(&mut w);
+        let mut loaded = Uart16550::load_state(&mut Reader::new(w.as_bytes())).unwrap();
+        assert_eq!(loaded, uart);
+        assert_eq!(loaded.read(RBR_THR_DLL), b'p');
+        assert!(Uart16550::load_state(&mut Reader::new(&w.as_bytes()[..9])).is_err());
     }
 
     #[test]

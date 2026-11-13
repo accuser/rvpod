@@ -16,6 +16,8 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::any::Any;
 
+use rvpod_state::{Reader, StateError, Writer};
+
 use super::{BadQueue, Chain, VirtioDevice};
 
 /// The queue that carries bytes to the guest.
@@ -99,6 +101,24 @@ impl VirtioDevice for Console {
         self.output.clear();
     }
 
+    fn save_state(&self, w: &mut Writer) {
+        let input: Vec<u8> = self.input.iter().copied().collect();
+        w.bytes(&input);
+        w.bytes(&self.output);
+    }
+
+    fn load_state(&mut self, r: &mut Reader<'_>) -> Result<(), StateError> {
+        let input: VecDeque<u8> = r.bytes()?.iter().copied().collect();
+        let output = r.bytes()?.to_vec();
+        r.finish()?;
+        if input.len() > BUFFER_LIMIT || output.len() > BUFFER_LIMIT {
+            return Err(StateError::Invalid("a console buffer over its limit"));
+        }
+        self.input = input;
+        self.output = output;
+        Ok(())
+    }
+
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
@@ -143,6 +163,25 @@ mod tests {
         let slot = a + 4 + 2 * usize::from(n % QSIZE);
         ram.0[slot..slot + 2].copy_from_slice(&n.to_le_bytes());
         ram.0[a + 2..a + 4].copy_from_slice(&(n + 1).to_le_bytes());
+    }
+
+    #[test]
+    fn state_round_trips_and_an_overfull_buffer_is_refused() {
+        let mut a = Console::default();
+        a.push_input(b"to the guest");
+        a.output.extend_from_slice(b"from the guest");
+        let mut w = Writer::new();
+        a.save_state(&mut w);
+        let mut b = Console::default();
+        b.load_state(&mut Reader::new(w.as_bytes())).unwrap();
+        assert_eq!(b.input, a.input);
+        assert_eq!(b.take_output(), b"from the guest");
+
+        let mut huge = Writer::new();
+        huge.bytes(&vec![0; BUFFER_LIMIT + 1]);
+        huge.bytes(b"");
+        assert!(b.load_state(&mut Reader::new(huge.as_bytes())).is_err());
+        assert_eq!(b.input, a.input, "a refused state changes nothing");
     }
 
     #[test]

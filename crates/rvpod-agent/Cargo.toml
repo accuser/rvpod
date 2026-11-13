@@ -11,5 +11,9 @@ publish.workspace = true
 [dependencies]
 rvpod-agent-protocol.workspace = true
 
+# The ioctls that reseed the kernel's random-number generator.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [lints]
 workspace = true

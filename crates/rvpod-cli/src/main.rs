@@ -4,6 +4,10 @@
 //! rvpod run <elf> [--trace] [--halt-on-ebreak] [--max-steps N] [--ram-mib N]
 //! rvpod linux <Image> [--initrd FILE] [--disk FILE[,ro]]... [--append CMDLINE]
 //!                     [--exit-on TEXT] [--max-steps N] [--ram-mib N]
+//! rvpod linux [<Image>] --restore FILE [--disk FILE[,ro]]... [--chunked DIR[,ro]]...
+//! rvpod snapshot <Image> --out FILE [--initrd FILE] [--disk FILE[,ro]]... [--chunked DIR[,ro]]...
+//!                        [--append CMDLINE] [--ram-mib N] [--no-sync] [--zstd-level N]
+//! rvpod snapshot-info <file>
 //! rvpod chunk-image <image> <out-dir> [--chunk-kib N]
 //! ```
 //!
@@ -24,28 +28,54 @@
 //! stops as soon as the console prints the given text, for automated boot
 //! tests and image builds; if the guest powers off first, the exit status
 //! is 6.
+//!
+//! `snapshot` boots the guest until its agent reports ready, has it `sync`,
+//! and writes the whole machine, with the blocks it wrote to its disks, to
+//! `--out` (see `rvpod-snapshot`). Disks go through a copy-on-write layer, so
+//! the image files are never written. `linux --restore` resumes from one,
+//! with the same disks attached in the same order: the guest carries on
+//! where it was (press Enter for a prompt), and its disk changes are
+//! discarded on exit. If the snapshot is from another build of the emulator
+//! and a kernel `Image` was given, it boots from scratch instead.
+//! `snapshot-info` prints a snapshot's headers.
 
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::process::ExitCode;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rvpod_cli::host::{FileDisk, OsEntropy};
+use rvpod_cli::snapshot::{self, Build, DiskSource, DiskSpec, HostDisk, RestoreFailure, serve_all};
 use rvpod_core::Stop;
-use rvpod_devices::virtio::{Block, Disk, DiskError, Entropy, Rng};
+use rvpod_devices::virtio::{Block, Rng};
 use rvpod_machine::{LinuxImage, Machine, Outcome};
+use rvpod_snapshot::Snapshot;
 use rvpod_storage::{DEFAULT_CHUNK_KIB, chunk_image, manifest::to_hex};
 
 const USAGE: &str = "usage:
   rvpod run <elf> [--trace] [--halt-on-ebreak] [--max-steps N] [--ram-mib N]
   rvpod linux <Image> [--initrd FILE] [--disk FILE[,ro]]... [--append CMDLINE] [--exit-on TEXT]
               [--max-steps N] [--ram-mib N]
+  rvpod linux [<Image>] --restore FILE [--disk FILE[,ro]]... [--chunked DIR[,ro]]... [--exit-on TEXT]
+  rvpod snapshot <Image> --out FILE [--initrd FILE] [--disk FILE[,ro]]... [--chunked DIR[,ro]]...
+              [--append CMDLINE] [--ram-mib N] [--no-sync] [--zstd-level N] [--max-steps N]
+  rvpod snapshot-info <file>
   rvpod chunk-image <image> <out-dir> [--chunk-kib N]";
 
 const DEFAULT_CMDLINE: &str = "console=ttyS0 earlycon=sbi";
 /// Steps between console flushes and input polls in `linux` mode.
 const LINUX_SLICE: u64 = 200_000;
+/// The RAM a snapshot is built with unless told otherwise: what the browser
+/// gives the guest.
+const SNAPSHOT_RAM_MIB: usize = 256;
+/// The zstd level a snapshot is compressed at unless told otherwise. A
+/// snapshot is built once and downloaded many times, so it is worth the
+/// time (a few seconds for Alpine's boot).
+const DEFAULT_ZSTD_LEVEL: i32 = 19;
+/// How long, in wall-clock time, a guest may take to become ready.
+const BUILD_WALL: Duration = Duration::from_mins(10);
 
 #[derive(Default)]
 struct Args {
@@ -54,17 +84,23 @@ struct Args {
     trace: bool,
     halt_on_ebreak: bool,
     initrd: Option<String>,
-    /// Disk image paths and whether each is read-only.
-    disks: Vec<(String, bool)>,
+    /// The disks, in slot order.
+    disks: Vec<DiskSpec>,
     append: Option<String>,
     exit_on: Option<String>,
     max_steps: Option<u64>,
     ram_mib: Option<usize>,
+    /// `linux`: resume from this snapshot.
+    restore: Option<String>,
+    /// `snapshot`: where to write it.
+    out: Option<String>,
+    no_sync: bool,
+    zstd_level: Option<i32>,
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let command = args.next().ok_or("missing command")?;
-    if command != "run" && command != "linux" {
+    if !["run", "linux", "snapshot"].contains(&command.as_str()) {
         return Err(format!("unknown command `{command}`"));
     }
     let mut parsed = Args {
@@ -77,13 +113,25 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--halt-on-ebreak" => parsed.halt_on_ebreak = true,
             "--initrd" => parsed.initrd = Some(value(args.next(), "--initrd")?),
             "--append" => parsed.append = Some(value(args.next(), "--append")?),
-            "--disk" => {
-                let spec = value(args.next(), "--disk")?;
-                parsed.disks.push(match spec.strip_suffix(",ro") {
+            "--disk" | "--chunked" => {
+                let spec = value(args.next(), &arg)?;
+                let (path, read_only) = match spec.strip_suffix(",ro") {
                     Some(path) => (path.to_owned(), true),
                     None => (spec, false),
+                };
+                parsed.disks.push(DiskSpec {
+                    source: if arg == "--disk" {
+                        DiskSource::Image(path)
+                    } else {
+                        DiskSource::Chunked(path)
+                    },
+                    read_only,
                 });
             }
+            "--restore" => parsed.restore = Some(value(args.next(), "--restore")?),
+            "--out" => parsed.out = Some(value(args.next(), "--out")?),
+            "--no-sync" => parsed.no_sync = true,
+            "--zstd-level" => parsed.zstd_level = Some(number(args.next(), "--zstd-level")?),
             "--exit-on" => parsed.exit_on = Some(value(args.next(), "--exit-on")?),
             "--max-steps" => parsed.max_steps = Some(number(args.next(), "--max-steps")?),
             "--ram-mib" => parsed.ram_mib = Some(number(args.next(), "--ram-mib")?),
@@ -92,8 +140,18 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             _ => return Err(format!("unexpected argument `{arg}`")),
         }
     }
-    if parsed.file.is_empty() {
+    if parsed.file.is_empty() && !(parsed.command == "linux" && parsed.restore.is_some()) {
         return Err("missing file".into());
+    }
+    if parsed.command == "snapshot" && parsed.out.is_none() {
+        return Err("snapshot needs --out FILE".into());
+    }
+    let chunked = parsed
+        .disks
+        .iter()
+        .any(|d| matches!(d.source, DiskSource::Chunked(_)));
+    if chunked && parsed.command == "linux" && parsed.restore.is_none() {
+        return Err("--chunked is for `snapshot` and `linux --restore`".into());
     }
     if parsed.exit_on.as_deref() == Some("") {
         return Err("--exit-on needs non-empty text".into());
@@ -163,59 +221,6 @@ fn run_elf(args: &Args) -> Result<ExitCode, String> {
     })
 }
 
-/// A disk image file.
-struct FileDisk {
-    file: File,
-    len: u64,
-}
-
-impl FileDisk {
-    fn open(path: &str, read_only: bool) -> Result<Self, String> {
-        let file = File::options()
-            .read(true)
-            .write(!read_only)
-            .open(path)
-            .map_err(|e| format!("{path}: {e}"))?;
-        let len = file.metadata().map_err(|e| format!("{path}: {e}"))?.len();
-        Ok(Self { file, len })
-    }
-}
-
-impl Disk for FileDisk {
-    fn size(&self) -> u64 {
-        self.len
-    }
-
-    fn read(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), DiskError> {
-        self.file
-            .seek(SeekFrom::Start(offset))
-            .map_err(|_| DiskError)?;
-        self.file.read_exact(buf).map_err(|_| DiskError)
-    }
-
-    fn write(&mut self, offset: u64, data: &[u8]) -> Result<(), DiskError> {
-        self.file
-            .seek(SeekFrom::Start(offset))
-            .map_err(|_| DiskError)?;
-        self.file.write_all(data).map_err(|_| DiskError)
-    }
-
-    fn flush(&mut self) -> Result<(), DiskError> {
-        self.file.sync_data().map_err(|_| DiskError)
-    }
-}
-
-/// The operating system's entropy, read from `/dev/urandom`.
-struct OsEntropy(File);
-
-impl Entropy for OsEntropy {
-    fn fill(&mut self, buf: &mut [u8]) -> bool {
-        // A failed read hands the guest nothing rather than stopping the
-        // emulator; the guest's driver asks again later.
-        self.0.read_exact(buf).is_ok()
-    }
-}
-
 /// Reads stdin on a thread, so the machine can poll for input between
 /// slices without blocking.
 fn spawn_stdin_reader() -> mpsc::Receiver<Vec<u8>> {
@@ -235,17 +240,20 @@ fn spawn_stdin_reader() -> mpsc::Receiver<Vec<u8>> {
 /// Attaches each `--disk` as a virtio-blk device, then a virtio-rng device
 /// fed from the host's entropy, then the guest agent's channel.
 fn attach_devices(machine: &mut Machine, args: &Args) -> Result<(), String> {
-    for (index, (path, read_only)) in args.disks.iter().enumerate() {
-        let disk = FileDisk::open(path, *read_only)?;
+    for (index, spec) in args.disks.iter().enumerate() {
+        let DiskSource::Image(path) = &spec.source else {
+            return Err("--chunked is for `snapshot` and `linux --restore`".into());
+        };
+        let disk = FileDisk::open(path, spec.read_only)?;
         let id = format!("rvpod-disk{index}");
         machine
-            .add_virtio(Box::new(Block::new(Box::new(disk), *read_only, &id)))
+            .add_virtio(Box::new(Block::new(Box::new(disk), spec.read_only, &id)))
             .map_err(|e| e.to_string())?;
     }
-    match File::open("/dev/urandom") {
-        Ok(urandom) => {
+    match OsEntropy::open() {
+        Ok(source) => {
             machine
-                .add_virtio(Box::new(Rng::new(Box::new(OsEntropy(urandom)))))
+                .add_virtio(Box::new(Rng::new(Box::new(source))))
                 .map_err(|e| e.to_string())?;
         }
         Err(e) => eprintln!("rvpod: no virtio-rng device: /dev/urandom: {e}"),
@@ -254,16 +262,14 @@ fn attach_devices(machine: &mut Machine, args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-fn run_linux(args: &Args) -> Result<ExitCode, String> {
+/// Boots the kernel in `args.file` on a machine with the devices of `args`.
+fn cold_boot(args: &Args) -> Result<Machine, String> {
     let kernel = read(&args.file)?;
     let initrd = args.initrd.as_deref().map(read).transpose()?;
     let cmdline = args.append.as_deref().unwrap_or(DEFAULT_CMDLINE);
 
     // The Alpine initramfs is unpacked into RAM, and Python needs room too.
     let mut machine = Machine::new(args.ram_mib.unwrap_or(512) << 20);
-    // Sleep through idle time instead of skipping it, so an idle guest
-    // costs no host CPU and its clock keeps pace with the wall clock.
-    machine.pace_idle = true;
     attach_devices(&mut machine, args)?;
     machine
         .boot_linux(&LinuxImage {
@@ -272,6 +278,44 @@ fn run_linux(args: &Args) -> Result<ExitCode, String> {
             cmdline,
         })
         .map_err(|e| format!("{}: {e}", args.file))?;
+    Ok(machine)
+}
+
+/// Resumes from the snapshot at `path`. A stale one (another build of the
+/// emulator) is not an error if there is a kernel to boot instead: that is
+/// what a snapshot's version check is for.
+fn restore_or_boot(args: &Args, path: &str) -> Result<(Machine, Vec<HostDisk>), String> {
+    let bytes = read(path)?;
+    let started = Instant::now();
+    match snapshot::restore(&bytes, args.ram_mib, &args.disks) {
+        Ok(board) => {
+            eprintln!(
+                "rvpod: restored {path} in {:.0} ms ({}); changes to the disks are not kept",
+                started.elapsed().as_secs_f64() * 1e3,
+                match board.reseeded {
+                    Some(r) if r.credited && r.reseeded => "guest reseeded",
+                    Some(_) => "guest reseeded without credit",
+                    None => "guest not reseeded",
+                }
+            );
+            Ok((board.machine, board.disks))
+        }
+        Err(RestoreFailure::Stale(why)) if !args.file.is_empty() => {
+            eprintln!("rvpod: {path}: {why}; booting from scratch instead");
+            Ok((cold_boot(args)?, Vec::new()))
+        }
+        Err(e) => Err(format!("{path}: {e}")),
+    }
+}
+
+fn run_linux(args: &Args) -> Result<ExitCode, String> {
+    let (mut machine, disks) = match &args.restore {
+        Some(path) => restore_or_boot(args, path)?,
+        None => (cold_boot(args)?, Vec::new()),
+    };
+    // Sleep through idle time instead of skipping it, so an idle guest
+    // costs no host CPU and its clock keeps pace with the wall clock.
+    machine.pace_idle = true;
 
     let input = spawn_stdin_reader();
     let mut stdout = io::stdout().lock();
@@ -282,6 +326,7 @@ fn run_linux(args: &Args) -> Result<ExitCode, String> {
     let code = loop {
         let before = machine.hart.instret;
         let outcome = machine.run(LINUX_SLICE.min(budget), |_| {});
+        serve_all(&disks, &mut machine)?;
         budget = budget.saturating_sub(machine.hart.instret - before);
 
         let output = machine.console_output();
@@ -421,16 +466,92 @@ fn run_chunk_image(mut args: impl Iterator<Item = String>) -> Result<ExitCode, S
     Ok(ExitCode::SUCCESS)
 }
 
+/// `rvpod snapshot <Image> --out FILE ...`: boots the guest to its agent's
+/// `Ready`, syncs, and writes the snapshot.
+#[allow(clippy::cast_precision_loss)] // statistics only
+fn run_snapshot(args: &Args) -> Result<ExitCode, String> {
+    let kernel = read(&args.file)?;
+    let initrd = args.initrd.as_deref().map(read).transpose()?;
+    let out = args.out.as_deref().ok_or("snapshot needs --out FILE")?;
+    let compressor = snapshot::compressor(args.zstd_level.unwrap_or(DEFAULT_ZSTD_LEVEL));
+    let mut stderr = io::stderr().lock();
+    let built = snapshot::build(
+        &Build {
+            kernel: &kernel,
+            initrd: initrd.as_deref(),
+            cmdline: args.append.as_deref().unwrap_or(DEFAULT_CMDLINE),
+            ram_mib: args.ram_mib.unwrap_or(SNAPSHOT_RAM_MIB),
+            disks: &args.disks,
+            sync: !args.no_sync,
+            limits_wall: BUILD_WALL,
+            max_steps: args.max_steps.unwrap_or(u64::MAX),
+        },
+        &*compressor,
+        &mut |bytes| {
+            let _ = stderr.write_all(bytes);
+        },
+    )?;
+    std::fs::write(out, &built.bytes).map_err(|e| format!("{out}: {e}"))?;
+    eprintln!(
+        "\nrvpod: wrote {out}: {} bytes after {} instructions (guest time {:.2} s); \
+         booted in {:.2} s, saved in {:.2} s",
+        built.bytes.len(),
+        built.instret,
+        built.guest_ticks as f64 / f64::from(rvpod_machine::TIMEBASE_HZ),
+        built.boot.as_secs_f64(),
+        built.save.as_secs_f64(),
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `rvpod snapshot-info <file>`: the headers of a snapshot.
+fn run_snapshot_info(mut args: impl Iterator<Item = String>) -> Result<ExitCode, String> {
+    let path = args.next().ok_or("snapshot-info needs a file")?;
+    let bytes = read(&path)?;
+    let snapshot = Snapshot::parse(&bytes).map_err(|e| format!("{path}: {e}"))?;
+    let info = snapshot.info().map_err(|e| format!("{path}: {e}"))?;
+    println!("{path}: {} bytes", info.bytes);
+    println!("  format {}, emulator {}", info.format, info.emulator);
+    for (name, len) in &info.sections {
+        println!("  {name:<5} {len:>10} bytes");
+    }
+    println!(
+        "  RAM: {} MiB, {} of {} pages present, {} bytes compressed",
+        (info.ram.pages * 4096) >> 20,
+        info.ram.present,
+        info.ram.pages,
+        info.ram.compressed
+    );
+    for disk in &info.disks {
+        println!(
+            "  disk in slot {}: image {} MiB, id {}, overlay {} blocks ({} KiB), {} bytes compressed",
+            disk.slot,
+            disk.image_size >> 20,
+            snapshot::hex(&disk.base_id),
+            disk.blocks,
+            disk.blocks * 4,
+            disk.compressed
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn main() -> ExitCode {
     let mut argv = std::env::args().skip(1).peekable();
-    let result = if argv.peek().map(String::as_str) == Some("chunk-image") {
-        argv.next();
-        run_chunk_image(argv)
-    } else {
-        parse_args(argv).and_then(|args| match args.command.as_str() {
+    let result = match argv.peek().map(String::as_str) {
+        Some("chunk-image") => {
+            argv.next();
+            run_chunk_image(argv)
+        }
+        Some("snapshot-info") => {
+            argv.next();
+            run_snapshot_info(argv)
+        }
+        _ => parse_args(argv).and_then(|args| match args.command.as_str() {
             "linux" => run_linux(&args),
+            "snapshot" => run_snapshot(&args),
             _ => run_elf(&args),
-        })
+        }),
     };
     match result {
         Ok(code) => code,

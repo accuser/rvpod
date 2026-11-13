@@ -7,6 +7,7 @@
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
+use rvpod_state::Writer;
 
 use super::{BadQueue, Chain, MAX_CHAIN_BYTES, VirtioDevice};
 
@@ -120,6 +121,9 @@ pub struct Block {
     read_only: bool,
     /// The serial number `GET_ID` returns.
     id: [u8; ID_LEN],
+    /// The last request looked at is waiting for its data (see
+    /// [`Ready::Pending`]), so the host has work in flight.
+    waiting: bool,
 }
 
 impl core::fmt::Debug for Block {
@@ -142,6 +146,7 @@ impl Block {
             disk,
             read_only,
             id: serial,
+            waiting: false,
         }
     }
 
@@ -243,10 +248,28 @@ impl VirtioDevice for Block {
     /// A read or write waits until the disk has everything it touches.
     fn can_process(&mut self, _queue: usize, chain: &mut Chain<'_>) -> Result<bool, BadQueue> {
         let Some((write, offset, len)) = self.span(chain)? else {
+            self.waiting = false;
             return Ok(true);
         };
         // A disk that fails here fails the request itself, with a status.
-        Ok(self.disk.ensure(offset, len, write) != Ok(Ready::Pending))
+        self.waiting = self.disk.ensure(offset, len, write) == Ok(Ready::Pending);
+        Ok(!self.waiting)
+    }
+
+    fn reset(&mut self) {
+        self.waiting = false;
+    }
+
+    /// A disk's capacity, whether it is read-only and its serial number:
+    /// what the guest's driver has already read and acted on.
+    fn layout(&self, w: &mut Writer) {
+        w.u64(self.capacity());
+        w.bool(self.read_only);
+        w.raw(&self.id);
+    }
+
+    fn is_busy(&self) -> bool {
+        self.waiting
     }
 
     fn process(&mut self, _queue: usize, chain: &mut Chain<'_>) -> Result<u32, BadQueue> {

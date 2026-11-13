@@ -15,6 +15,8 @@
 //! completes it.
 
 /// Size of the PLIC's MMIO region.
+use rvpod_state::{Reader, StateError, Writer};
+
 pub const SIZE: u64 = 0x40_0000;
 
 /// Number of interrupt sources, including the reserved source 0.
@@ -45,6 +47,56 @@ pub struct Plic {
 }
 
 impl Plic {
+    /// Writes priorities, the line levels, pending and in-service bits, and
+    /// each context's enables and threshold.
+    pub fn save_state(&self, w: &mut Writer) {
+        for &p in &self.priority {
+            w.u32(p);
+        }
+        w.u32(self.level);
+        w.u32(self.pending);
+        w.u32(self.in_service);
+        for &e in &self.enable {
+            w.u32(e);
+        }
+        for &t in &self.threshold {
+            w.u32(t);
+        }
+    }
+
+    /// Reads what [`Plic::save_state`] wrote.
+    ///
+    /// # Errors
+    /// [`StateError`] if the input is short, or a priority or threshold is
+    /// out of range, or source 0 (which does not exist) is set anywhere.
+    pub fn load_state(r: &mut Reader<'_>) -> Result<Self, StateError> {
+        let mut plic = Self::default();
+        for p in &mut plic.priority {
+            *p = r.u32()?;
+        }
+        plic.level = r.u32()?;
+        plic.pending = r.u32()?;
+        plic.in_service = r.u32()?;
+        for e in &mut plic.enable {
+            *e = r.u32()?;
+        }
+        for t in &mut plic.threshold {
+            *t = r.u32()?;
+        }
+        let bad_priority = plic
+            .priority
+            .iter()
+            .chain(&plic.threshold)
+            .any(|&p| p & !PRIORITY_MASK != 0);
+        let source_zero = (plic.level | plic.pending | plic.in_service) & 1 != 0
+            || plic.enable.iter().any(|&e| e & 1 != 0)
+            || plic.priority[0] != 0;
+        if bad_priority || source_zero {
+            return Err(StateError::Invalid("a PLIC register out of range"));
+        }
+        Ok(plic)
+    }
+
     /// Sets the level of `source`'s interrupt line.
     pub fn set_level(&mut self, source: usize, high: bool) {
         if source == 0 || source >= SOURCES {
@@ -201,6 +253,27 @@ mod tests {
         plic.set_level(UART, false);
         plic.write(claim, UART as u32);
         assert!(!plic.interrupt(1));
+    }
+
+    #[test]
+    fn state_round_trips_in_the_middle_of_a_claim() {
+        let mut plic = plic_with_uart_enabled(1);
+        plic.set_level(UART, true);
+        plic.write(CONTEXT + CONTEXT_STRIDE, 0);
+        assert_eq!(plic.read(CONTEXT + CONTEXT_STRIDE + 4), UART as u32);
+        let mut w = Writer::new();
+        plic.save_state(&mut w);
+        let loaded = Plic::load_state(&mut Reader::new(w.as_bytes())).unwrap();
+        assert_eq!(loaded, plic);
+        // Source 0 does not exist, and priorities are 3 bits.
+        for bad_at in [0, 4 * 5] {
+            let mut bytes = w.as_bytes().to_vec();
+            bytes[bad_at] = 0x40;
+            assert!(
+                Plic::load_state(&mut Reader::new(&bytes)).is_err(),
+                "{bad_at}"
+            );
+        }
     }
 
     #[test]

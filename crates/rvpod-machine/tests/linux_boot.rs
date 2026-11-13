@@ -261,6 +261,36 @@ fn boots_to_a_shell_and_powers_off() {
     power_off(&mut machine);
 }
 
+/// Reseeding the kernel's generator: in the real guest (root, a kernel with
+/// the random ioctls) the bytes are credited and the generator reseeds at
+/// once; too few bytes are refused.
+fn reseeds_the_kernel(agent: &mut Agent, machine: &mut Machine) {
+    assert_eq!(
+        agent.call(
+            machine,
+            &Request::Reseed {
+                id: 7,
+                entropy: (0..64).collect(),
+            }
+        ),
+        Response::Reseeded {
+            id: 7,
+            credited: true,
+            reseeded: true
+        }
+    );
+    assert!(matches!(
+        agent.call(
+            machine,
+            &Request::Reseed {
+                id: 8,
+                entropy: vec![1; 8],
+            }
+        ),
+        Response::Error { id: 8, .. }
+    ));
+}
+
 #[test]
 fn boots_alpine_from_disk_with_apk_offline() {
     let Some([kernel, rootfs]) = guest_files(["Image", "rootfs.ext4"]) else {
@@ -314,6 +344,7 @@ fn boots_alpine_from_disk_with_apk_offline() {
             version: VERSION
         }
     );
+    reseeds_the_kernel(&mut agent, &mut machine);
     let run = |id, argv: &[&str], timeout_ms| Request::Run {
         id,
         argv: argv.iter().map(|s| (*s).to_owned()).collect(),

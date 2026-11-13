@@ -29,7 +29,9 @@ use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rvpod_agent_protocol::{Deframer, OUTPUT_LIMIT, Request, Response, VERSION, frame, id_of};
+use rvpod_agent_protocol::{
+    Deframer, OUTPUT_LIMIT, RESEED_MAX, RESEED_MIN, Request, Response, VERSION, frame, id_of,
+};
 
 const DEFAULT_PORT: &str = "/dev/hvc1";
 
@@ -137,6 +139,87 @@ fn run(id: u32, argv: &[String], timeout_ms: u32) -> Response {
     }
 }
 
+/// The kernel's random-number device, which the agent writes fresh bytes to.
+const URANDOM: &str = "/dev/urandom";
+
+/// `RNDADDENTROPY` from `<linux/random.h>`: `_IOW('R', 0x03, int[2])`. It takes
+/// a `struct rand_pool_info { int entropy_count; int buf_size; u32 buf[]; }`,
+/// adds the bytes to the input pool and credits `entropy_count` bits.
+#[cfg(target_os = "linux")]
+const RNDADDENTROPY: u64 = 0x4008_5203;
+
+/// `RNDRESEEDCRNG` from `<linux/random.h>`: `_IO('R', 0x07)`. It makes the
+/// kernel's generator reseed from the input pool now.
+#[cfg(target_os = "linux")]
+const RNDRESEEDCRNG: u64 = 0x5207;
+
+/// Adds `entropy` to the kernel's pool through `device` (a file opened for
+/// writing): credited, then a forced reseed, if the kernel lets this process
+/// do so. Returns whether the bytes were credited and whether the generator
+/// was reseeded. If the ioctls are not there or not allowed, the bytes are
+/// written to the device instead, which mixes them into the pool without
+/// credit, and nothing is claimed beyond that.
+#[cfg(target_os = "linux")]
+fn add_entropy(device: &std::fs::File, entropy: &[u8]) -> io::Result<(bool, bool)> {
+    use std::os::fd::AsRawFd;
+
+    let fd = device.as_raw_fd();
+    // The struct, as bytes: two native ints, then the data. RESEED_MAX bytes
+    // fit an int count many times over.
+    let bits = i32::try_from(entropy.len() * 8).unwrap_or(i32::MAX);
+    let mut pool = Vec::with_capacity(8 + entropy.len());
+    pool.extend_from_slice(&bits.to_ne_bytes());
+    pool.extend_from_slice(&(entropy.len() as i32).to_ne_bytes());
+    pool.extend_from_slice(entropy);
+    // SAFETY: `fd` is open for the call, and `pool` is a `rand_pool_info`
+    // whose `buf_size` is the number of data bytes after its header.
+    let credited = unsafe { libc::ioctl(fd, RNDADDENTROPY as _, pool.as_ptr()) } == 0;
+    if !credited {
+        // Without credit, but mixed in all the same.
+        (&*device).write_all(entropy)?;
+    }
+    // After the bytes are in: with them credited, the kernel is ready to
+    // reseed from them (before it, it may say it has too little to).
+    // SAFETY: this ioctl takes no argument.
+    let reseeded = unsafe { libc::ioctl(fd, RNDRESEEDCRNG as _) } == 0;
+    Ok((credited, reseeded))
+}
+
+/// Where the ioctls do not exist, writing is all there is.
+#[cfg(not(target_os = "linux"))]
+fn add_entropy(mut device: &std::fs::File, entropy: &[u8]) -> io::Result<(bool, bool)> {
+    device.write_all(entropy)?;
+    Ok((false, false))
+}
+
+/// Carries out a [`Request::Reseed`] through `device`.
+fn reseed(id: u32, entropy: &[u8], device: &str) -> Response {
+    if !(RESEED_MIN..=RESEED_MAX).contains(&entropy.len()) {
+        return Response::Error {
+            id,
+            message: format!(
+                "reseed needs {RESEED_MIN} to {RESEED_MAX} bytes, not {}",
+                entropy.len()
+            ),
+        };
+    }
+    let result = OpenOptions::new()
+        .write(true)
+        .open(device)
+        .and_then(|file| add_entropy(&file, entropy));
+    match result {
+        Ok((credited, reseeded)) => Response::Reseeded {
+            id,
+            credited,
+            reseeded,
+        },
+        Err(e) => Response::Error {
+            id,
+            message: format!("{device}: {e}"),
+        },
+    }
+}
+
 /// Carries out one request. Returns the response and whether to power off
 /// after sending it.
 fn handle(request: Request) -> (Response, bool) {
@@ -153,6 +236,7 @@ fn handle(request: Request) -> (Response, bool) {
             argv,
             timeout_ms,
         } => (run(id, &argv, timeout_ms), false),
+        Request::Reseed { id, entropy } => (reseed(id, &entropy, URANDOM), false),
         Request::Shutdown { id } => (Response::ShuttingDown { id }, true),
     }
 }
@@ -360,6 +444,42 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn reseed_checks_its_input_before_touching_the_kernel() {
+        for len in [0, RESEED_MIN - 1, RESEED_MAX + 1] {
+            // A device that does not exist: the length is refused first.
+            let response = reseed(3, &vec![1; len], "/nonexistent/urandom");
+            let Response::Error { id: 3, message } = response else {
+                panic!("{response:?}");
+            };
+            assert!(message.contains("needs"), "{message}");
+        }
+        let response = reseed(4, &[1; RESEED_MIN], "/nonexistent/urandom");
+        assert!(matches!(response, Response::Error { id: 4, .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reseed_writes_the_bytes_when_the_device_has_no_ioctls() {
+        // A plain file stands in for /dev/urandom: the ioctls fail (so
+        // nothing is claimed) and the bytes are written to it.
+        let path = std::env::temp_dir().join(format!("rvpod-reseed-{}", std::process::id()));
+        std::fs::write(&path, b"").unwrap();
+        let entropy: Vec<u8> = (0..64).collect();
+        let response = reseed(8, &entropy, path.to_str().unwrap());
+        let written = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            response,
+            Response::Reseeded {
+                id: 8,
+                credited: false,
+                reseeded: false
+            }
+        );
+        assert_eq!(written, entropy);
     }
 
     #[test]
