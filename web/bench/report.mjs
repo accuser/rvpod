@@ -38,6 +38,7 @@ const record = {
   results: results.map((r) => ({
     engine: r.engine,
     version: r.version,
+    timedWaits: r.timedWaits ?? null,
     bootColdSeconds: r.cold?.promptSeconds ?? null,
     bootWarmSeconds: r.warm?.promptSeconds ?? null,
     bootRunningMips: r.boot.mips,
@@ -67,6 +68,14 @@ const lines = [
     "the chunks it needs, warm finds them in OPFS (native has no network or cache, so its boot is warm).",
   "",
 ];
+// Not a failure: a healthy Chromium or Firefox that reports `fallback` has
+// lost the efficient idle sleep (or its probe missed once), which is worth a look.
+const drift = record.results.filter((r) => ["chromium", "firefox"].includes(r.engine) && r.timedWaits === "fallback");
+if (drift.length > 0) {
+  const names = drift.map((r) => r.engine).join(" and ");
+  lines.push(`> **Check:** ${names} reported \`fallback\` for timed waits, where \`waitasync\` is expected.`, "");
+  console.log(`::warning title=Timed waits::${names} reported fallback for timed waits (expected waitasync)`);
+}
 const markdown = lines.join("\n");
 
 await writeFile(join(dir, "bench.json"), `${JSON.stringify(record, null, 2)}\n`);

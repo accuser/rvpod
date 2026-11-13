@@ -142,12 +142,16 @@ test("benchmark: boot to the prompt, cold and warm, and a fixed workload", async
   warm.chunksFetched = (await counters(page)).fetched;
   expect(warm.chunksFetched, "a warm boot fetches nothing").toBe(0);
 
+  // What the machine's own probe chose, as the page shows it (from the warm
+  // boot's page, which probes again on every load).
+  const timedWaits = await page.locator("body").getAttribute("data-timed-waits");
   const userAgent = await page.evaluate(() => navigator.userAgent);
   const result = {
     kind: "browser",
     engine: browserName,
     version: browser.version(),
     userAgent,
+    timedWaits,
     boot,
     cold,
     warm,
