@@ -218,7 +218,7 @@ decoded:
 | --- | --- |
 | magic `RVPODSNP` | 8 bytes |
 | format version | `u32` (1) |
-| emulator version | `u32` length, then UTF-8: the crate version and the git commit it was built from, e.g. `0.0.1+ddd142829437`, with `-dirty` for uncommitted changes |
+| emulator version | `u32` length, then UTF-8: the crate version and the build's identity: the git commit (`0.0.1+ddd142829437`), or, if the sources have uncommitted changes, the commit and a hash of the sources as built (`...-dirty-<16 hex digits>`), or with no git `src-<hash>`; see below |
 | number of sections | `u32` |
 | per section: tag, absolute offset, length, CRC-32 of its bytes | 4 bytes, `u64`, `u64`, `u32` |
 | CRC-32 of everything above | `u32` |
@@ -245,10 +245,31 @@ A reader stops at the first of: bad magic, a format version it does not read,
 another emulator version (so a stale snapshot falls back to a cold boot), a file
 shorter than its table says, a bad header checksum, an inconsistent table, a bad
 section checksum. Only then is anything decoded. A restore checks the
-machine and the disks the host attached against the snapshot, decodes RAM and the
-overlays, and applies them; if any step fails, the machine and the disks are as
-they were (the machine's own state is read in full before any of it is applied,
-and the disks' overlays are put back if a later step fails).
+machine and the disks the host attached against the snapshot, decodes the
+overlays, and checks RAM; then applies them. If any step fails, the machine and
+the disks are as they were (the machine's own state is read in full before any
+of it is applied, and the disks' overlays are put back if a later step fails).
+
+RAM is restored into the machine's own buffer, never into a second one, because
+in WebAssembly linear memory does not shrink and a copy of a 256 MiB RAM would
+stay for the life of the page. So RAM is decoded twice: once into a reusable
+1 MiB scratch buffer, to prove every frame good before anything is touched, and
+then in place, zeroing the pages the snapshot leaves out. The second pass cannot
+fail on a frame the first accepted (decoding is deterministic); if the host runs
+out of memory there, the machine is not usable and must be discarded.
+
+The emulator version is what stops a snapshot from one build being restored by
+another whose state layout differs. `build.rs` computes it and reruns whenever
+the sources under `crates/`, the workspace manifest, `Cargo.lock` or git's
+record of the checkout (the index, `HEAD`, the branch it names, packed refs)
+changes, so editing a file and rebuilding changes it. A clean tree is its
+commit. A tree with uncommitted changes to those sources (new files count) is
+the commit plus an FNV-1a hash of the sources, so two different edits of one
+commit do not match each other. With no git of its own (a source tarball) the
+version is `src-<hash>`: two such builds match exactly when their sources do,
+which is when their state layouts do, so they accept each other's snapshots
+and a modified copy does not. The hash tells builds apart; it is not
+tamper-proofing, and does not cover the toolchain.
 
 zstd is decoded with `ruzstd`, which is pure Rust and builds for
 `wasm32-unknown-unknown`, so the browser can read the same file. Encoding is the
@@ -306,9 +327,9 @@ container:
 | Snapshot, zstd level 3 | 3.18 MB |
 | Cold boot to `Ready` | 2.3 s |
 | Save (scan, compress, write the bytes) | 4.7 s at level 19, 0.1 s at level 3 |
-| Restore (state, RAM, overlay; checksums take 1 ms) | 64 ms |
-| Restore to the agent's `Pong`, chunked disk | 85 ms |
-| Restore to `Pong`, plain image | 290 ms (0.2 s of it hashing the image) |
+| Restore (state, RAM in two passes, overlay; checksums take 1 ms) | about 110 to 140 ms (55 ms before RAM was restored in place) |
+| Restore to the agent's `Pong`, chunked disk | about 130 to 155 ms |
+| Restore to `Pong`, plain image | about 350 ms (0.2 s of it hashing the image) |
 
 #### After a restore
 

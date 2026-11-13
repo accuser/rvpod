@@ -169,6 +169,14 @@ impl Machine {
         &self.bus.ram
     }
 
+    /// The machine's RAM, writable. A restore fills it in place after
+    /// [`Machine::restore_state`] (which leaves RAM alone), so the buffer is
+    /// never reallocated: in WebAssembly, linear memory does not shrink, and
+    /// a second copy of RAM would stay for the life of the page.
+    pub fn ram_mut(&mut self) -> &mut [u8] {
+        &mut self.bus.ram
+    }
+
     /// What identifies this machine's shape: RAM size and the devices in
     /// each virtio slot. A snapshot can only be restored into a machine whose
     /// layout is the same.
@@ -310,27 +318,18 @@ impl Machine {
         Some(String::from("the agent channel is in a different slot"))
     }
 
-    /// Replaces the machine's state with `state` and `ram`. The host must
-    /// already have attached the same devices (see [`Machine::layout`]); the
-    /// caches are flushed. If this fails the machine is as it was.
+    /// Replaces the machine's state with `state`, which holds everything but
+    /// RAM: the caller then fills [`Machine::ram_mut`] (the snapshot crate
+    /// checks its RAM image first, so that cannot fail halfway). The host
+    /// must already have attached the same devices (see
+    /// [`Machine::layout`]); the caches are flushed. If this fails the
+    /// machine is as it was.
     ///
     /// # Errors
-    /// [`RestoreError`] if the layout differs, `ram` is not the machine's
-    /// size, or a section is damaged.
-    pub fn restore_state(
-        &mut self,
-        state: &MachineState,
-        ram: Vec<u8>,
-    ) -> Result<(), RestoreError> {
+    /// [`RestoreError`] if the layout differs or a section is damaged.
+    pub fn restore_state(&mut self, state: &MachineState) -> Result<(), RestoreError> {
         if let Some(why) = self.layout_difference(&state.layout) {
             return Err(RestoreError::Layout(why));
-        }
-        if ram.len() != self.bus.ram.len() {
-            return Err(RestoreError::Layout(alloc::format!(
-                "the RAM image is {} bytes and the machine has {}",
-                ram.len(),
-                self.bus.ram.len()
-            )));
         }
 
         // Read everything first.
@@ -376,7 +375,6 @@ impl Machine {
 
         self.hart = hart;
         let bus = &mut self.bus;
-        bus.ram = ram;
         bus.mtime = platform.mtime;
         bus.irq_dirty = platform.irq_dirty;
         bus.tohost = platform.tohost;
@@ -394,7 +392,6 @@ impl Machine {
 #[cfg(test)]
 mod tests {
     use alloc::boxed::Box;
-    use alloc::vec;
 
     use rvpod_core::{Bus, Size};
     use rvpod_devices::virtio::{Block, Disk, DiskError, Ready};
@@ -525,12 +522,10 @@ mod tests {
         let mut b = build();
         b.agent_send(b"other");
         let before = b.save_state().unwrap();
-        let ram = vec![0u8; b.ram().len()];
-        assert!(b.restore_state(&bad, ram).is_err());
+        assert!(b.restore_state(&bad).is_err());
         assert_eq!(b.save_state().unwrap(), before);
 
-        let ram = a.ram().to_vec();
-        b.restore_state(&state, ram).unwrap();
+        b.restore_state(&state).unwrap();
         assert_eq!(b.save_state().unwrap(), state);
     }
 }

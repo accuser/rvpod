@@ -30,8 +30,13 @@ pub const PAGE: usize = 4096;
 /// Pages per frame: 1 MiB.
 pub const FRAME_PAGES: usize = 256;
 
+/// Whether every byte of `page` is zero. Written as an OR over 64-byte
+/// blocks with no early exit inside one, which the compiler vectorises; a
+/// page that is not zero usually shows it in the first block, so the exit
+/// between blocks keeps the common case short.
 fn is_zero(page: &[u8]) -> bool {
-    page.chunks_exact(8).all(|w| w == [0; 8])
+    page.chunks(64)
+        .all(|block| block.iter().fold(0u8, |acc, &b| acc | b) == 0)
 }
 
 /// What a RAM section holds, for reports.
@@ -142,10 +147,17 @@ pub(crate) fn info(section: &[u8]) -> Result<RamInfo, StateError> {
     })
 }
 
-/// Decodes the section into a fresh RAM image of `ram_size` bytes. Pages the
-/// snapshot leaves out are zero, and (as the allocation is zeroed) cost no
-/// memory until the guest touches them.
-pub(crate) fn decode(section: &[u8], ram_size: usize) -> Result<Vec<u8>, Error> {
+/// A RAM section that has been parsed and whose every frame has been decoded
+/// once and found to hold what the section says.
+pub(crate) struct Checked<'a> {
+    shape: Shape<'a>,
+}
+
+/// First pass of a restore: parses the section, checks that it is for a RAM
+/// of `ram_size` bytes, and decodes every frame into one reusable 1 MiB
+/// scratch buffer, so a damaged frame is found before the machine is
+/// touched. Nothing here is proportional to the size of RAM.
+pub(crate) fn check(section: &[u8], ram_size: usize) -> Result<Checked<'_>, Error> {
     let corrupt = |error| Error::Corrupt {
         section: "RAM",
         error,
@@ -160,28 +172,63 @@ pub(crate) fn decode(section: &[u8], ram_size: usize) -> Result<Vec<u8>, Error> 
             ram_size >> 20
         )));
     }
-    let mut ram = vec![0u8; ram_size];
-    let mut scratch = Vec::new();
+    let mut scratch = vec![0u8; FRAME_PAGES * PAGE];
     let mut at = 0;
     for (stretch, &len) in shape.lengths.iter().enumerate() {
         if len == 0 {
             continue;
         }
-        let present = shape.present_in(stretch);
-        scratch.clear();
-        scratch.resize(present * PAGE, 0);
-        decompress_exact(&shape.frames[at..at + len], &mut scratch)
+        let bytes = shape.present_in(stretch) * PAGE;
+        decompress_exact(&shape.frames[at..at + len], &mut scratch[..bytes])
             .map_err(|why| Error::Decompress { what: "RAM", why })?;
         at += len;
-        let mut from = 0;
-        let first = stretch * FRAME_PAGES;
-        for n in first..(first + FRAME_PAGES).min(shape.pages) {
-            if shape.bitmap[n / 8] >> (n % 8) & 1 == 1 {
-                ram[n * PAGE..(n + 1) * PAGE].copy_from_slice(&scratch[from..from + PAGE]);
-                from += PAGE;
+    }
+    Ok(Checked { shape })
+}
+
+impl Checked<'_> {
+    /// Second pass: decodes the frames into `ram` in place, which must be the
+    /// size passed to [`check`]. Pages the snapshot leaves out are zeroed
+    /// (a page that is already zero is only read, so a fresh machine's
+    /// untouched RAM stays unallocated). The frames decoded in the first
+    /// pass, and decoding is deterministic, so this fails only if memory
+    /// does.
+    pub(crate) fn write(&self, ram: &mut [u8]) -> Result<(), Error> {
+        let shape = &self.shape;
+        assert_eq!(shape.pages.checked_mul(PAGE), Some(ram.len()));
+        let mut scratch = vec![0u8; FRAME_PAGES * PAGE];
+        let mut at = 0;
+        for (stretch, &len) in shape.lengths.iter().enumerate() {
+            let first = stretch * FRAME_PAGES;
+            let last = (first + FRAME_PAGES).min(shape.pages);
+            if len != 0 {
+                let bytes = shape.present_in(stretch) * PAGE;
+                decompress_exact(&shape.frames[at..at + len], &mut scratch[..bytes])
+                    .map_err(|why| Error::Decompress { what: "RAM", why })?;
+                at += len;
+            }
+            let mut from = 0;
+            for n in first..last {
+                let page = &mut ram[n * PAGE..(n + 1) * PAGE];
+                if shape.bitmap[n / 8] >> (n % 8) & 1 == 1 {
+                    page.copy_from_slice(&scratch[from..from + PAGE]);
+                    from += PAGE;
+                } else if !is_zero(page) {
+                    page.fill(0);
+                }
             }
         }
+        Ok(())
     }
+}
+
+/// Decodes the section into a fresh RAM image of `ram_size` bytes (the
+/// whole of a restore, for tests and tools that have no machine yet).
+#[cfg(test)]
+pub(crate) fn decode(section: &[u8], ram_size: usize) -> Result<Vec<u8>, Error> {
+    let checked = check(section, ram_size)?;
+    let mut ram = vec![0u8; ram_size];
+    checked.write(&mut ram)?;
     Ok(ram)
 }
 

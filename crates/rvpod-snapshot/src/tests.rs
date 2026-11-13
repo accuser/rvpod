@@ -38,6 +38,11 @@ fn machine(id: [u8; 32]) -> (Machine, Shared<CowDisk>) {
     machine.load_raw(RAM_BASE, &bytes).unwrap();
     // Some RAM contents beyond the program, so the section has pages.
     machine.load_raw(RAM_BASE + 0x8000, &[0x5a; 6000]).unwrap();
+    // And in the second 1 MiB, so RAM is two frames and a damaged last frame
+    // follows a good first one.
+    machine
+        .load_raw(RAM_BASE + 0x10_2000, &[0x77; 5000])
+        .unwrap();
     (machine, disk)
 }
 
@@ -255,6 +260,23 @@ fn compressed_ram_that_passes_its_checksum_but_will_not_decode_is_an_error() {
 }
 
 #[test]
+fn restoring_fills_the_machines_own_ram_without_reallocating_it() {
+    let (a, disk_a) = machine(ID);
+    let bytes = snapshot_of(&a, &disk_a);
+    let (mut b, disk_b) = machine(ID);
+    // Make b's RAM differ both ways: a page the snapshot has, changed, and
+    // a page the snapshot leaves out, made non-zero (it must be zeroed).
+    b.load_raw(RAM_BASE + 0x8000, &[0xee; 100]).unwrap();
+    b.load_raw(RAM_BASE + 0x20_0000 - 4096, &[0xcc; 4096])
+        .unwrap();
+    assert_ne!(a.ram(), b.ram());
+    let before = (b.ram().as_ptr(), b.ram().len());
+    restore_into(&bytes, &mut b, &disk_b).unwrap();
+    assert_eq!((b.ram().as_ptr(), b.ram().len()), before, "the same buffer");
+    assert_eq!(a.ram(), b.ram());
+}
+
+#[test]
 fn a_machine_or_disk_that_differs_is_refused_and_left_untouched() {
     let (mut a, disk_a) = machine(ID);
     a.run(500, |_| {});
@@ -368,4 +390,16 @@ fn a_damaged_section_found_after_the_disks_changed_puts_them_back() {
         before,
         "machine, RAM and overlay are as they were"
     );
+}
+
+#[test]
+fn the_emulator_version_names_the_commit_or_the_sources() {
+    let (crate_version, build) = EMULATOR_VERSION.split_once('+').unwrap();
+    assert_eq!(crate_version, env!("CARGO_PKG_VERSION"));
+    let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let ok = match build.split_once("-dirty-") {
+        Some((commit, hash)) => hex(commit, 12) && hex(hash, 16),
+        None => hex(build, 12) || build.strip_prefix("src-").is_some_and(|h| hex(h, 16)),
+    };
+    assert!(ok, "{EMULATOR_VERSION}");
 }

@@ -85,10 +85,15 @@ pub const MAGIC: [u8; 8] = *b"RVPODSNP";
 /// changes, in the container or in any component's encoding.
 pub const FORMAT_VERSION: u32 = 1;
 
-/// The emulator build a snapshot belongs to: the crate version and the git
-/// commit it was built from (`-dirty` if the tree had uncommitted changes,
-/// `unknown` if git was not available). A snapshot is rejected by any other
-/// build, because its encodings and the emulator's behaviour may differ.
+/// The emulator build a snapshot belongs to: the crate version and, after a
+/// `+`, the git commit it was built from (`abc123def456`), or for a tree with
+/// uncommitted changes to its sources the commit and a hash of the sources
+/// as built (`abc123def456-dirty-<hash>`), or with no git of its own
+/// `src-<hash>`. The hash covers every file under `crates/` and the
+/// workspace manifest and lock file, and the build script reruns when any of
+/// them, or git's record of what is checked out, changes (see `build.rs`).
+/// A snapshot is rejected by any other build, because its encodings and the
+/// emulator's behaviour may differ.
 pub const EMULATOR_VERSION: &str =
     concat!(env!("CARGO_PKG_VERSION"), "+", env!("RVPOD_GIT_VERSION"));
 
@@ -576,8 +581,10 @@ impl<'a> Snapshot<'a> {
             }
         }
 
-        // Decode everything before changing anything.
-        let ram = ram::decode(self.ram, machine.ram().len())?;
+        // Check everything before changing anything. RAM is decoded once into
+        // a scratch buffer to prove every frame good; it is then written into
+        // the machine's own buffer, which is never reallocated.
+        let ram = ram::check(self.ram, machine.ram().len())?;
         let deltas = entries
             .iter()
             .map(disks::Entry::delta)
@@ -606,11 +613,15 @@ impl<'a> Snapshot<'a> {
                 return Err(Error::Storage(e));
             }
         }
-        if let Err(e) = machine.restore_state(&state, ram) {
+        if let Err(e) = machine.restore_state(&state) {
             let all = targets.len();
             rollback(&mut targets, all, &before);
             return Err(Error::Machine(e));
         }
+        // The frames all decoded in the check above, so this fails only if
+        // the host is out of memory; the machine is then not usable, and the
+        // caller must discard it (as for `Error::Storage`).
+        ram.write(machine.ram_mut())?;
         Ok(())
     }
 }
