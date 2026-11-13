@@ -405,6 +405,10 @@ pub struct Build<'a> {
     /// state is as clean as practical: dirty pages written back, the journal
     /// committed.
     pub sync: bool,
+    /// Run on, after the sync, until the guest's console ends with this
+    /// text (the shell's prompt, for a snapshot a person will be given: the
+    /// agent's `Ready` can come before the shell has printed it).
+    pub wait_for: Option<&'a str>,
     pub limits_wall: Duration,
     pub max_steps: u64,
 }
@@ -444,10 +448,20 @@ pub fn build(
         })
         .map_err(|e| format!("the kernel: {e}"))?;
 
+    // What the console showed last, to know whether it ends with the prompt.
+    let tail = std::cell::RefCell::new(Vec::<u8>::new());
+    let mut console = |bytes: &[u8]| {
+        let mut tail = tail.borrow_mut();
+        tail.extend_from_slice(bytes);
+        let excess = tail.len().saturating_sub(256);
+        tail.drain(..excess);
+        console(bytes);
+    };
+
     let started = Instant::now();
     let limits = Limits::new(spec.max_steps, spec.limits_wall);
     let mut agent = Agent::default();
-    match wait_for_agent(&mut board, &mut agent, limits, "Ready", console)? {
+    match wait_for_agent(&mut board, &mut agent, limits, "Ready", &mut console)? {
         Response::Ready { .. } => {}
         other => {
             return Err(format!(
@@ -464,7 +478,7 @@ pub fn build(
                 timeout_ms: 60_000,
             },
         );
-        match wait_for_agent(&mut board, &mut agent, limits, "sync", console)? {
+        match wait_for_agent(&mut board, &mut agent, limits, "sync", &mut console)? {
             Response::Exited { status: 0, .. } => {}
             other => return Err(format!("sync did not succeed: {other:?}")),
         }
@@ -472,6 +486,22 @@ pub fn build(
     // Leave nothing for the host to read in the snapshot: its console and
     // agent buffers hold bytes the host would otherwise see twice.
     console(&board.machine.console_output());
+    if let Some(text) = spec.wait_for {
+        while !ends_with_text(&tail.borrow(), text.as_bytes()) {
+            if board.machine.hart.instret >= spec.max_steps || Instant::now() >= limits.deadline {
+                return Err(format!("the console never ended with {text:?}"));
+            }
+            match board.pump()? {
+                Outcome::StepLimit | Outcome::Idle => {}
+                other => {
+                    return Err(format!(
+                        "the guest stopped ({other:?}) while waiting for {text:?}"
+                    ));
+                }
+            }
+            console(&board.machine.console_output());
+        }
+    }
     drop(board.machine.agent_receive());
     // And nothing in flight: a disk read waiting for a chunk finishes first.
     for _ in 0..1000 {
@@ -493,6 +523,77 @@ pub fn build(
         boot,
         save: saving.elapsed(),
     })
+}
+
+/// Whether `console` ends with `text`, ignoring terminal control sequences
+/// after it. Alpine's shell follows its prompt with a query for the cursor
+/// position (`ESC [ 6 n`), which nothing answers when the builder is the host.
+fn ends_with_text(console: &[u8], text: &[u8]) -> bool {
+    let mut end = console.len();
+    loop {
+        if console[..end].ends_with(text) {
+            return true;
+        }
+        // Drop a trailing `ESC [ <parameters> <final byte>`.
+        let Some(&last) = console[..end].last() else {
+            return false;
+        };
+        if !(0x40..=0x7e).contains(&last) {
+            return false;
+        }
+        let params = console[..end - 1]
+            .iter()
+            .rev()
+            .take_while(|b| (0x20..=0x3f).contains(*b))
+            .count();
+        let start = end - 1 - params;
+        if start >= 2 && console[start - 2..start] == [0x1b, b'['] {
+            end = start - 2;
+        } else {
+            return false;
+        }
+    }
+}
+
+/// The small JSON file that goes beside a snapshot for the browser: what the
+/// page needs to know before it downloads one. The identity, disk and RAM
+/// size let it skip a snapshot that cannot be restored without fetching it;
+/// the size and SHA-256 let it verify what it fetched, or what it cached.
+/// Everything here is also in the snapshot itself, which a restore checks
+/// again: this is a hint the page may act on early, never what it trusts.
+///
+/// `file` is the snapshot's name relative to this file.
+///
+/// # Errors
+/// If `bytes` is not a snapshot of this build.
+pub fn descriptor(file: &str, bytes: &[u8]) -> Result<String, String> {
+    let snapshot = Snapshot::parse(bytes).map_err(|e| e.to_string())?;
+    let info = snapshot.info().map_err(|e| e.to_string())?;
+    let disks: Vec<String> = info
+        .disks
+        .iter()
+        .map(|d| {
+            format!(
+                "{{\"slot\": {}, \"id\": \"{}\", \"size\": {}, \"overlayBlocks\": {}}}",
+                d.slot,
+                to_hex(&d.base_id),
+                d.image_size,
+                d.blocks
+            )
+        })
+        .collect();
+    Ok(format!(
+        "{{\n  \"format\": {},\n  \"file\": {:?},\n  \"bytes\": {},\n  \"sha256\": \"{}\",\n  \
+         \"emulator\": {:?},\n  \"identity\": \"{}\",\n  \"ramMiB\": {},\n  \"disks\": [{}]\n}}\n",
+        rvpod_snapshot::FORMAT_VERSION,
+        file,
+        bytes.len(),
+        to_hex(&rvpod_storage::manifest::sha256(bytes)),
+        info.emulator,
+        rvpod_snapshot::identity_of(&info.emulator),
+        (info.ram.pages * 4096) >> 20,
+        disks.join(", "),
+    ))
 }
 
 /// How a restore failed.
@@ -613,4 +714,21 @@ pub fn compressor(level: i32) -> Box<dyn Compressor> {
 #[must_use]
 pub fn hex(id: &[u8; 32]) -> String {
     to_hex(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ends_with_text;
+
+    #[test]
+    fn a_prompt_may_be_followed_by_control_sequences_and_nothing_else() {
+        let prompt = b"rvpod# ";
+        assert!(ends_with_text(b"boot\r\nrvpod# ", prompt));
+        assert!(ends_with_text(b"boot\r\nrvpod# \x1b[6n", prompt));
+        assert!(ends_with_text(b"rvpod# \x1b[6n\x1b[?25h", prompt));
+        assert!(!ends_with_text(b"rvpod# x", prompt));
+        assert!(!ends_with_text(b"rvpod# \x1b[6nx", prompt));
+        assert!(!ends_with_text(b"init running\r\n", prompt));
+        assert!(!ends_with_text(b"", prompt));
+    }
 }

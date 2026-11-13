@@ -195,6 +195,7 @@ dependencies = [
  "rvpod-machine",
  "rvpod-snapshot",
  "rvpod-storage",
+ "rvpod-web",
  "zstd",
 ]
 
@@ -259,8 +260,10 @@ dependencies = [
 name = "rvpod-web"
 version = "0.0.1"
 dependencies = [
+ "rvpod-agent-protocol",
  "rvpod-devices",
  "rvpod-machine",
+ "rvpod-snapshot",
  "rvpod-storage",
  "wasm-bindgen",
 ]

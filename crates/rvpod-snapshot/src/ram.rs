@@ -23,8 +23,8 @@
 
 use rvpod_state::{Reader, StateError, Writer};
 
-use crate::Error;
 use crate::compress::{Compressor, decompress_exact};
+use crate::{Error, RamCheck};
 
 pub const PAGE: usize = 4096;
 /// Pages per frame: 1 MiB.
@@ -154,13 +154,17 @@ pub(crate) fn info(section: &[u8]) -> Result<RamInfo, StateError> {
 /// once and found to hold what the section says.
 pub(crate) struct Checked<'a> {
     shape: Shape<'a>,
+    /// Stretches the check decoded and kept (see [`RamCheck::Retain`]): the
+    /// decoded present pages of stretch `n`, if kept.
+    kept: Vec<Option<Vec<u8>>>,
 }
 
 /// First pass of a restore: parses the section, checks that it is for a RAM
-/// of `ram_size` bytes, and decodes every frame into one reusable 1 MiB
-/// scratch buffer, so a damaged frame is found before the machine is
-/// touched. Nothing here is proportional to the size of RAM.
-pub(crate) fn check(section: &[u8], ram_size: usize) -> Result<Checked<'_>, Error> {
+/// of `ram_size` bytes, and (as `how` says) decodes every frame, so a damaged
+/// frame is found before the machine is touched. By default the frames are
+/// decoded into one reusable 1 MiB scratch buffer, so nothing here is
+/// proportional to the size of RAM.
+pub(crate) fn check(section: &[u8], ram_size: usize, how: RamCheck) -> Result<Checked<'_>, Error> {
     let corrupt = |error| Error::Corrupt {
         section: "RAM",
         error,
@@ -175,28 +179,48 @@ pub(crate) fn check(section: &[u8], ram_size: usize) -> Result<Checked<'_>, Erro
             ram_size >> 20
         )));
     }
-    let mut scratch = vec![0u8; FRAME_PAGES * PAGE];
-    let mut at = 0;
-    for (stretch, &len) in shape.lengths.iter().enumerate() {
-        if len == 0 {
-            continue;
+    let mut kept: Vec<Option<Vec<u8>>> = Vec::new();
+    if how != RamCheck::Skip {
+        let mut budget = match how {
+            RamCheck::Retain(bytes) => bytes,
+            _ => 0,
+        };
+        let mut scratch = vec![0u8; FRAME_PAGES * PAGE];
+        let mut at = 0;
+        for (stretch, &len) in shape.lengths.iter().enumerate() {
+            kept.push(None);
+            if len == 0 {
+                continue;
+            }
+            let bytes = shape.present_in(stretch) * PAGE;
+            if bytes <= budget {
+                // Decoded straight into its own buffer, which the write pass
+                // will copy from.
+                let mut own = vec![0u8; bytes];
+                decompress_exact(&shape.frames[at..at + len], &mut own)
+                    .map_err(|why| Error::Decompress { what: "RAM", why })?;
+                budget -= bytes;
+                kept[stretch] = Some(own);
+            } else {
+                decompress_exact(&shape.frames[at..at + len], &mut scratch[..bytes])
+                    .map_err(|why| Error::Decompress { what: "RAM", why })?;
+            }
+            at += len;
         }
-        let bytes = shape.present_in(stretch) * PAGE;
-        decompress_exact(&shape.frames[at..at + len], &mut scratch[..bytes])
-            .map_err(|why| Error::Decompress { what: "RAM", why })?;
-        at += len;
     }
-    Ok(Checked { shape })
+    Ok(Checked { shape, kept })
 }
 
 impl Checked<'_> {
-    /// Second pass: decodes the frames into `ram` in place, which must be the
-    /// size passed to [`check`]. Pages the snapshot leaves out are zeroed
+    /// Second pass: decodes the frames into `ram` in place (or copies the
+    /// ones the check kept), which must be the size passed to [`check`]. Pages
+    /// the snapshot leaves out are zeroed
     /// (a page that is already zero is only read, so a fresh machine's
-    /// untouched RAM stays unallocated). The frames decoded in the first
+    /// untouched RAM stays unallocated), unless `ram_is_zero` says RAM is
+    /// known to be all zero, when they are not even read. The frames decoded in the first
     /// pass, and decoding is deterministic, so this fails only if memory
     /// does.
-    pub(crate) fn write(&self, ram: &mut [u8]) -> Result<(), Error> {
+    pub(crate) fn write(&self, ram: &mut [u8], ram_is_zero: bool) -> Result<(), Error> {
         let shape = &self.shape;
         assert_eq!(shape.pages.checked_mul(PAGE), Some(ram.len()));
         let mut scratch = vec![0u8; FRAME_PAGES * PAGE];
@@ -204,19 +228,23 @@ impl Checked<'_> {
         for (stretch, &len) in shape.lengths.iter().enumerate() {
             let first = stretch * FRAME_PAGES;
             let last = (first + FRAME_PAGES).min(shape.pages);
+            let kept = self.kept.get(stretch).and_then(Option::as_deref);
             if len != 0 {
-                let bytes = shape.present_in(stretch) * PAGE;
-                decompress_exact(&shape.frames[at..at + len], &mut scratch[..bytes])
-                    .map_err(|why| Error::Decompress { what: "RAM", why })?;
+                if kept.is_none() {
+                    let bytes = shape.present_in(stretch) * PAGE;
+                    decompress_exact(&shape.frames[at..at + len], &mut scratch[..bytes])
+                        .map_err(|why| Error::Decompress { what: "RAM", why })?;
+                }
                 at += len;
             }
+            let decoded = kept.unwrap_or(&scratch);
             let mut from = 0;
             for n in first..last {
                 let page = &mut ram[n * PAGE..(n + 1) * PAGE];
                 if shape.bitmap[n / 8] >> (n % 8) & 1 == 1 {
-                    page.copy_from_slice(&scratch[from..from + PAGE]);
+                    page.copy_from_slice(&decoded[from..from + PAGE]);
                     from += PAGE;
-                } else if !is_zero(page) {
+                } else if !ram_is_zero && !is_zero(page) {
                     page.fill(0);
                 }
             }
@@ -229,9 +257,9 @@ impl Checked<'_> {
 /// whole of a restore, for tests and tools that have no machine yet).
 #[cfg(test)]
 pub(crate) fn decode(section: &[u8], ram_size: usize) -> Result<Vec<u8>, Error> {
-    let checked = check(section, ram_size)?;
+    let checked = check(section, ram_size, RamCheck::TwoPass)?;
     let mut ram = vec![0u8; ram_size];
-    checked.write(&mut ram)?;
+    checked.write(&mut ram, true)?;
     Ok(ram)
 }
 
@@ -282,7 +310,7 @@ mod tests {
         let section = w.into_vec();
         assert!(matches!(info(&section), Err(StateError::Invalid(_))));
         assert!(matches!(
-            check(&section, 2 * FRAME_PAGES * PAGE),
+            check(&section, 2 * FRAME_PAGES * PAGE, RamCheck::TwoPass),
             Err(Error::Corrupt { .. })
         ));
     }

@@ -7,12 +7,15 @@
 use std::cell::RefCell;
 
 use rvpod_devices::virtio::Entropy;
+use rvpod_snapshot::{Phase, RamCheck};
+use rvpod_storage::manifest::to_hex;
 use rvpod_storage::{ChunkedDisk, DiskFiles, Manifest, Start, Store, StoreError};
 use wasm_bindgen::prelude::*;
 
 use rvpod_machine::TIMEBASE_HZ;
 
-use crate::{Status, Vm, ticks_to_ms, wait_ticks_for};
+use crate::overlay_state::OverlayState;
+use crate::{AgentEvent, Status, Vm, ticks_to_ms, wait_ticks_for};
 
 #[wasm_bindgen]
 extern "C" {
@@ -29,6 +32,15 @@ extern "C" {
     /// `unreachable` trap.
     #[wasm_bindgen(js_namespace = console, js_name = error)]
     fn console_error(message: &str);
+}
+
+#[wasm_bindgen]
+extern "C" {
+    /// `performance.now()`, a worker having it as a global: the restore's
+    /// steps are timed where they happen, because [`std::time::Instant`] has
+    /// no clock on this target.
+    #[wasm_bindgen(js_namespace = performance, js_name = now)]
+    fn now() -> f64;
 }
 
 #[wasm_bindgen]
@@ -125,11 +137,22 @@ impl Entropy for WebEntropy {
     }
 }
 
+/// The emulator identity this module was built with: what a snapshot must
+/// carry to be restored here (`rvpod-snapshot`'s `STATE_IDENTITY`). The page
+/// compares it with the snapshot's manifest before fetching the snapshot.
+#[wasm_bindgen(js_name = stateIdentity)]
+#[must_use]
+pub fn state_identity() -> String {
+    rvpod_snapshot::STATE_IDENTITY.to_owned()
+}
+
 /// The machine, as the worker sees it.
 #[wasm_bindgen]
 #[derive(Debug)]
 pub struct WebVm {
     vm: Vm,
+    /// What the agent said when it refused a request.
+    agent_error: String,
 }
 
 #[wasm_bindgen]
@@ -147,6 +170,7 @@ impl WebVm {
         }));
         Ok(Self {
             vm: Vm::new(ram_mib, Some(Box::new(WebEntropy)))?,
+            agent_error: String::new(),
         })
     }
 
@@ -162,7 +186,8 @@ impl WebVm {
 
     /// Attaches the root disk: the base image described by `manifest` (its
     /// JSON), with its chunk cache and its overlay in four files of the
-    /// worker's handle table. Call before [`WebVm::boot`]. Returns what
+    /// worker's handle table, and the file that records whether the overlay is
+    /// pristine. Call before [`WebVm::boot`] or [`WebVm::restore`]. Returns what
     /// opening found: the overlay in bits 0-1 and the chunk cache in bits
     /// 2-3, each 0 (resumed), 1 (created), 2 (another base image's, so
     /// discarded) or 3 (damaged, so discarded).
@@ -177,6 +202,7 @@ impl WebVm {
         cache_map: u32,
         overlay_data: u32,
         overlay_map: u32,
+        overlay_state: u32,
     ) -> Result<u8, String> {
         let manifest = Manifest::parse(manifest).map_err(|e| e.to_string())?;
         let files = DiskFiles {
@@ -186,7 +212,8 @@ impl WebVm {
             overlay_map: Box::new(OpfsFile(overlay_map)),
         };
         let (disk, opened) = ChunkedDisk::open(manifest, files).map_err(|e| e.to_string())?;
-        self.vm.attach_disk(disk)?;
+        self.vm
+            .attach_disk(disk, Box::new(OpfsFile(overlay_state)))?;
         let code = |start| match start {
             Start::Resumed => 0,
             Start::Created => 1,
@@ -194,6 +221,112 @@ impl WebVm {
             Start::Damaged => 3,
         };
         Ok(code(opened.overlay) | code(opened.cache) << 2)
+    }
+
+    /// The root disk's identity (its manifest's id, in hex), which a snapshot
+    /// names the disk it was taken against by.
+    #[wasm_bindgen(js_name = diskIdentity)]
+    #[must_use]
+    pub fn disk_identity(&self) -> Option<String> {
+        self.vm.disk_identity().map(|id| to_hex(&id))
+    }
+
+    /// What the overlay holds: 0 nothing, 1 only what a restore put there
+    /// (so a snapshot may be restored over it), 2 the guest's own writes (or
+    /// blocks of unknown origin: the user's), 255 without a disk.
+    #[wasm_bindgen(js_name = overlayState)]
+    #[must_use]
+    pub fn overlay_state(&self) -> u8 {
+        match self.vm.overlay_state() {
+            Some(OverlayState::Empty) => 0,
+            Some(OverlayState::Imported) => 1,
+            Some(OverlayState::Used) => 2,
+            None => 255,
+        }
+    }
+
+    /// Empties an overlay that holds only what a restore put there, so a
+    /// cold boot starts from the base image. Refuses the user's.
+    ///
+    /// # Errors
+    /// Returns a message if the overlay is the guest's or storage fails.
+    #[wasm_bindgen(js_name = discardImportedOverlay)]
+    pub fn discard_imported_overlay(&mut self) -> Result<(), String> {
+        self.vm.discard_imported_overlay()
+    }
+
+    /// Restores a snapshot instead of booting (see [`Vm::restore`]). `check`
+    /// is how RAM is proved first: 0 decode every frame twice, 1 keep what the
+    /// first pass decoded up to `retain_mib` MiB, 2 do not decode first (the
+    /// caller has verified the file's hash). Returns the time each step
+    /// finished, in milliseconds since the call began: `[layout checked, RAM
+    /// checked, overlay imported, state applied, RAM written]`.
+    ///
+    /// # Errors
+    /// Returns `"<kind>|<message>"`, kind being `identity`, `disk`, `layout`,
+    /// `overlay-in-use`, `damaged` or `storage`. If the overlay or the machine
+    /// may have been changed the caller must discard this machine and boot a
+    /// fresh one.
+    pub fn restore(
+        &mut self,
+        snapshot: &[u8],
+        check: u8,
+        retain_mib: u32,
+    ) -> Result<Vec<f64>, String> {
+        let how = match check {
+            0 => RamCheck::TwoPass,
+            1 => RamCheck::Retain((retain_mib as usize) << 20),
+            _ => RamCheck::Skip,
+        };
+        let begun = now();
+        let mut marks = Vec::with_capacity(5);
+        self.vm
+            .restore(snapshot, how, &mut |_: Phase| {
+                // Each phase ends a step, and they come in the order the
+                // doc comment lists.
+                marks.push(now() - begun);
+            })
+            .map_err(|e| format!("{}|{}", e.kind.name(), e.message))?;
+        Ok(marks)
+    }
+
+    /// Asks the guest's agent to reseed the kernel's generator with
+    /// `entropy` (32 to 512 bytes from the browser's CSPRNG). Run the
+    /// machine and call [`WebVm::poll_agent`] until it says `Reseeded`.
+    ///
+    /// # Errors
+    /// Returns a message if the entropy is the wrong size or the channel is full.
+    #[wasm_bindgen(js_name = beginReseed)]
+    pub fn begin_reseed(&mut self, entropy: &[u8]) -> Result<(), String> {
+        self.vm.begin_reseed(entropy)
+    }
+
+    /// The next message from the guest's agent: 0 none, 1 `Ready`, 2 `Pong`,
+    /// 3 `Reseeded` (bit 4 set if the kernel credited the entropy, bit 5 if
+    /// its generator reseeded at once), 4 the agent refused (see
+    /// [`WebVm::agent_error`]), 5 anything else.
+    #[wasm_bindgen(js_name = pollAgent)]
+    pub fn poll_agent(&mut self) -> u32 {
+        match self.vm.poll_agent() {
+            AgentEvent::None => 0,
+            AgentEvent::Ready => 1,
+            AgentEvent::Pong => 2,
+            AgentEvent::Reseeded { credited, reseeded } => {
+                3 | u32::from(credited) << 4 | u32::from(reseeded) << 5
+            }
+            AgentEvent::Failed(message) => {
+                self.agent_error = message;
+                4
+            }
+            AgentEvent::Other => 5,
+        }
+    }
+
+    /// What the agent said when it refused a request.
+    #[wasm_bindgen(js_name = agentError)]
+    #[must_use]
+    pub fn agent_error(&self) -> String {
+        self.agent_error.clone()
     }
 
     /// The indices of the base-image chunks to fetch now, each at most once.

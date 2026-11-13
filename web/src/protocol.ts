@@ -8,8 +8,11 @@
 
 /** The root disk: a chunked base image (`rvpod chunk-image`) with a copy-on-write overlay. */
 export interface DiskSpec {
-  /** The manifest's bytes. Transferred. */
-  manifest: ArrayBuffer;
+  /**
+   * The manifest's URL, absolute. The worker fetches it, so that it can do so
+   * while the module compiles and the snapshot's descriptor is on its way.
+   */
+  manifestUrl: string;
   /** Where chunks are served from, ending in `/`. A chunk is `<chunkBaseUrl><sha-256 in hex>`. */
   chunkBaseUrl: string;
   /** Which machine's overlay to use: one OPFS directory each. */
@@ -22,15 +25,39 @@ export interface DiskSpec {
   fetchTimeoutMs?: number;
 }
 
+/**
+ * How RAM's frames are proved before a restore changes anything (see
+ * `rvpod-snapshot`'s `RamCheck`): decode them all twice, keep the first
+ * pass's output up to a budget, or trust the verified file and decode once.
+ */
+export type RamCheck = "two-pass" | "retain" | "skip";
+
+/** A snapshot to restore instead of booting. */
+export interface SnapshotSpec {
+  /** Restore at all? `false` is `?snapshot=off`: always cold boot. */
+  enabled: boolean;
+  /** The descriptor's URL, absolute (`snapshot.json`, which names the snapshot file beside it). */
+  descriptorUrl: string;
+  /** Defaults to what the measurements chose; see the README. */
+  check?: RamCheck;
+  /** For `retain`: the budget in MiB. */
+  retainMiB?: number;
+}
+
 /** What the worker needs to start a machine. */
 export interface StartMessage {
   type: "start";
-  /** The `Image`. Transferred, so the page no longer has it. */
-  kernel: ArrayBuffer;
-  /** The initramfs, or `undefined` for none. Transferred. */
-  initrd?: ArrayBuffer;
+  /**
+   * The `Image`: a URL (absolute), which the worker fetches only if it has to
+   * boot (a restored machine does not need it), or the bytes, transferred.
+   */
+  kernel: string | ArrayBuffer;
+  /** The initramfs, or `undefined` for none. As `kernel`. */
+  initrd?: string | ArrayBuffer;
   /** The root disk, or `undefined` to boot without one. */
   disk?: DiskSpec;
+  /** A snapshot to restore if it fits. Only with a disk. */
+  snapshot?: SnapshotSpec;
   cmdline: string;
   ramMiB: number;
   /** URL of the wasm-bindgen module's `.wasm` file. */
@@ -41,6 +68,12 @@ export interface StartMessage {
   withoutWaitAsync?: boolean;
   /** For tests: panic the machine after a few slices, to check the crash is reported. */
   crashForTesting?: boolean;
+  /**
+   * For tests: stop with an error straight after a restore has imported the
+   * snapshot's overlay, as a page that was closed at that moment would, to
+   * check that what it leaves is safe.
+   */
+  stopAfterRestoreForTesting?: boolean;
 }
 
 /** Page to worker. */
@@ -109,6 +142,91 @@ export interface DiskInfo {
   cleared: boolean;
 }
 
+/**
+ * Why a machine was cold-booted when a snapshot was on offer, or why there
+ * was none: the page shows these, and the tests check them.
+ *
+ * - `disabled`: asked for (`?snapshot=off`).
+ * - `no-disk`: booted from the initramfs, which has no snapshot.
+ * - `unavailable`: no snapshot could be fetched.
+ * - `identity`: the snapshot is from another build of the emulator.
+ * - `disk`: it was taken against another root disk.
+ * - `ram`: it was taken with another amount of RAM.
+ * - `overlay-in-use`: the disk holds changes the guest made earlier, which a
+ *   restore would discard and its RAM would not describe.
+ * - `damaged`: it failed its checksum, or would not decode.
+ * - `restore-failed`: the restore failed for another reason after the checks
+ *   passed; the machine was discarded and a fresh one booted.
+ * - `reseed-failed`: the restored guest's agent did not reseed it; likewise.
+ */
+export type ColdReason =
+  | "disabled"
+  | "no-disk"
+  | "unavailable"
+  | "identity"
+  | "disk"
+  | "ram"
+  | "overlay-in-use"
+  | "damaged"
+  | "restore-failed"
+  | "reseed-failed";
+
+/** What a restore cost, in milliseconds unless it says otherwise. */
+export interface RestoreTimings {
+  /** Fetching the descriptor (parallel with starting the module and opening the disk). */
+  descriptorMs: number;
+  /** Getting the snapshot's bytes: from the network or from OPFS. */
+  fetchMs: number;
+  /** Where they came from. */
+  source: "network" | "cache";
+  /** Checking the bytes' size and SHA-256. */
+  verifyMs: number;
+  /** Checking the layout and the disk, before RAM. */
+  layoutMs: number;
+  /** The first pass over RAM's frames (zero when skipped). */
+  checkMs: number;
+  /** Replacing the disk's overlay. */
+  overlayMs: number;
+  /** Applying the registers, CSRs and devices. */
+  stateMs: number;
+  /** Writing RAM. */
+  writeMs: number;
+  /** The whole `restore` call. */
+  restoreMs: number;
+  /** From the reseed's request to the agent's answer. */
+  reseedMs: number;
+  /** The snapshot's size. */
+  bytes: number;
+  /** How RAM was checked. */
+  check: RamCheck;
+}
+
+/** What the guest's agent did with the reseed. */
+export interface Reseed {
+  /** The kernel credited the entropy. */
+  credited: boolean;
+  /** Its generator reseeded at once. */
+  reseeded: boolean;
+}
+
+/** How this machine came up, for the page. */
+export interface BootReport {
+  mode: "restored" | "cold";
+  /** For a cold boot, why. */
+  reason?: ColdReason;
+  /** The reason in words, with detail (a checksum, an identity). */
+  detail?: string;
+  /** For a restore. */
+  restore?: RestoreTimings;
+  reseed?: Reseed;
+  /** Bytes of WebAssembly memory with the machine made and before, and after, the restore. */
+  memory?: { before: number; after: number; ram: number };
+  /** What the disk's overlay held when the machine was opened, if it has a disk. */
+  overlay?: "empty" | "imported" | "used";
+  /** The worker's whole start, from the message to the machine being ready. */
+  totalMs: number;
+}
+
 /** Why the machine stopped. */
 export type ExitReason = "shutdown" | "reboot" | "stopped" | "error";
 
@@ -121,7 +239,9 @@ export type TimedWaits = "waitasync" | "fallback";
 
 /** Worker to page. */
 export type FromWorker =
-  | { type: "started"; bootMs: number; disk?: DiskInfo }
+  | { type: "started"; bootMs: number; disk?: DiskInfo; boot: BootReport }
+  /** The guest's agent said something (a cold boot's `Ready`), which the tests watch for. */
+  | { type: "agent"; event: "ready" }
   /** From the probe worker: which timed waits the engine can be trusted with. */
   | { type: "waits"; mode: TimedWaits }
   | { type: "stats"; stats: Stats }

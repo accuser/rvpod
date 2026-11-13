@@ -1,13 +1,19 @@
 // A small dev server: the page, the bundles, the wasm and the boot assets,
 // with the headers that make the page cross-origin isolated.
 //
-//   node serve.mjs [--port 4173] [--no-isolation] [--assets DIR] [--disk DIR]
+//   node serve.mjs [--port 4173] [--no-isolation] [--assets DIR] [--disk DIR] [--snapshot DIR]
 //
 // `--disk DIR` is the chunked root disk `scripts/chunk-rootfs.sh` makes
 // (`manifest.json` and `chunks/<sha-256>`), served under /disk/. Chunks are
 // named by their hash, so a CDN would let them be cached for ever; this
 // server sends `no-store` for everything instead, so that the tests see
 // every fetch the page makes.
+//
+// `--snapshot DIR` is what `scripts/build-snapshot.sh` makes (`snapshot.json`
+// and the snapshot beside it), served under /snapshot/. Without one the page
+// finds a 404 and cold boots, saying so. The tests make variants of it (a
+// snapshot with a changed identity, a damaged one) in `<DIR>/../snapshot-variants/<name>/`,
+// which are served under /snapshot-variants/.
 //
 // `--no-isolation` leaves out Cross-Origin-Opener-Policy and
 // Cross-Origin-Embedder-Policy, so the page cannot use SharedArrayBuffer and
@@ -34,6 +40,7 @@ export function startServer({
   isolated = true,
   assets = join(here, "..", "target", "linux"),
   disk = join(here, "..", "target", "web", "rootfs"),
+  snapshot = join(here, "..", "target", "web", "snapshot"),
   host = "127.0.0.1",
 } = {}) {
   const routes = [
@@ -43,6 +50,13 @@ export function startServer({
       prefix: "/disk/",
       root: resolve(disk),
       only: (name) => name === "manifest.json" || /^chunks\/[0-9a-f]{64}$/.test(name),
+    },
+    // `snapshot.json` and the one file it names, which `build-snapshot.sh` calls `snapshot.bin`.
+    { prefix: "/snapshot/", root: resolve(snapshot), only: (name) => /^snapshot\.(json|bin)$/.test(name) },
+    {
+      prefix: "/snapshot-variants/",
+      root: resolve(snapshot, "..", "snapshot-variants"),
+      only: (name) => /^[a-z0-9-]+\/snapshot\.(json|bin)$/.test(name),
     },
   ];
   const server = createServer((request, response) => {
@@ -107,6 +121,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     isolated,
     assets: option("--assets"),
     disk: option("--disk"),
+    snapshot: option("--snapshot"),
   });
   console.log(
     `rvpod: http://127.0.0.1:${port}/ (${isolated ? "cross-origin isolated" : "NOT cross-origin isolated"})`,

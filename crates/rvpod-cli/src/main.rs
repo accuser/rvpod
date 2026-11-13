@@ -5,7 +5,7 @@
 //! rvpod linux <Image> [--initrd FILE] [--disk FILE[,ro]]... [--append CMDLINE]
 //!                     [--exit-on TEXT] [--max-steps N] [--ram-mib N]
 //! rvpod linux [<Image>] --restore FILE [--disk FILE[,ro]]... [--chunked DIR[,ro]]...
-//! rvpod snapshot <Image> --out FILE [--initrd FILE] [--disk FILE[,ro]]... [--chunked DIR[,ro]]...
+//! rvpod snapshot <Image> --out FILE [--json FILE] [--wait-for TEXT] [--initrd FILE] [--disk FILE[,ro]]... [--chunked DIR[,ro]]...
 //!                        [--append CMDLINE] [--ram-mib N] [--no-sync] [--zstd-level N]
 //! rvpod snapshot-info <file>
 //! rvpod chunk-image <image> <out-dir> [--chunk-kib N]
@@ -37,7 +37,11 @@
 //! where it was (press Enter for a prompt), and its disk changes are
 //! discarded on exit. If the snapshot is from another build of the emulator
 //! and a kernel `Image` was given, it boots from scratch instead.
-//! `snapshot-info` prints a snapshot's headers.
+//! `snapshot-info` prints a snapshot's headers. `--wait-for TEXT` runs the
+//! guest on, after the sync, until its console ends with TEXT (the shell's
+//! prompt), so the saved console is not mid-boot; `--json FILE` writes the
+//! small descriptor the browser reads beside the snapshot (its size, SHA-256,
+//! emulator identity, RAM size and disk identities).
 
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -59,8 +63,9 @@ const USAGE: &str = "usage:
   rvpod linux <Image> [--initrd FILE] [--disk FILE[,ro]]... [--append CMDLINE] [--exit-on TEXT]
               [--max-steps N] [--ram-mib N]
   rvpod linux [<Image>] --restore FILE [--disk FILE[,ro]]... [--chunked DIR[,ro]]... [--exit-on TEXT]
-  rvpod snapshot <Image> --out FILE [--initrd FILE] [--disk FILE[,ro]]... [--chunked DIR[,ro]]...
-              [--append CMDLINE] [--ram-mib N] [--no-sync] [--zstd-level N] [--max-steps N]
+  rvpod snapshot <Image> --out FILE [--json FILE] [--initrd FILE] [--disk FILE[,ro]]...
+              [--chunked DIR[,ro]]... [--append CMDLINE] [--ram-mib N] [--no-sync]
+              [--wait-for TEXT] [--zstd-level N] [--max-steps N]
   rvpod snapshot-info <file>
   rvpod chunk-image <image> <out-dir> [--chunk-kib N]";
 
@@ -94,6 +99,10 @@ struct Args {
     restore: Option<String>,
     /// `snapshot`: where to write it.
     out: Option<String>,
+    /// `snapshot`: where to write the browser's descriptor of it.
+    json: Option<String>,
+    /// `snapshot`: run on until the console ends with this.
+    wait_for: Option<String>,
     no_sync: bool,
     zstd_level: Option<i32>,
 }
@@ -130,6 +139,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             }
             "--restore" => parsed.restore = Some(value(args.next(), "--restore")?),
             "--out" => parsed.out = Some(value(args.next(), "--out")?),
+            "--json" => parsed.json = Some(value(args.next(), "--json")?),
+            "--wait-for" => parsed.wait_for = Some(value(args.next(), "--wait-for")?),
             "--no-sync" => parsed.no_sync = true,
             "--zstd-level" => parsed.zstd_level = Some(number(args.next(), "--zstd-level")?),
             "--exit-on" => parsed.exit_on = Some(value(args.next(), "--exit-on")?),
@@ -483,6 +494,7 @@ fn run_snapshot(args: &Args) -> Result<ExitCode, String> {
             ram_mib: args.ram_mib.unwrap_or(SNAPSHOT_RAM_MIB),
             disks: &args.disks,
             sync: !args.no_sync,
+            wait_for: args.wait_for.as_deref(),
             limits_wall: BUILD_WALL,
             max_steps: args.max_steps.unwrap_or(u64::MAX),
         },
@@ -492,6 +504,14 @@ fn run_snapshot(args: &Args) -> Result<ExitCode, String> {
         },
     )?;
     std::fs::write(out, &built.bytes).map_err(|e| format!("{out}: {e}"))?;
+    if let Some(json) = &args.json {
+        let name = std::path::Path::new(out)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("{out}: no file name"))?;
+        let text = snapshot::descriptor(name, &built.bytes)?;
+        std::fs::write(json, text).map_err(|e| format!("{json}: {e}"))?;
+    }
     eprintln!(
         "\nrvpod: wrote {out}: {} bytes after {} instructions (guest time {:.2} s); \
          booted in {:.2} s, saved in {:.2} s",

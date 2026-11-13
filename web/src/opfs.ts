@@ -18,9 +18,13 @@
  * ```
  * rvpod/cache/<disk>.data, <disk>.map                 chunks fetched so far
  * rvpod/machines/<machine>/<disk>.overlay, .overlay.map   the guest's writes
+ * rvpod/machines/<machine>/<disk>.overlay.state           whether the overlay is pristine
+ * rvpod/snapshots/<sha-256>.bin                           the snapshot, by its hash
  * ```
  *
  * The cache is shared by every machine; each machine has its own overlay.
+ * The `.state` file is one byte that the machine (Rust, `overlay_state.rs`)
+ * keeps: it says whether a snapshot may be restored over the overlay.
  */
 
 /** Another tab (or a worker not yet dead) holds the disk's files. */
@@ -65,6 +69,8 @@ export interface DiskFileIds {
   cacheMap: number;
   overlayData: number;
   overlayMap: number;
+  /** The one-byte record of whether the overlay is pristine. */
+  overlayState: number;
 }
 
 const handles: FileSystemSyncAccessHandle[] = [];
@@ -191,7 +197,7 @@ async function open(
 /** Deletes a machine's overlay files, if they exist. */
 async function removeOverlay(machine: string, disk: string, patience: Patience): Promise<void> {
   const dir = await directory(["rvpod", "machines", machine]);
-  for (const name of [`${disk}.overlay`, `${disk}.overlay.map`]) {
+  for (const name of [`${disk}.overlay`, `${disk}.overlay.map`, `${disk}.overlay.state`]) {
     await whileLocked(machine, patience, async () => {
       try {
         await dir.removeEntry(name);
@@ -228,12 +234,61 @@ export async function openDiskFiles(
       cacheMap: await open(cache, `${disk}.map`, machine, patience),
       overlayData: await open(overlay, `${disk}.overlay`, machine, patience),
       overlayMap: await open(overlay, `${disk}.overlay.map`, machine, patience),
+      overlayState: await open(overlay, `${disk}.overlay.state`, machine, patience),
     };
   } catch (error) {
     // Do not leave the files that did open held: the next attempt, or the
     // tab that has them locked for real, would find them in use.
     closeFiles();
     throw error;
+  }
+}
+
+/** Where the snapshot is cached. */
+const SNAPSHOTS = ["rvpod", "snapshots"];
+
+/**
+ * The snapshot with this SHA-256, if it is cached. The bytes are whatever is
+ * in the file: the caller checks them against the hash, as it does for a
+ * download, so a file that was torn or tampered with is just a miss.
+ */
+export async function cachedSnapshot(sha256: string): Promise<Uint8Array | undefined> {
+  try {
+    const dir = await directory(SNAPSHOTS);
+    const file = await (await dir.getFileHandle(`${sha256}.bin`)).getFile();
+    return new Uint8Array(await file.arrayBuffer());
+  } catch {
+    // Not there, or storage is unavailable: either way, fetch it.
+    return undefined;
+  }
+}
+
+/**
+ * Keeps `bytes` as the cached snapshot for `sha256`, and deletes every other
+ * snapshot there (an old build's), so the cache holds one. Best effort: a
+ * cache that cannot be written only costs the next load a download. It returns
+ * whether it kept it.
+ */
+export async function cacheSnapshot(sha256: string, bytes: Uint8Array): Promise<boolean> {
+  try {
+    const dir = await directory(SNAPSHOTS);
+    const name = `${sha256}.bin`;
+    const file = await dir.getFileHandle(name, { create: true });
+    const sync = await file.createSyncAccessHandle();
+    try {
+      sync.truncate(0);
+      const wrote = sync.write(bytes, { at: 0 });
+      sync.flush();
+      if (wrote !== bytes.length) throw new Error("short write");
+    } finally {
+      sync.close();
+    }
+    for await (const [other] of (dir as unknown as { entries(): AsyncIterable<[string, unknown]> }).entries()) {
+      if (other !== name) await dir.removeEntry(other).catch(() => undefined);
+    }
+    return true;
+  } catch {
+    return false;
   }
 }
 

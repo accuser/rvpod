@@ -17,8 +17,15 @@ test.beforeEach(({}, info) => {
 
 const CONTENT = "hello from rvpod 5b";
 
+/**
+ * These tests are about the cold boot from the disk, so they ask for one:
+ * with a snapshot built, a fresh machine would restore it instead. The
+ * snapshot's own tests are in `snapshot.spec.ts`.
+ */
+const COLD = "/?snapshot=off";
+
 /** Boots a page from the disk and returns the seconds it took to reach a prompt. */
-async function boot(page: Page, url = "/"): Promise<number> {
+async function boot(page: Page, url = COLD): Promise<number> {
   const begun = Date.now();
   await page.goto(url);
   await expect(page.locator("body")).toHaveAttribute("data-boot", "disk");
@@ -164,7 +171,7 @@ test("a chunk that fails its SHA-256 stops the machine and is never cached", asy
     corrupted++;
     await route.fulfill({ response, body });
   });
-  await page.goto("/");
+  await page.goto(COLD);
   await expect(page.locator("body")).toHaveAttribute("data-state", "error", { timeout: 120_000 });
   await expect
     .poll(async () => (await screenLines(page)).join("\n"), { timeout: 5_000 })
@@ -183,7 +190,7 @@ test("a second tab on the same machine says so instead of corrupting it", async 
   await page.locator("#terminal").click();
 
   const other = await context.newPage();
-  await other.goto("/");
+  await other.goto(COLD);
   await expect(other.locator("body")).toHaveAttribute("data-state", "error", { timeout: 30_000 });
   await expect
     .poll(async () => (await screenLines(other)).join("\n"))
@@ -241,7 +248,7 @@ test("a chunk fetch that stalls is abandoned and retried", async ({ page }) => {
     if (stalled++ === 0) return;
     await route.continue();
   });
-  await page.goto("/?fetchtimeout=2000");
+  await page.goto(`${COLD}&fetchtimeout=2000`);
   await waitForPrompt(page);
   expect(stalled).toBeGreaterThan(1);
   expect((await counters(page)).fetched).toBeGreaterThan(0);
@@ -251,7 +258,7 @@ test("a server that stalls for good stops the machine with a message, not a hang
   await page.route("**/disk/chunks/*", () => {
     // Never answered.
   });
-  await page.goto("/?fetchtimeout=500");
+  await page.goto(`${COLD}&fetchtimeout=500`);
   await expect(page.locator("body")).toHaveAttribute("data-state", "error", { timeout: 60_000 });
   await expect
     .poll(async () => (await screenLines(page)).join("\n"), { timeout: 5_000 })
@@ -305,7 +312,7 @@ test("a private WebKit context, with no OPFS, says so instead of failing obscure
   const browser = await webkit.launch();
   try {
     const page = await (await browser.newContext({ baseURL })).newPage();
-    await page.goto("/");
+    await page.goto(COLD);
     await expect(page.locator("body")).toHaveAttribute("data-state", "error", { timeout: 30_000 });
     await expect
       .poll(async () => (await screenLines(page)).join("\n"), { timeout: 5_000 })
