@@ -883,6 +883,19 @@ cannot add headers. So one Worker serves the page and every file under it,
 from one origin, with those headers (and `nosniff`) on every response, errors
 and 304s included, `same-origin` being enough for the resource policy.
 
+Every response also carries a `Content-Security-Policy` that allows what the
+page needs and nothing more: `default-src 'self'; script-src 'self'
+'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; style-src 'self'
+'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none';
+form-action 'none'; frame-ancestors 'none'`. That is the bundle and its module
+worker (a worker takes the policy of its own script's response, hence on every
+response), the wasm module (`'wasm-unsafe-eval'`, not `'unsafe-eval'`), `fetch`
+from the same origin only, and inline styles (the page's own, and xterm.js's).
+`frame-ancestors 'none'` stops another site embedding the page, which the
+opener policy does not. Both the local boot and the post-deploy smoke test
+fail on any `securitypolicyviolation` event or "Refused to ..." console message,
+so a directive that is missing shows up as a failed build, not a blank page.
+
 **Layout.** Nothing in R2 is ever overwritten with different content.
 
 ```
@@ -904,12 +917,21 @@ the page needs no mutable pointer in R2 to find them.
 | --- | --- | --- |
 | `/` | the current release's page | `no-cache`, with an ETag: a visit revalidates it (a 304) and sees a new release at once |
 | `/r/<id>/dist/*`, `Image`, `rootfs/manifest.json`, `snapshot/*` | the blob that release's file names | `public, max-age=31536000, immutable` |
-| `/r/<any id>/rootfs/chunks/<sha-256>` | blob `<sha-256>`, with no lookup | the same |
+| `/r/<id>/rootfs/chunks/<sha-256>` | blob `<sha-256>`, under any release that exists | the same |
+| a missing file or release under `/r/` | 404 | `public, max-age=10` |
 | anything else | 404 (405 for anything but `GET` and `HEAD`) | `no-store` |
 
 Every blob's ETag is its hash, so `If-None-Match` is answered without reading
 it. `HEAD` and single `Range` requests work (the page uses `HEAD` for the disk's
 manifest and no ranges, but they cost little and a CDN or a curl may want them).
+Every path under `/r/` first needs its release to exist. A release is read from
+R2 once per isolate and then remembered; a release that is not there is
+remembered for ten seconds, and so is a blob that is not there (a bounded map
+of 1000), so a client asking for invented ids or hashes costs an isolate a read
+every ten seconds each, not a read a request. This is a per-isolate bound and
+not `caches.default`: it needs no second code path that cannot be tested here,
+and a client that spreads its requests across many isolates is the case for the
+rate-limiting rule below.
 The "current release" is the Worker's `RELEASE_ID` variable, set by `wrangler
 deploy --var`: switching it is the last, atomic step of a deploy, and
 `wrangler rollback` (or deploying an older build's id) undoes it. Old releases
@@ -927,36 +949,68 @@ The initramfs is not published: a deployed page ignores `?boot=initramfs`.
    its name says and that the snapshot is what its descriptor says, and writes
    the plan (`target/deploy/plan.json`). It then type-checks and tests the Worker
    and the upload script, and runs `wrangler deploy --dry-run` with the new
-   release id. On a pull request that is the end: nothing is published.
+   release id. Then it **boots the staged release**: `deploy/check-local.sh`
+   seeds a local R2 from the plan, serves the Worker with `wrangler dev` and runs
+   the same smoke test (below) against it in Chromium, so a snapshot the wasm
+   cannot restore, a wrong content type, a missing object or a policy violation
+   fails the build and not the live site. `publish` needs this job, so a release
+   that does not boot is never uploaded. On a pull request that is the end:
+   nothing is published.
 2. `publish` (`main` only; the only job with the `production` environment, so
    the only one that sees the token; one at a time, never cancelled, a newer run
-   queues behind it): `node deploy/upload.mjs` lists the bucket's `blobs/` prefix
+   queues behind it): it first checks that the commit is still the tip of `main`;
+then `node deploy/upload.mjs` checks the plan (below), lists the bucket's `blobs/` prefix
    with the Cloudflare API (one request per page of 1000 keys, so one or two for
    the whole disk) and `PUT`s only the objects that are missing, the release's
    file last, then `wrangler deploy --var RELEASE_ID:<id>` switches the Worker
    over. Nothing is downloaded. If listing fails or is not understood, the script
    says so and checks the objects one at a time (a `HEAD` each, or a `GET` whose
    body is dropped). If an upload fails the Worker is not deployed; what did
-   arrive is harmless and is skipped next time.
-3. `smoke` (no secrets): waits until the site serves the new release, then runs
+   arrive is harmless and is skipped next time. It asks again whether the commit
+   is still the tip of `main` immediately before `wrangler deploy`.
+   If `main` has moved on, the remaining steps are skipped, with a line in the job
+   summary, and the run does not fail. `upload.mjs` does not trust the plan: it comes
+   from the build job, which has no secrets. It refuses a file that resolves
+   outside the staging directory (by name or through a link), hashes every file
+   and requires it to be what its `blobs/<sha-256>` key says (and again as it is
+   read to be sent), and checks the release file against the plan: every path maps
+   to a blob in the plan with the same type and size, the files a release needs are
+   there, the page names this release, and every chunk the disk's manifest names is
+   in the plan. Any mismatch stops the run before a `PUT`.
+3. `smoke` (no secrets; only if `publish` switched the release): waits until the site serves the new release, then runs
    `npm run test:deployed` in Chromium: the headers, `crossOriginIsolated`, a
    first visit in a fresh browser context that reaches a prompt and runs
    `uname -m`, and a second load in another context after a first one, which must
    restore from the snapshot in OPFS. The warm load's time to prompt, and what it
-   was made of, go to the job summary.
+   was made of, go to the job summary. It also fails on any Content-Security-Policy
+   violation, and requires the first visit to restore from the snapshot too (a
+   snapshot the wasm could not restore would otherwise only show as a slower
+   start).
+4. `rollback` (the `production` environment, because it needs the token; only if
+   `smoke` failed): rolls the Worker back with `wrangler rollback <version>` to
+   the deployment before this run's, which is the previous release (a version
+   carries its `RELEASE_ID`), but only if the newest deployment is still the
+   version this run made: it never undoes a newer deploy. The first deployment
+   ever has nothing to go back to, and the job says so. The workflow stays red,
+   because the smoke test failed. `rollback.mjs` reads the deployments with
+   `wrangler deployments list --json` (oldest first).
 
 **Why deploys wait for CI.** The workflow runs on `workflow_run` of "CI"
 completing on `main`, not on the push, so a commit that fails its tests is never
 published. It builds the commit CI ran on (`head_sha`, so the guest cache key and
 every build step see the same tree CI saw), and a first `gate` job skips the run
 if CI failed or if `main` has moved on since: the newer commit's own CI run will
-deploy it, so an older commit cannot overwrite a newer one. The cost is that a
+deploy it. The tip is checked again at the start of `publish` and immediately
+before the Worker is switched, because the build can take tens of minutes and
+`publish` jobs queue in arrival order, not commit order; what is left is the
+few seconds between the last check and the switch taking effect. The cost is that a
 deploy starts only after CI finishes (a few minutes later than a push would),
 and that the guest cache is nearly always warm from CI's own `linux` job. A
 second merge while a deploy is running queues behind it. "Run workflow" on
 `main` deploys by hand without waiting for CI. The workflow only starts from
 `workflow_run` once it exists on `main`, so the first deploy after it is merged
-is the one after the next CI run on `main`, or a manual run.
+is the one after the next CI run on `main`, or a manual run. Its smoke test is
+expected to fail until the custom domain is attached (below).
 
 **One-off Cloudflare setup.**
 
@@ -1000,6 +1054,9 @@ npx wrangler dev --port 8787 --persist-to .wrangler/state \
 cd ../../web && RVPOD_URL=http://127.0.0.1:8787 npm run test:deployed
 ```
 
+`bash deploy/check-local.sh` does all of that and tears it down (it is what CI runs
+before publishing; it needs Chromium for Playwright in `web/`).
+
 `npm test` in `deploy/worker` runs the Worker's request handling against a fake
 bucket, and the stage and upload scripts against a fake checkout and a fake R2
 API (no Cloudflare needed).
@@ -1019,7 +1076,17 @@ lists `releases/`, keeps the last few and deletes blobs that none of them name
 (after a grace period longer than a visit) is future work. Responses are not
 cached at Cloudflare's edge (`caches.default`): each first fetch is a Worker
 invocation and an R2 read. An edge cache would save R2 operations and some
-latency on first visits and is a small addition if it is wanted.
+latency on first visits and is a small addition if it is wanted (see "Layout"
+above for what bounds the cost of invented ids and hashes meanwhile).
+
+**Optional hardening: a rate-limiting rule.** Nothing here is secret, but every
+request to `/r/*` is a Worker invocation and may be an R2 read. In the dashboard
+(the `agilearn.co.uk` zone, Security, WAF, Rate limiting rules) a rule on URI
+path starting `/r/` (for example, 300 requests per 10 seconds per IP, action
+Block or Managed Challenge) caps what one client can spend, including over many
+isolates, which the Worker's own bounds cannot. A page load makes a dozen
+requests and a cold boot about 20 more, so a limit of that order does not touch
+a visitor.
 
 ### Comparing against Spike
 

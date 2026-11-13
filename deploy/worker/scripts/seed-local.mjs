@@ -20,6 +20,7 @@ const args = process.argv.slice(2);
 const option = (name, fallback) => (args.includes(name) ? args[args.indexOf(name) + 1] : fallback);
 const planFile = resolve(option("--plan", resolve(here, "../../../target/deploy/plan.json")));
 const persist = resolve(option("--persist-to", resolve(here, "../.wrangler/state/v3")));
+const repo = resolve(here, "../../..");
 const plan = JSON.parse(readFileSync(planFile, "utf8"));
 
 // `getPlatformProxy` binds the config's R2 bucket to the local one that
@@ -27,7 +28,7 @@ const plan = JSON.parse(readFileSync(planFile, "utf8"));
 const proxy = await getPlatformProxy({ configPath: resolve(here, "../wrangler.jsonc"), persist: { path: persist } });
 try {
   for (const object of plan.objects) {
-    await proxy.env.BUCKET.put(object.key, readFileSync(object.file));
+    await proxy.env.BUCKET.put(object.key, readFileSync(resolve(repo, object.file)));
   }
   console.log(`seeded ${plan.objects.length} objects of release ${plan.releaseId} into ${persist}`);
 } finally {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { beforeEach, test } from "node:test";
+import { beforeEach, mock, test } from "node:test";
 
 import { forgetReleases, handle, type Bucket, type Env } from "../src/index.ts";
 
@@ -70,7 +70,14 @@ function assertIsolationHeaders(response: Response): void {
   assert.equal(response.headers.get("Cross-Origin-Embedder-Policy"), "require-corp");
   assert.equal(response.headers.get("Cross-Origin-Resource-Policy"), "same-origin");
   assert.equal(response.headers.get("X-Content-Type-Options"), "nosniff");
+  assert.equal(response.headers.get("Content-Security-Policy"), CSP);
 }
+
+/** The policy, written out: a change to it is a change to this test too. */
+const CSP =
+  "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; " +
+  "style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; " +
+  "form-action 'none'; frame-ancestors 'none'";
 
 test("the page is the current release's, revalidated every time", async () => {
   const { env } = seeded();
@@ -118,19 +125,83 @@ test("release files are immutable, typed and carry the isolation headers", async
   assert.equal(manifest.headers.get("Content-Type"), "application/json");
 });
 
-test("a chunk is served by its hash under any release, with no lookup", async () => {
+test("a chunk is served by its hash under a release that exists, after one lookup of the release", async () => {
   const { env, bucket } = seeded();
+  const other = "fedcba9876543210";
+  bucket.put(`releases/${other}.json`, JSON.stringify({ format: 1, files: {} }));
   bucket.reads.length = 0;
-  const response = await get(env, `/r/ffffffffffffffff/rootfs/chunks/${sha(CHUNK)}`);
+  const response = await get(env, `/r/${other}/rootfs/chunks/${sha(CHUNK)}`);
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("Cache-Control"), "public, max-age=31536000, immutable");
   assert.equal(response.headers.get("Content-Type"), "application/octet-stream");
   assert.equal(new Uint8Array(await response.arrayBuffer()).length, 1000);
+  assert.deepEqual(bucket.reads, [`get releases/${other}.json`, `get blobs/${sha(CHUNK)}`]);
+  // The release is remembered: the next chunk is one read.
+  bucket.reads.length = 0;
+  await get(env, `/r/${other}/rootfs/chunks/${sha(CHUNK)}`);
   assert.deepEqual(bucket.reads, [`get blobs/${sha(CHUNK)}`]);
   // Not there, and not a hash.
   assert.equal((await get(env, `/r/${RELEASE}/rootfs/chunks/${"0".repeat(64)}`)).status, 404);
   assert.equal((await get(env, `/r/${RELEASE}/rootfs/chunks/not-a-hash`)).status, 404);
   assert.equal((await get(env, `/r/${RELEASE}/rootfs/chunks/${sha(CHUNK).toUpperCase()}`)).status, 404);
+});
+
+test("an unknown release is one R2 read for ten seconds, and a chunk under it is none", async () => {
+  mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  try {
+    const { env, bucket } = seeded();
+    bucket.reads.length = 0;
+    const ghost = "ffffffffffffffff";
+    for (let i = 0; i < 5; i++) {
+      const response = await get(env, `/r/${ghost}/rootfs/chunks/${sha(CHUNK)}`);
+      assert.equal(response.status, 404);
+      assert.equal(response.headers.get("Cache-Control"), "public, max-age=10");
+      assertIsolationHeaders(response);
+      assert.equal((await get(env, `/r/${ghost}/Image`)).status, 404);
+    }
+    // One read of the release's file, and the chunk was never looked for.
+    assert.deepEqual(bucket.reads, [`get releases/${ghost}.json`]);
+
+    // Ten seconds on it is asked again, and finds a release uploaded since.
+    mock.timers.tick(10_001);
+    bucket.put(`releases/${ghost}.json`, JSON.stringify({ format: 1, files: {} }));
+    assert.equal((await get(env, `/r/${ghost}/rootfs/chunks/${sha(CHUNK)}`)).status, 200);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("a blob that is not in R2 is one read for ten seconds, then asked for again", async () => {
+  mock.timers.enable({ apis: ["Date"], now: 2_000_000 });
+  try {
+    const { env, bucket } = seeded();
+    await get(env, `/r/${RELEASE}/dist/main.js`); // the release is read
+    bucket.reads.length = 0;
+    const url = `/r/${RELEASE}/rootfs/chunks/${"b".repeat(64)}`;
+    for (let i = 0; i < 4; i++) assert.equal((await get(env, url)).status, 404);
+    assert.deepEqual(bucket.reads, [`get blobs/${"b".repeat(64)}`]);
+    mock.timers.tick(10_001);
+    await get(env, url);
+    assert.equal(bucket.reads.length, 2);
+    // The page's own 404 is not remembered or cached.
+    bucket.objects.delete(`blobs/${sha(PAGE)}`);
+    const page = await get(env, "/");
+    assert.equal(page.status, 404);
+    assert.equal(page.headers.get("Cache-Control"), "no-store");
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("the page carries a Content-Security-Policy that allows what it needs and no other origin", async () => {
+  const { env } = seeded();
+  const policy = (await get(env, "/")).headers.get("Content-Security-Policy") ?? "";
+  assert.ok(policy.includes("script-src 'self' 'wasm-unsafe-eval'"));
+  assert.ok(policy.includes("worker-src 'self'"));
+  assert.ok(policy.includes("frame-ancestors 'none'"));
+  assert.ok(!policy.includes("'unsafe-eval'") && !/https?:|\*/.test(policy));
+  // The worker's script has it too, since a worker takes its own response's policy.
+  assert.equal((await get(env, `/r/${RELEASE}/dist/main.js`)).headers.get("Content-Security-Policy"), policy);
 });
 
 test("HEAD answers with the headers and the size, and no body", async () => {
@@ -188,7 +259,7 @@ test("unknown paths, other releases and odd names are 404, and not cached", asyn
   ]) {
     const response = await get(env, path);
     assert.equal(response.status, 404, path);
-    assert.equal(response.headers.get("Cache-Control"), "no-store", path);
+    assert.equal(response.headers.get("Cache-Control"), /^\/r\/[0-9a-f]{16}\/.+/.test(path) ? "public, max-age=10" : "no-store", path);
     assertIsolationHeaders(response);
   }
 });
@@ -203,6 +274,7 @@ test("only GET and HEAD", async () => {
 });
 
 test("without a usable release the page is 503, and a release uploaded later is found", async () => {
+  mock.timers.enable({ apis: ["Date"], now: 3_000_000 });
   const bucket = new FakeBucket();
   const env: Env = { BUCKET: bucket, RELEASE_ID: RELEASE };
   assert.equal((await get(env, "/")).status, 503);
@@ -210,9 +282,14 @@ test("without a usable release the page is 503, and a release uploaded later is 
   // A damaged release file is the same as a missing one.
   bucket.put(`releases/${RELEASE}.json`, "{not json");
   assert.equal((await get(env, "/")).status, 503);
+  mock.timers.tick(10_001);
   const { bucket: good } = seeded();
   bucket.objects = good.objects;
-  assert.equal((await get(env, "/")).status, 200);
+  try {
+    assert.equal((await get(env, "/")).status, 200);
+  } finally {
+    mock.timers.reset();
+  }
 });
 
 test("a release is read once per isolate, not once per request", async () => {

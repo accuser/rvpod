@@ -1,5 +1,7 @@
 import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 
+import type { BrowserContext } from "@playwright/test";
+
 import { expect, test, type Page } from "../tests/fixtures.ts";
 import { run, waitForPrompt } from "../tests/helpers.ts";
 
@@ -44,6 +46,28 @@ test.afterAll(() => {
   writeFileSync("test-results-deployed/figures.json", `${JSON.stringify(figures, null, 2)}\n`);
 });
 
+/**
+ * Watches a context for Content-Security-Policy violations: the event, which
+ * fires in the page, and the console's "Refused to ..." messages, which is
+ * where a worker's are reported. A missing directive is a blank page, so none
+ * is allowed. Returns the list, which stays empty if the policy fits.
+ */
+async function watchPolicy(context: BrowserContext): Promise<string[]> {
+  const violations: string[] = [];
+  await context.exposeBinding("rvpodViolation", (_source: unknown, text: string) => void violations.push(text));
+  await context.addInitScript(() => {
+    addEventListener("securitypolicyviolation", (e: SecurityPolicyViolationEvent) => {
+      void (window as unknown as { rvpodViolation: (t: string) => void }).rvpodViolation(
+        `${e.violatedDirective} blocked ${e.blockedURI || "inline"} (${e.sourceFile}:${e.lineNumber})`,
+      );
+    });
+  });
+  context.on("console", (message: { text(): string }) => {
+    if (/content security policy|refused to /i.test(message.text())) violations.push(`console: ${message.text()}`);
+  });
+  return violations;
+}
+
 /** Counts what a page asks the network for, workers' requests included. */
 function watch(page: Page) {
   const urls: string[] = [];
@@ -83,6 +107,10 @@ test("the deployment sends the headers the page needs", async ({ request, page }
   expect(h["content-type"]).toContain("text/html");
   expect(h["cache-control"]).toBe("no-cache");
   expect(h["etag"]).toBeTruthy();
+  const csp = h["content-security-policy"] ?? "";
+  for (const directive of ["default-src 'self'", "script-src 'self' 'wasm-unsafe-eval'", "worker-src 'self'", "frame-ancestors 'none'"]) {
+    expect(csp, directive).toContain(directive);
+  }
   // Revalidation is a 304.
   const again = await request.get("/", { headers: { "If-None-Match": h["etag"] ?? "" } });
   expect(again.status()).toBe(304);
@@ -107,13 +135,17 @@ test("the deployment sends the headers the page needs", async ({ request, page }
   }
   expect((await request.get(`${base}nothing-here`)).status()).toBe(404);
 
+  const violations = await watchPolicy(page.context());
   await page.goto("/");
   expect(await page.evaluate(() => crossOriginIsolated)).toBe(true);
+  await expect(page.locator("body")).toHaveAttribute("data-state", "running", { timeout: 120_000 });
+  expect(violations).toEqual([]);
 });
 
 test("a first visit boots to a shell, and a second load restores from the cache within the target", async ({ browser }, info) => {
   // A first visit in a fresh browser context: a shell that works.
   const first = await browser.newContext();
+  const violations = await watchPolicy(first);
   const page1 = await first.newPage();
   const urls1 = watch(page1);
   const errors: string[] = [];
@@ -123,16 +155,22 @@ test("a first visit boots to a shell, and a second load restores from the cache 
   await page1.locator("#terminal").click();
   const arch = await run(page1, "uname -m; echo smoke-$((6*7))", "smoke-42");
   expect(arch).toContain("riscv64");
+  // The published snapshot is the one this build's emulator can restore: if it
+  // were not, the page would cold boot, quietly, and only the target would suffer.
+  expect(cold.start, `the first visit's start (${cold.reason ?? ""})`).toBe("restored");
+  expect(cold.source, "a first visit restores from the network").toBe("network");
   await first.close();
 
   // Another fresh context, visited twice. The first load of it fills the
   // caches and is a first visit's time; the second is the warm one. The shell
   // is not used in between, so the disk's overlay stays empty.
   const context = await browser.newContext();
+  const warmViolations = await watchPolicy(context);
   const page2 = await context.newPage();
   const urls2 = watch(page2);
   await page2.goto("/");
   const firstLoad = await visit(page2, urls2);
+  expect(firstLoad.start, `the first load's start (${firstLoad.reason ?? ""})`).toBe("restored");
   await page2.close();
 
   const page3 = await context.newPage();
@@ -149,6 +187,8 @@ test("a first visit boots to a shell, and a second load restores from the cache 
   const arch3 = await run(page3, "uname -m; echo warm-$((6*7))", "warm-42");
   expect(arch3).toContain("riscv64");
   expect(errors).toEqual([]);
+  // The policy fits the page: nothing was blocked, in the first visit or the warm one.
+  expect([...violations, ...warmViolations]).toEqual([]);
 
   const r = warm.restore ?? {};
   const ms = (v: unknown) => (typeof v === "number" ? v.toFixed(0) : "-");

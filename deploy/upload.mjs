@@ -19,6 +19,15 @@
 // get` learns an object is missing: a 404). This script calls the API itself
 // rather than spawning wrangler per object (a Node start-up each).
 //
+// The plan comes from the build job, which has no secrets, and this job has
+// the token. So nothing in it is trusted: `verifyPlan` (below) refuses a file
+// that is outside the staging directory (by name or through a link), hashes
+// every file and requires it to be what its key says, and checks the release
+// file against the plan (every path maps to a blob in the plan, with the same
+// type and size, and the pages and kernel a release needs are there). Each
+// file is hashed again as it is read to be sent. Any mismatch stops the run
+// before, or instead of, a `PUT`.
+//
 // The release file is last in the plan and is uploaded last, after every
 // other upload has finished, so a release that is in R2 has all it names.
 // If an upload fails the script stops with a non-zero status and the Worker
@@ -29,8 +38,9 @@
 // at another API, which is how its test runs against a fake one. The token
 // is only ever sent as an `Authorization` header and is never printed.
 
-import { readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { createHash } from "node:crypto";
+import { readFileSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -127,6 +137,93 @@ export function r2(apiBase, account, bucket, token) {
   };
 }
 
+const sha256 = (data) => createHash("sha256").update(data).digest("hex");
+
+/** Every path a release must have for the page to work. */
+const REQUIRED = [
+  "index.html",
+  "Image",
+  "dist/main.js",
+  "dist/worker.js",
+  "dist/rvpod_web_bg.wasm",
+  "rootfs/manifest.json",
+  "snapshot/snapshot.json",
+  "snapshot/snapshot.bin",
+];
+
+/** The path of a plan's file, which must be inside `base` (links resolved). */
+function inside(base, file) {
+  if (typeof file !== "string" || file === "" || file.includes("\0")) throw new Error(`the plan names a file that is not a path: ${JSON.stringify(file)}`);
+  const real = realpathSync(resolve(base));
+  let target;
+  try {
+    target = realpathSync(resolve(real, file));
+  } catch {
+    throw new Error(`the plan names a file that is not there: ${file}`);
+  }
+  const rel = relative(real, target);
+  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) throw new Error(`the plan names a file outside the staging directory: ${file}`);
+  return target;
+}
+
+/**
+ * Checks a plan against the files it names, and the release file against the
+ * plan, and returns what to send: `blobs` with their verified paths, and the
+ * `release`. Throws on the first thing that is not as it should be.
+ */
+export function verifyPlan(plan, base) {
+  if (plan?.format !== 1 || !/^[0-9a-f]{16}$/.test(plan.releaseId ?? "")) throw new Error("the plan is not a plan (format or release id)");
+  if (!Array.isArray(plan.objects) || plan.objects.length < 2) throw new Error("the plan has no objects");
+  const releaseObject = plan.objects.at(-1);
+  if (releaseObject.key !== `releases/${plan.releaseId}.json`) throw new Error("the plan's last object is not its release file");
+
+  const byKey = new Map();
+  const blobs = [];
+  for (const object of plan.objects.slice(0, -1)) {
+    const match = /^blobs\/([0-9a-f]{64})$/.exec(object.key ?? "");
+    if (!match) throw new Error(`the plan has an object that is not blobs/<sha-256>: ${JSON.stringify(object.key)}`);
+    if (byKey.has(object.key)) throw new Error(`the plan has ${object.key} twice`);
+    const file = inside(base, object.file);
+    const data = readFileSync(file);
+    if (sha256(data) !== match[1]) throw new Error(`${object.file} does not hash to its key ${object.key}`);
+    if (data.length !== object.bytes) throw new Error(`${object.file} is ${data.length} bytes, the plan says ${object.bytes}`);
+    const verified = { ...object, path: file };
+    byKey.set(object.key, verified);
+    blobs.push(verified);
+  }
+
+  const releaseFile = inside(base, releaseObject.file);
+  const releaseText = readFileSync(releaseFile, "utf8");
+  let release;
+  try {
+    release = JSON.parse(releaseText);
+  } catch {
+    throw new Error("the release file is not JSON");
+  }
+  if (release?.format !== 1 || typeof release.files !== "object" || release.files === null) throw new Error("the release file is not a release");
+  for (const path of REQUIRED) if (!Object.hasOwn(release.files, path)) throw new Error(`the release has no ${path}`);
+  for (const [path, entry] of Object.entries(release.files)) {
+    const blob = byKey.get(`blobs/${entry?.sha256}`);
+    if (!blob) throw new Error(`the release maps ${path} to a blob that is not in the plan: ${entry?.sha256}`);
+    if (entry.type !== blob.type) throw new Error(`the release says ${path} is ${entry.type}, the plan says ${blob.type}`);
+    if (entry.bytes !== blob.bytes) throw new Error(`the release says ${path} is ${entry.bytes} bytes, the plan says ${blob.bytes}`);
+  }
+
+  // The page is the one with this release's paths in it, and the disk the
+  // manifest names is all there.
+  const page = byKey.get(`blobs/${release.files["index.html"].sha256}`);
+  if (!readFileSync(page.path, "utf8").includes(`content="/r/${plan.releaseId}/"`)) {
+    throw new Error("the page does not name this release");
+  }
+  const manifest = JSON.parse(readFileSync(byKey.get(`blobs/${release.files["rootfs/manifest.json"].sha256}`).path, "utf8"));
+  if (!Array.isArray(manifest.chunks)) throw new Error("the disk's manifest has no chunks");
+  for (const chunk of manifest.chunks) {
+    if (chunk !== "zero" && !byKey.has(`blobs/${chunk}`)) throw new Error(`the disk's manifest names a chunk that is not in the plan: ${chunk}`);
+  }
+
+  return { blobs, release: { ...releaseObject, path: releaseFile, sha: sha256(readFileSync(releaseFile)) } };
+}
+
 /** Runs `work` over `items`, `limit` at a time, and stops at the first failure. */
 async function pool(items, limit, work) {
   let next = 0;
@@ -151,9 +248,9 @@ async function pool(items, limit, work) {
  */
 export async function upload(plan, api, { dryRun = false, log = console.log, root: base = root } = {}) {
   const started = Date.now();
-  const release = plan.objects.at(-1);
-  if (!release?.key.startsWith("releases/")) throw new Error("the plan's last object is not the release file");
-  const blobs = plan.objects.slice(0, -1);
+  // Before anything is asked of R2: is the plan what it says?
+  const { blobs, release } = verifyPlan(plan, base);
+  log(`verified ${blobs.length} files against their hashes, and the release file against the plan`);
 
   // What is there: a listing if the API gives one, else a check per object.
   let present;
@@ -174,6 +271,8 @@ export async function upload(plan, api, { dryRun = false, log = console.log, roo
   missing.sort((a, b) => (a.key < b.key ? -1 : 1));
   const bytes = missing.reduce((n, o) => n + o.bytes, 0);
   log(`${blobs.length - missing.length} of ${blobs.length} objects already in R2; ${missing.length} to upload (${(bytes / 1e6).toFixed(1)} MB)`);
+  // Every blob the release names is in the plan (verified above), and each of
+  // those is either listed or about to be sent: nothing it names is left out.
 
   const releaseThere = await api.exists(release.key);
   if (dryRun) {
@@ -183,14 +282,21 @@ export async function upload(plan, api, { dryRun = false, log = console.log, roo
 
   let done = 0;
   await pool(missing, CONCURRENCY, async (object) => {
-    await api.put(object.key, readFileSync(resolve(base, object.file)), object.type);
+    const data = readFileSync(object.path);
+    // Hashed again as it is read to be sent: the file may have changed since it was verified.
+    if (object.key !== `blobs/${sha256(data)}`) throw new Error(`${object.file} changed since it was verified: it no longer hashes to ${object.key}`);
+    await api.put(object.key, data, object.type);
     done++;
     if (done % 50 === 0 || done === missing.length) log(`uploaded ${done} of ${missing.length}`);
   });
 
   // Last, so that a release in R2 has everything it names. A release's file
   // is the same whenever it is staged, so one that is there is left alone.
-  if (!releaseThere) await api.put(release.key, readFileSync(resolve(base, release.file)), release.type);
+  if (!releaseThere) {
+    const data = readFileSync(release.path);
+    if (sha256(data) !== release.sha) throw new Error("the release file changed since it was verified");
+    await api.put(release.key, data, release.type);
+  }
   log(`release ${plan.releaseId} ${releaseThere ? "was already in R2" : "uploaded"}; took ${((Date.now() - started) / 1000).toFixed(1)} s`);
   return { checked: blobs.length, uploaded: missing.length, bytes, releaseUploaded: !releaseThere };
 }

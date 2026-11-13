@@ -26,8 +26,10 @@
  *   so a visitor whose page predates a deploy never loses a file it asks for.
  *
  * Chunks of the root disk are named by their hash already, so
- * `/r/<any release>/rootfs/chunks/<sha-256>` needs no lookup: it is blob
- * `<sha-256>`. That also keeps a chunk fetch to one R2 read.
+ * `/r/<a release>/rootfs/chunks/<sha-256>` needs no lookup of its own: it is
+ * blob `<sha-256>`, under any release that exists (which is checked, from
+ * memory after the first time, so an invented id costs no R2 read). That
+ * keeps a chunk fetch to one R2 read.
  */
 
 /** What the Worker needs from R2: a subset of `R2Bucket`, so tests can fake it. */
@@ -68,6 +70,29 @@ const CHUNK_PATH = /^rootfs\/chunks\/([0-9a-f]{64})$/;
 const IMMUTABLE = "public, max-age=31536000, immutable";
 
 /**
+ * What the page needs, and nothing more: its own bundle and worker (a module
+ * worker, and its own copy of the policy, since a worker takes the policy of
+ * its script's response), the wasm module (`'wasm-unsafe-eval'`, not
+ * `'unsafe-eval'`), `fetch` of the kernel, disk and snapshot from the same
+ * origin, and inline styles (the page's own `<style>`, and the ones xterm.js
+ * sets from script). No frames, no forms, no plugins, no other origin, and
+ * `frame-ancestors 'none'` stops another site embedding the page, which COOP
+ * does not.
+ */
+const CSP = [
+  "default-src 'self'",
+  "script-src 'self' 'wasm-unsafe-eval'",
+  "worker-src 'self'",
+  "connect-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data:",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "form-action 'none'",
+  "frame-ancestors 'none'",
+].join("; ");
+
+/**
  * The headers every response carries, errors and 304s included. `same-origin`
  * is enough for the resource policy because the page and everything it loads
  * share an origin.
@@ -78,15 +103,29 @@ const COMMON: Record<string, string> = {
   "Cross-Origin-Resource-Policy": "same-origin",
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "no-referrer",
+  "Content-Security-Policy": CSP,
 };
 
 /**
- * Releases already read, by id. A release's file never changes, so this is
+ * Releases already read, by id. A release's file never changes, so a hit is
  * only ever a saving: one R2 read per release per isolate, not per request.
- * It holds a few small objects, so it is not bounded further than this.
+ * It holds a few small objects, so it is bounded only by a count.
+ *
+ * A release that is not there is remembered too, but briefly: a client that
+ * asks for random ids would otherwise cost an R2 read each time. Ten seconds
+ * bounds that and costs a release that is uploaded a moment after someone
+ * asked for it one short wait.
  */
-const releases = new Map<string, Promise<Release | null>>();
-const MAX_CACHED_RELEASES = 8;
+const releases = new Map<string, { value: Promise<Release | null>; until: number }>();
+const MAX_CACHED_RELEASES = 64;
+const MISS_MS = 10_000;
+
+/**
+ * Blobs known to be missing, for the same reason and the same time. Bounded,
+ * oldest first, so a flood of random hashes cannot grow it without limit.
+ */
+const missing = new Map<string, number>();
+const MAX_MISSING = 1000;
 
 function respond(status: number, extra: Record<string, string>, body: BodyInit | null = null): Response {
   return new Response(body, { status, headers: { ...COMMON, ...extra } });
@@ -116,25 +155,30 @@ async function loadRelease(bucket: Bucket, id: string): Promise<Release | null> 
 }
 
 function getRelease(bucket: Bucket, id: string): Promise<Release | null> {
-  let found = releases.get(id);
-  if (!found) {
-    if (releases.size >= MAX_CACHED_RELEASES) releases.delete(releases.keys().next().value as string);
-    found = loadRelease(bucket, id).then((release) => {
-      // A miss is not remembered: the release may be uploaded a moment later.
-      if (!release) releases.delete(id);
+  const cached = releases.get(id);
+  if (cached && cached.until > Date.now()) return cached.value;
+  if (releases.size >= MAX_CACHED_RELEASES) releases.delete(releases.keys().next().value as string);
+  const entry = { value: undefined as unknown as Promise<Release | null>, until: Infinity };
+  entry.value = loadRelease(bucket, id).then(
+    (release) => {
+      // A hit is kept for good; a miss for `MISS_MS`.
+      if (!release) entry.until = Date.now() + MISS_MS;
       return release;
-    }, (error: unknown) => {
-      releases.delete(id);
+    },
+    (error: unknown) => {
+      // R2 failed: not a fact about the release, so not remembered.
+      entry.until = 0;
       throw error;
-    });
-    releases.set(id, found);
-  }
-  return found;
+    },
+  );
+  releases.set(id, entry);
+  return entry.value;
 }
 
-/** Forgets the releases read so far. For tests. */
+/** Forgets what has been read and what is known to be missing. For tests. */
 export function forgetReleases(): void {
   releases.clear();
+  missing.clear();
 }
 
 /** True when `If-None-Match` names this ETag (or is `*`), so a 304 will do. */
@@ -168,6 +212,36 @@ function parseRange(header: string, size: number): { start: number; end: number 
   return { start, end };
 }
 
+/**
+ * A 404 under `/r/`: cached for a few seconds by the browser, so that a page
+ * that asks again and again is answered by its own cache. (Not stored at the
+ * edge: see `missingBlob`.)
+ */
+function notFoundRelease(): Response {
+  return plain(404, "not found", { "Cache-Control": "public, max-age=10" });
+}
+
+function isMissing(key: string): boolean {
+  const until = missing.get(key);
+  if (until === undefined) return false;
+  if (until > Date.now()) return true;
+  missing.delete(key);
+  return false;
+}
+
+/**
+ * Remembers that `key` is not in R2. This is a per-isolate map and not
+ * `caches.default`: it bounds what one isolate spends on hashes that are not
+ * there, with no second code path to test against a cache this sandbox lacks,
+ * and the per-isolate bound is what a rate-limiting rule on `/r/*` (see "Deploying" in the
+ * README) completes, for a client that spreads its requests over many.
+ */
+function missingBlob(key: string): Response {
+  if (missing.size >= MAX_MISSING) missing.delete(missing.keys().next().value as string);
+  missing.set(key, Date.now() + MISS_MS);
+  return notFoundRelease();
+}
+
 /** Serves blob `sha` as `type`, with the caching `cache` says. */
 async function serveBlob(
   request: Request,
@@ -187,9 +261,12 @@ async function serveBlob(
   if (matches(request.headers.get("If-None-Match"), etag)) return respond(304, base);
 
   const key = `blobs/${sha}`;
+  // Under a release the answer is remembered (`missingBlob`); the page's own is not.
+  const absent = () => (cache === IMMUTABLE ? missingBlob(key) : plain(404, "not found"));
+  if (cache === IMMUTABLE && isMissing(key)) return notFoundRelease();
   if (request.method === "HEAD") {
     const head = await env.BUCKET.head(key);
-    return head ? respond(200, { ...base, "Content-Length": String(head.size) }) : plain(404, "not found");
+    return head ? respond(200, { ...base, "Content-Length": String(head.size) }) : absent();
   }
 
   const wanted = request.headers.get("Range");
@@ -197,13 +274,13 @@ async function serveBlob(
   // a request that carries one is answered whole.
   if (wanted !== null && !request.headers.has("If-Range")) {
     const head = await env.BUCKET.head(key);
-    if (!head) return plain(404, "not found");
+    if (!head) return absent();
     const range = parseRange(wanted, head.size);
     if (range === "unsatisfiable") return respond(416, { ...base, "Content-Range": `bytes */${head.size}` });
     if (range !== "whole") {
       const length = range.end - range.start + 1;
       const part = await env.BUCKET.get(key, { range: new Headers({ Range: `bytes=${range.start}-${range.end}` }) });
-      if (!part || !("body" in part)) return plain(404, "not found");
+      if (!part || !("body" in part)) return absent();
       return respond(
         206,
         { ...base, "Content-Length": String(length), "Content-Range": `bytes ${range.start}-${range.end}/${head.size}` },
@@ -213,7 +290,7 @@ async function serveBlob(
   }
 
   const object = await env.BUCKET.get(key);
-  if (!object || !("body" in object)) return plain(404, "not found");
+  if (!object || !("body" in object)) return absent();
   return respond(200, { ...base, "Content-Length": String(object.size) }, object.body);
 }
 
@@ -239,13 +316,18 @@ export async function handle(request: Request, env: Env): Promise<Response> {
   if (!match) return plain(404, "not found");
   const [, id = "", name = ""] = match;
 
+  // Every path under `/r/` needs a release that exists (found once, then
+  // remembered, so this is not an R2 read per request), so that an invented
+  // id costs a map lookup and not a read.
+  const release = await getRelease(env.BUCKET, id);
+  if (!release) return notFoundRelease();
+
   const chunk = CHUNK_PATH.exec(name);
   if (chunk?.[1]) return serveBlob(request, env, chunk[1], "application/octet-stream", IMMUTABLE);
 
-  const release = await getRelease(env.BUCKET, id);
   // `hasOwn`, not `in` or `[]`: a path such as `constructor` is not a file.
-  const file = release && Object.hasOwn(release.files, name) ? release.files[name] : undefined;
-  if (!file) return plain(404, "not found");
+  const file = Object.hasOwn(release.files, name) ? release.files[name] : undefined;
+  if (!file) return notFoundRelease();
   return serveBlob(request, env, file.sha256, file.type, IMMUTABLE);
 }
 

@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -323,4 +323,136 @@ test("when listing fails or is not understood, objects are checked one by one", 
       fake.close();
     }
   }
+});
+
+/** An API that fails the test if it is asked anything: a bad plan is refused first. */
+const noNetwork = new Proxy({}, { get: (_, name) => () => assert.fail(`the API was called (${String(name)}) for a plan that should be refused`) });
+
+/** Stages a fake checkout and returns its plan, root and a way to rewrite the release file. */
+function staged(name) {
+  const root = join(tmp, name);
+  fakeCheckout(root);
+  const { plan } = runStage(root);
+  const releasePath = join(root, "target/deploy/release.json");
+  return { root, plan, releasePath, release: () => JSON.parse(readFileSync(releasePath, "utf8")) };
+}
+const refused = (plan, root, pattern) =>
+  assert.rejects(upload(plan, noNetwork, { root, log: () => undefined }), pattern);
+
+test("a plan file that is outside the staging directory is refused, by name or through a link", async () => {
+  const { plan, root } = staged("m1");
+  const outside = join(tmp, "m1-outside.txt");
+  writeFileSync(outside, "not for R2");
+  const bad = structuredClone(plan);
+  bad.objects[0].file = "../m1-outside.txt";
+  await refused(bad, root, /outside the staging directory/);
+  bad.objects[0].file = outside;
+  await refused(bad, root, /outside the staging directory/);
+  // A link inside the directory that leads out of it.
+  symlinkSync(outside, join(root, "link.txt"));
+  bad.objects[0].file = "link.txt";
+  await refused(bad, root, /outside the staging directory/);
+  bad.objects[0].file = "no/such/file";
+  await refused(bad, root, /not there/);
+  bad.objects[0].file = "";
+  await refused(bad, root, /not a path/);
+});
+
+test("a file that does not hash to its key, or has another size, is refused before any request", async () => {
+  const { plan, root } = staged("m2");
+  const chunk = plan.objects.find((o) => o.file.includes("chunks/"));
+  writeFileSync(join(root, chunk.file), "tampered");
+  await refused(plan, root, /does not hash to its key/);
+  const { plan: plan2, root: root2 } = staged("m3");
+  const bad = structuredClone(plan2);
+  bad.objects[0].bytes += 1;
+  await refused(bad, root2, /the plan says/);
+});
+
+test("a key that is not blobs/<sha-256>, or twice, or a wrong release key, is refused", async () => {
+  const { plan, root } = staged("m4");
+  const odd = structuredClone(plan);
+  odd.objects[0].key = "blobs/../../etc/passwd";
+  await refused(odd, root, /not blobs/);
+  const twice = structuredClone(plan);
+  twice.objects.splice(1, 0, structuredClone(twice.objects[0]));
+  await refused(twice, root, /twice/);
+  const wrong = structuredClone(plan);
+  wrong.objects.at(-1).key = "releases/0000000000000000.json";
+  await refused(wrong, root, /last object/);
+  await refused({ ...plan, releaseId: "nope" }, root, /not a plan/);
+});
+
+test("a release file that disagrees with the plan is refused", async () => {
+  const cases = [
+    ["a blob that is not in the plan", (r) => ((r.files["dist/main.js"].sha256 = sha("something else")), r), /not in the plan/],
+    ["another type", (r) => ((r.files["dist/main.js"].type = "text/html; charset=utf-8"), r), /plan says text\/javascript/],
+    ["another size", (r) => ((r.files["Image"].bytes += 1), r), /bytes, the plan says/],
+    ["a missing path", (r) => (delete r.files["snapshot/snapshot.bin"], r), /no snapshot\/snapshot\.bin/],
+    ["not a release", () => ({ format: 2 }), /not a release/],
+  ];
+  for (const [index, [name, change, pattern]] of cases.entries()) {
+    const { plan, root, releasePath, release } = staged(`n${index}`);
+    writeFileSync(releasePath, JSON.stringify(change(release())));
+    await assert.rejects(upload(plan, noNetwork, { root, log: () => undefined }), pattern, name);
+  }
+  const { plan, root, releasePath } = staged("n-json");
+  writeFileSync(releasePath, "{broken");
+  await refused(plan, root, /not JSON/);
+});
+
+test("a page that does not name its release, and a manifest that names a chunk the plan lacks, are refused", async () => {
+  const { plan, root, release } = staged("p1");
+  // A page for another release, kept consistent in the plan and the release file.
+  const page = readFileSync(join(root, "target/deploy/index.html"), "utf8").replaceAll(plan.releaseId, "ffffffffffffffff");
+  writeFileSync(join(root, "target/deploy/index.html"), page);
+  const files = release();
+  const object = plan.objects.find((o) => o.file.endsWith("index.html"));
+  const oldKey = object.key;
+  object.key = `blobs/${sha(page)}`;
+  object.bytes = Buffer.byteLength(page);
+  files.files["index.html"].sha256 = sha(page);
+  files.files["index.html"].bytes = object.bytes;
+  writeFileSync(join(root, "target/deploy/release.json"), JSON.stringify(files));
+  assert.notEqual(oldKey, object.key);
+  await refused(plan, root, /does not name this release/);
+
+  const { plan: plan2, root: root2 } = staged("p2");
+  const chunkless = structuredClone(plan2);
+  const dropped = chunkless.objects.findIndex((o) => o.file.includes("chunks/"));
+  chunkless.objects.splice(dropped, 1);
+  await refused(chunkless, root2, /names a chunk that is not in the plan/);
+});
+
+test("a file that changes after it was verified is not sent", async () => {
+  const { plan, root } = staged("q1");
+  const fake = await fakeApi();
+  try {
+    const api = r2(fake.base, "acct", "rvpod", "secret-token");
+    const chunk = plan.objects.find((o) => o.file.includes("chunks/"));
+    // Verified at the start, swapped while the listing is in flight.
+    const swapping = { ...api, list: async (prefix) => (writeFileSync(join(root, chunk.file), "swapped"), api.list(prefix)) };
+    await assert.rejects(upload(plan, swapping, { root, log: () => undefined }), /changed since it was verified/);
+    assert.ok(![...fake.objects.keys()].includes(chunk.key));
+  } finally {
+    fake.close();
+  }
+});
+
+import { planRollback } from "../rollback.mjs";
+
+const deployment = (id, percentage = 100) => ({ versions: [{ version_id: id, percentage }] });
+
+test("rollback goes to the previous version, and only if production is still this run's", () => {
+  assert.deepEqual(planRollback([deployment("a"), deployment("b")], "b"), { action: "rollback", to: "a" });
+  // Another deployment has come since: leave it.
+  const newer = planRollback([deployment("a"), deployment("b"), deployment("c")], "b");
+  assert.equal(newer.action, "skip");
+  assert.match(newer.reason, /no longer the version this run deployed/);
+  // The first deployment ever: nothing to go back to.
+  assert.match(planRollback([deployment("a")], "a").reason, /no earlier deployment/);
+  // A split (gradual) deployment is not this run's, and not a rollback target.
+  assert.equal(planRollback([deployment("a"), { versions: [{ version_id: "b", percentage: 50 }, { version_id: "a", percentage: 50 }] }], "b").action, "skip");
+  assert.equal(planRollback([{ versions: [{ version_id: "a", percentage: 50 }, { version_id: "x", percentage: 50 }] }, deployment("b")], "b").action, "skip");
+  assert.equal(planRollback([], "b").action, "skip");
 });
