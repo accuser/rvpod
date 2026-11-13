@@ -1,0 +1,20 @@
+{
+  "name": "rvpod-worker",
+  "version": "0.0.1",
+  "private": true,
+  "description": "The Cloudflare Worker that serves rvpod: the page, the bundle and the R2 objects, with the headers the page needs",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts ../test/*.test.mjs",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261026.1",
+    "@types/node": "22.20.5",
+    "typescript": "7.0.2",
+    "wrangler": "4.155.0"
+  }
+}

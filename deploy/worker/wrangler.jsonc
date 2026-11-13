@@ -1,0 +1,20 @@
+// The Worker that serves rvpod (see src/index.ts). `RELEASE_ID` is the
+// release `/` serves; `deploy/deploy.mjs` passes the real one with `--var`
+// when it deploys, so this default only names a release that does not exist
+// (and the Worker then answers 503 rather than guessing).
+//
+// There is no `routes` entry on purpose. A Custom Domain needs DNS edit
+// rights, which the deploy token does not have: attach rvpod.agilearn.co.uk
+// once in the dashboard (see "Deploying" in the README). `deploy` leaves a
+// domain attached there alone.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "rvpod",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-10-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": { "enabled": true },
+  "vars": { "RELEASE_ID": "0000000000000000" },
+  "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "rvpod" }]
+}

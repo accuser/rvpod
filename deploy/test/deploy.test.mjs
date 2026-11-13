@@ -1,0 +1,246 @@
+// stage.mjs and upload.mjs, against a small fake checkout and a fake R2 API.
+// Run with `npm test` in deploy/worker.
+
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { after, before, test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { releaseId, renderPage } from "../stage.mjs";
+import { r2, upload } from "../upload.mjs";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const stage = join(here, "..", "stage.mjs");
+const sha = (data) => createHash("sha256").update(data).digest("hex");
+
+const TEMPLATE = `<!doctype html>
+<html><head>
+<title>rvpod</title>
+<link rel="stylesheet" href="/dist/main.css" />
+</head><body><script type="module" src="/dist/main.js"></script></body></html>
+`;
+
+/** A checkout with just enough built in it. */
+function fakeCheckout(dir, { kernel = "kernel" } = {}) {
+  const put = (path, data) => {
+    mkdirSync(dirname(join(dir, path)), { recursive: true });
+    writeFileSync(join(dir, path), data);
+  };
+  put("web/index.html", TEMPLATE);
+  put("web/dist/main.js", "main");
+  put("web/dist/main.css", "css");
+  put("web/dist/worker.js", "worker");
+  put("web/dist/rvpod_web_bg.wasm", "wasm");
+  put("target/linux/Image", kernel);
+  const chunkA = "chunk a";
+  const chunkB = "chunk b";
+  put(`target/web/rootfs/chunks/${sha(chunkA)}`, chunkA);
+  put(`target/web/rootfs/chunks/${sha(chunkB)}`, chunkB);
+  put("target/web/rootfs/manifest.json", JSON.stringify({ version: 1, chunks: [sha(chunkA), "zero", sha(chunkB), sha(chunkA)] }));
+  const snapshot = "snapshot bytes";
+  put("target/web/snapshot/snapshot.bin", snapshot);
+  put("target/web/snapshot/snapshot.json", JSON.stringify({ format: 1, file: "snapshot.bin", sha256: sha(snapshot) }));
+}
+
+let tmp;
+before(() => {
+  tmp = mkdtempSync(join(tmpdir(), "rvpod-deploy-"));
+});
+after(() => rmSync(tmp, { recursive: true, force: true }));
+
+function runStage(root) {
+  const out = execFileSync("node", [stage, "--root", root], { encoding: "utf8" });
+  const dir = join(root, "target", "deploy");
+  return {
+    out,
+    plan: JSON.parse(readFileSync(join(dir, "plan.json"), "utf8")),
+    release: JSON.parse(readFileSync(join(dir, "release.json"), "utf8")),
+    page: readFileSync(join(dir, "index.html"), "utf8"),
+  };
+}
+
+test("the page names its release's paths, and the release names the page", () => {
+  const root = join(tmp, "a");
+  fakeCheckout(root);
+  const { plan, release, page } = runStage(root);
+  assert.match(plan.releaseId, /^[0-9a-f]{16}$/);
+  const base = `/r/${plan.releaseId}`;
+  assert.ok(page.includes(`<meta name="rvpod-base" content="${base}/" />`));
+  assert.ok(page.includes(`href="${base}/dist/main.css"`));
+  assert.ok(page.includes(`src="${base}/dist/main.js"`));
+  assert.ok(!page.includes('"/dist/'));
+  assert.equal(release.files["index.html"].sha256, sha(page));
+  assert.equal(release.files["dist/main.js"].sha256, sha("main"));
+  assert.equal(release.files["dist/main.js"].type, "text/javascript; charset=utf-8");
+  assert.equal(release.files["dist/rvpod_web_bg.wasm"].type, "application/wasm");
+  assert.equal(release.files["Image"].sha256, sha("kernel"));
+  assert.equal(release.files["snapshot/snapshot.bin"].type, "application/octet-stream");
+  // The chunks are objects but not release files: the Worker finds them by hash.
+  assert.ok(!Object.keys(release.files).some((p) => p.includes("chunks")));
+});
+
+test("the plan has every blob once, by hash, and the release file last", () => {
+  const root = join(tmp, "b");
+  fakeCheckout(root);
+  const { plan } = runStage(root);
+  const keys = plan.objects.map((o) => o.key);
+  assert.equal(new Set(keys).size, keys.length);
+  for (const chunk of ["chunk a", "chunk b"]) assert.ok(keys.includes(`blobs/${sha(chunk)}`));
+  assert.equal(keys.at(-1), `releases/${plan.releaseId}.json`);
+  assert.ok(keys.slice(0, -1).every((k) => /^blobs\/[0-9a-f]{64}$/.test(k)));
+  for (const o of plan.objects.slice(0, -1)) assert.equal(o.key, `blobs/${sha(readFileSync(join(root, o.file)))}`);
+  // No initramfs: a deployed page never boots it.
+  assert.ok(!plan.objects.some((o) => o.file.includes("initramfs")));
+});
+
+test("staging is deterministic, and a changed kernel is a new release", () => {
+  const a = join(tmp, "c1");
+  const b = join(tmp, "c2");
+  const c = join(tmp, "c3");
+  fakeCheckout(a);
+  fakeCheckout(b);
+  fakeCheckout(c, { kernel: "another kernel" });
+  const ra = runStage(a);
+  const rb = runStage(b);
+  const rc = runStage(c);
+  assert.equal(ra.plan.releaseId, rb.plan.releaseId);
+  assert.deepEqual(ra.release, rb.release);
+  assert.notEqual(ra.plan.releaseId, rc.plan.releaseId);
+});
+
+test("a chunk that does not hash to its name, or is missing, stops the stage", () => {
+  const root = join(tmp, "d");
+  fakeCheckout(root);
+  const chunks = join(root, "target/web/rootfs/chunks");
+  writeFileSync(join(chunks, sha("chunk a")), "tampered");
+  assert.throws(() => execFileSync("node", [stage, "--root", root], { stdio: "pipe" }), /does not hash to its name/);
+  const other = join(tmp, "e");
+  fakeCheckout(other);
+  rmSync(join(other, "target/web/rootfs/chunks", sha("chunk b")));
+  assert.throws(() => execFileSync("node", [stage, "--root", other], { stdio: "pipe" }), /did not make a chunk/);
+});
+
+test("a snapshot descriptor for another file stops the stage", () => {
+  const root = join(tmp, "f");
+  fakeCheckout(root);
+  writeFileSync(join(root, "target/web/snapshot/snapshot.json"), JSON.stringify({ format: 1, sha256: "0".repeat(64) }));
+  assert.throws(() => execFileSync("node", [stage, "--root", root], { stdio: "pipe" }), /snapshot\.json's sha256/);
+});
+
+test("a template that has changed shape is refused, not published", () => {
+  assert.throws(() => renderPage("<title>rvpod</title>", "0123456789abcdef"), /no longer contains/);
+  assert.equal(releaseId(["b 2", "a 1"]), releaseId(["a 1", "b 2"]));
+});
+
+/** A fake of the R2 object API: GET (404 when missing), PUT, and counts. */
+async function fakeApi(options = {}) {
+  const objects = new Map();
+  const log = [];
+  let failures = options.failFirstPuts ?? 0;
+  const server = createServer(async (request, response) => {
+    const match = /^\/accounts\/acct\/r2\/buckets\/rvpod\/objects\/(.+)$/.exec(request.url ?? "");
+    const key = match?.[1];
+    if (request.headers.authorization !== "Bearer secret-token" || !key) {
+      response.writeHead(403).end();
+      return;
+    }
+    log.push(`${request.method} ${key}`);
+    if (request.method === "GET") {
+      if (objects.has(key)) response.writeHead(200).end(objects.get(key));
+      else response.writeHead(404).end("{}");
+    } else if (request.method === "PUT") {
+      const parts = [];
+      for await (const part of request) parts.push(part);
+      if (failures > 0) {
+        failures--;
+        response.writeHead(503, { "retry-after": "0" }).end();
+        return;
+      }
+      objects.set(key, Buffer.concat(parts));
+      response.writeHead(200, { "content-type": "application/json" }).end("{}");
+    } else {
+      response.writeHead(405).end();
+    }
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  return { objects, log, base, close: () => server.close() };
+}
+
+test("upload sends what is missing, release file last, and skips what is there", async () => {
+  const root = join(tmp, "g");
+  fakeCheckout(root);
+  const { plan } = runStage(root);
+  const fake = await fakeApi();
+  try {
+    const api = r2(fake.base, "acct", "rvpod", "secret-token");
+    const first = await upload(plan, api, { root, log: () => undefined });
+    assert.equal(first.uploaded, plan.objects.length - 1);
+    assert.equal(first.releaseUploaded, true);
+    assert.equal(fake.objects.size, plan.objects.length);
+    assert.equal(fake.log.filter((l) => l.startsWith("PUT")).at(-1), `PUT releases/${plan.releaseId}.json`);
+    // Every blob is stored under the hash of what it holds.
+    for (const [key, data] of fake.objects) {
+      if (key.startsWith("blobs/")) assert.equal(key, `blobs/${sha(data)}`);
+    }
+
+    // Again: everything is there, so nothing is sent.
+    fake.log.length = 0;
+    const second = await upload(plan, api, { root, log: () => undefined });
+    assert.deepEqual([second.uploaded, second.releaseUploaded], [0, false]);
+    assert.ok(!fake.log.some((l) => l.startsWith("PUT")));
+
+    // A new kernel uploads the kernel, the page and the release, and nothing else.
+    const other = join(tmp, "h");
+    fakeCheckout(other, { kernel: "a newer kernel" });
+    const next = runStage(other).plan;
+    fake.log.length = 0;
+    const third = await upload(next, api, { root: other, log: () => undefined });
+    assert.equal(third.uploaded, 2); // the kernel and the new page
+    assert.equal(third.releaseUploaded, true);
+    assert.equal(fake.log.filter((l) => l.startsWith("PUT")).length, 3);
+  } finally {
+    fake.close();
+  }
+});
+
+test("a dry run sends nothing", async () => {
+  const root = join(tmp, "i");
+  fakeCheckout(root);
+  const { plan } = runStage(root);
+  const fake = await fakeApi();
+  try {
+    await upload(plan, r2(fake.base, "acct", "rvpod", "secret-token"), { dryRun: true, root, log: () => undefined });
+    assert.equal(fake.objects.size, 0);
+  } finally {
+    fake.close();
+  }
+});
+
+test("a throttled or failing upload is retried, and a refusal stops the run without the token in the message", async () => {
+  const root = join(tmp, "j");
+  fakeCheckout(root);
+  const { plan } = runStage(root);
+  const flaky = await fakeApi({ failFirstPuts: 3 });
+  try {
+    await upload(plan, r2(flaky.base, "acct", "rvpod", "secret-token"), { root, log: () => undefined });
+    assert.equal(flaky.objects.size, plan.objects.length);
+  } finally {
+    flaky.close();
+  }
+  const refusing = await fakeApi();
+  try {
+    await assert.rejects(
+      upload(plan, r2(refusing.base, "acct", "rvpod", "wrong-token"), { root, log: () => undefined }),
+      (error) => /HTTP 403/.test(error.message) && !error.message.includes("wrong-token"),
+    );
+    assert.equal(refusing.objects.size, 0);
+  } finally {
+    refusing.close();
+  }
+});
