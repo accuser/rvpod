@@ -90,6 +90,8 @@ impl Side {
             .add_virtio(Box::new(Rng::new(Box::new(Sequence(entropy.clone())))))
             .unwrap();
         machine.add_agent_channel().unwrap();
+        // The host's setting, not saved in a snapshot.
+        machine.hart.sbi_in_host = true;
         if let Some((kernel, initrd)) = kernel {
             machine
                 .boot_linux(&LinuxImage {

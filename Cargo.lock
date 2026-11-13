@@ -177,6 +177,7 @@ dependencies = [
 name = "rvpod-agent"
 version = "0.0.1"
 dependencies = [
+ "libc",
  "rvpod-agent-protocol",
 ]
 

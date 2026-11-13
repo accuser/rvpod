@@ -393,13 +393,63 @@ fn a_damaged_section_found_after_the_disks_changed_puts_them_back() {
 }
 
 #[test]
-fn the_emulator_version_names_the_commit_or_the_sources() {
-    let (crate_version, build) = EMULATOR_VERSION.split_once('+').unwrap();
-    assert_eq!(crate_version, env!("CARGO_PKG_VERSION"));
+fn the_emulator_version_is_a_source_identity_with_the_commit_for_display() {
     let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
-    let ok = match build.split_once("-dirty-") {
-        Some((commit, hash)) => hex(commit, 12) && hex(hash, 16),
-        None => hex(build, 12) || build.strip_prefix("src-").is_some_and(|h| hex(h, 16)),
+    let (identity, display) = EMULATOR_VERSION.split_once(' ').unwrap();
+    assert!(hex(identity, 16), "{EMULATOR_VERSION}");
+    assert_eq!(identity, STATE_IDENTITY);
+    assert_eq!(identity_of(EMULATOR_VERSION), STATE_IDENTITY);
+    let (crate_version, build) = display.split_once('+').unwrap();
+    assert_eq!(crate_version, env!("CARGO_PKG_VERSION"));
+    let commit = build.strip_suffix("-dirty").unwrap_or(build);
+    assert!(hex(commit, 12) || commit == "unknown", "{EMULATOR_VERSION}");
+}
+
+#[test]
+fn only_the_identity_is_compared_not_the_commit_shown_beside_it() {
+    let (a, disk) = machine(ID);
+    let save = |version: &str| {
+        save_for(
+            version,
+            &a,
+            &mut [DiskSlot {
+                slot: 0,
+                disk: &mut disk.clone(),
+            }],
+            &PureRust,
+        )
+        .unwrap()
     };
-    assert!(ok, "{EMULATOR_VERSION}");
+    // The same state sources built from another commit, or a dirty tree.
+    for other in [
+        format!("{STATE_IDENTITY} 0.0.1+000000000000"),
+        format!("{STATE_IDENTITY} 9.9.9+000000000000-dirty"),
+        format!("{STATE_IDENTITY} unknown"),
+    ] {
+        let bytes = save(&other);
+        let snapshot = Snapshot::parse(&bytes).expect(&other);
+        assert_eq!(snapshot.emulator(), other, "the display part is kept");
+    }
+    // Other sources, whatever the commit says.
+    let bytes = save("0000000000000000 0.0.1+0123456789ab");
+    assert!(matches!(
+        Snapshot::parse(&bytes),
+        Err(Error::EmulatorMismatch { .. })
+    ));
+}
+
+#[test]
+fn a_hosts_ebreak_and_sbi_settings_survive_a_restore() {
+    // The host's configuration of the hart is not in the snapshot, so a
+    // restore must leave a machine's as it is, whichever way it is set.
+    for host_setting in [true, false] {
+        let (a, disk_a) = machine(ID);
+        let bytes = snapshot_of(&a, &disk_a);
+        let (mut b, disk_b) = machine(ID);
+        b.hart.ebreak_halts = host_setting;
+        b.hart.sbi_in_host = host_setting;
+        restore_into(&bytes, &mut b, &disk_b).unwrap();
+        assert_eq!(b.hart.ebreak_halts, host_setting);
+        assert_eq!(b.hart.sbi_in_host, host_setting);
+    }
 }

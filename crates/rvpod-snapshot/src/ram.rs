@@ -123,8 +123,11 @@ fn parse(section: &[u8]) -> Result<Shape<'_>, StateError> {
         lengths,
         frames,
     };
-    let total: usize = shape.lengths.iter().sum();
-    if total != frames.len() {
+    // Summed in u64: on a 32-bit target (WebAssembly) a few large lengths
+    // would wrap a usize sum round to the frames' real size. Once the total
+    // is right, no running offset below can overflow.
+    let total: u64 = shape.lengths.iter().map(|&len| len as u64).sum();
+    if total != frames.len() as u64 {
         return Err(StateError::Invalid("the frame lengths do not add up"));
     }
     for stretch in 0..stretches {
@@ -258,6 +261,30 @@ mod tests {
         assert_eq!(decode(&section, ram.len()).unwrap(), ram);
         // Encoding is deterministic.
         assert_eq!(encode(&ram, &PureRust), section);
+    }
+
+    #[test]
+    fn frame_lengths_that_would_wrap_a_32_bit_sum_are_an_error_not_a_panic() {
+        // Two stretches, each claiming 2 GiB of frame, with no frame bytes:
+        // the lengths add up to 4 GiB, which is 0 in a 32-bit sum, the size
+        // of the (empty) frames. Run on wasm32 (wasip1), where `usize` is 32
+        // bits, this used to wrap and then slice out of range.
+        let mut w = Writer::new();
+        w.u32(PAGE as u32);
+        w.u32(FRAME_PAGES as u32);
+        w.u64(2 * FRAME_PAGES as u64);
+        let mut bitmap = vec![0u8; 2 * FRAME_PAGES / 8];
+        bitmap[0] = 1;
+        bitmap[FRAME_PAGES / 8] = 1;
+        w.raw(&bitmap);
+        w.u32(0x8000_0000);
+        w.u32(0x8000_0000);
+        let section = w.into_vec();
+        assert!(matches!(info(&section), Err(StateError::Invalid(_))));
+        assert!(matches!(
+            check(&section, 2 * FRAME_PAGES * PAGE),
+            Err(Error::Corrupt { .. })
+        ));
     }
 
     #[test]

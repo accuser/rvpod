@@ -373,6 +373,9 @@ impl Machine {
             }
         }
 
+        // The host's configuration of the hart is not in the snapshot.
+        hart.ebreak_halts = self.hart.ebreak_halts;
+        hart.sbi_in_host = self.hart.sbi_in_host;
         self.hart = hart;
         let bus = &mut self.bus;
         bus.mtime = platform.mtime;

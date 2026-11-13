@@ -16,15 +16,21 @@
 //!
 //! After a restore the guest's agent does not send `Ready` again: a host
 //! sends `Ping` and waits for `Pong` ([`Agent`]).
+//!
+//! Every guest restored from one snapshot starts with the same kernel
+//! random-number state, so [`restore`] makes the agent reseed it, with bytes
+//! from the host's generator, before it returns and before anything else is
+//! said to the guest ([`Board::reseed`]). [`restore_unseeded`] is the
+//! restore alone, for tests and tools that need the state as it was saved.
 
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rvpod_agent_protocol::{Deframer, Request, Response, frame};
+use rvpod_agent_protocol::{Deframer, RESEED_MAX, RESEED_MIN, Request, Response, frame};
 use rvpod_devices::virtio::Block;
-use rvpod_devices::virtio::Rng;
+use rvpod_devices::virtio::{Entropy, Rng};
 use rvpod_machine::{LinuxImage, Machine, Outcome};
 use rvpod_snapshot::{Compressor, DiskSlot, Snapshot};
 use rvpod_storage::manifest::to_hex;
@@ -34,6 +40,20 @@ use rvpod_storage::{
 };
 
 use crate::host::{FileDisk, OsEntropy};
+
+/// How many bytes of host entropy a restore sends the guest (at least
+/// [`RESEED_MIN`]: 512 bits is the kernel's generator's whole key and more).
+pub const RESEED_BYTES: usize = 64;
+const _: () = assert!(RESEED_BYTES >= RESEED_MIN && RESEED_BYTES <= RESEED_MAX);
+
+/// What the guest's agent did with the entropy of a reseed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reseeded {
+    /// The kernel credited the bytes as entropy.
+    pub credited: bool,
+    /// The kernel's generator reseeded from them at once.
+    pub reseeded: bool,
+}
 
 /// Steps between the host's looks at the machine while it waits.
 const SLICE: u64 = 500_000;
@@ -157,6 +177,8 @@ pub fn image_identity(path: &str) -> Result<[u8; 32], String> {
 pub struct Board {
     pub machine: Machine,
     pub disks: Vec<HostDisk>,
+    /// Set by [`restore`] once the guest has been reseeded.
+    pub reseeded: Option<Reseeded>,
 }
 
 impl Board {
@@ -185,7 +207,15 @@ impl Board {
             Err(e) => eprintln!("rvpod: no virtio-rng device: /dev/urandom: {e}"),
         }
         machine.add_agent_channel().map_err(|e| e.to_string())?;
-        Ok(Self { machine, disks })
+        // A Linux guest makes its SBI calls to the host. A snapshot does not
+        // carry this (it is the host's setting), so a restored board needs it
+        // as much as a booted one.
+        machine.hart.sbi_in_host = true;
+        Ok(Self {
+            machine,
+            disks,
+            reseeded: None,
+        })
     }
 
     /// Runs the machine for one slice and serves what its disks wait for.
@@ -214,7 +244,39 @@ impl Board {
         rvpod_snapshot::save(&self.machine, &mut slots, compressor)
     }
 
-    /// Restores `snapshot` into the machine and its disks.
+    /// Has the guest's agent mix `entropy` into the kernel's random-number
+    /// generator, and waits for its answer. Run the guest only through
+    /// this, so nothing else is said to it first.
+    ///
+    /// # Errors
+    /// The guest did not answer in time, stopped, or its agent refused (an
+    /// agent too old to know the request says so).
+    pub fn reseed(&mut self, entropy: &[u8], limits: Limits) -> Result<Reseeded, String> {
+        const ID: u32 = 1;
+        let mut agent = Agent::default();
+        Agent::send(
+            &mut self.machine,
+            &Request::Reseed {
+                id: ID,
+                entropy: entropy.to_vec(),
+            },
+        );
+        match wait_for_agent(self, &mut agent, limits, "Reseeded", &mut |_| {})? {
+            Response::Reseeded {
+                id: ID,
+                credited,
+                reseeded,
+            } => Ok(Reseeded { credited, reseeded }),
+            Response::Error { message, .. } => {
+                Err(format!("the guest's agent could not reseed it: {message}"))
+            }
+            other => Err(format!("the agent answered a reseed with {other:?}")),
+        }
+    }
+
+    /// Restores `snapshot` into the machine and its disks. The guest's
+    /// random-number state is then the same as every other restore of it;
+    /// see [`Board::reseed`] and [`restore`].
     ///
     /// # Errors
     /// The snapshot crate's reason; the machine and disks are then as they
@@ -479,7 +541,7 @@ fn classify(error: &rvpod_snapshot::Error) -> RestoreFailure {
 /// # Errors
 /// [`RestoreFailure::Stale`] for a snapshot this build cannot use;
 /// [`RestoreFailure::Failed`] for anything else.
-pub fn restore(
+pub fn restore_unseeded(
     bytes: &[u8],
     ram_mib: Option<usize>,
     disks: &[DiskSpec],
@@ -491,6 +553,38 @@ pub fn restore(
     };
     let mut board = Board::new(ram_mib, disks).map_err(RestoreFailure::Failed)?;
     board.restore(&snapshot).map_err(|e| classify(&e))?;
+    Ok(board)
+}
+
+/// [`restore_unseeded`], then reseeds the guest's kernel random-number
+/// generator from the host's (see [`Board::reseed`]) before anything else
+/// talks to it. Use this for a guest that will run: otherwise every guest
+/// restored from the snapshot would produce the same "random" numbers, keys
+/// and identifiers.
+///
+/// # Errors
+/// As [`restore_unseeded`]; [`RestoreFailure::Failed`] if the host has no
+/// entropy to send or the guest's agent does not reseed it.
+pub fn restore(
+    bytes: &[u8],
+    ram_mib: Option<usize>,
+    disks: &[DiskSpec],
+) -> Result<Board, RestoreFailure> {
+    let mut board = restore_unseeded(bytes, ram_mib, disks)?;
+    let mut entropy = [0u8; RESEED_BYTES];
+    let mut source = OsEntropy::open().map_err(|e| {
+        RestoreFailure::Failed(format!("no host entropy to reseed the guest with: {e}"))
+    })?;
+    if !source.fill(&mut entropy) {
+        return Err(RestoreFailure::Failed(
+            "the host's random-number generator failed".to_owned(),
+        ));
+    }
+    let limits = Limits::new(2_000_000_000, Duration::from_mins(1));
+    let reseeded = board
+        .reseed(&entropy, limits)
+        .map_err(RestoreFailure::Failed)?;
+    board.reseeded = Some(reseeded);
     Ok(board)
 }
 

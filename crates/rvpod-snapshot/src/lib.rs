@@ -17,7 +17,7 @@
 //! | --- | --- |
 //! | magic, `RVPODSNP` | 8 bytes |
 //! | format version ([`FORMAT_VERSION`]) | `u32` |
-//! | emulator version ([`EMULATOR_VERSION`]) | `u32` length, then UTF-8 |
+//! | emulator version ([`EMULATOR_VERSION`]); only its first word, the source identity, is compared | `u32` length, then UTF-8 |
 //! | number of sections | `u32` |
 //! | per section: tag (4 bytes), absolute offset (`u64`), length (`u64`), CRC-32 of the section (`u32`) | 24 bytes each |
 //! | CRC-32 of every byte above | `u32` |
@@ -85,17 +85,37 @@ pub const MAGIC: [u8; 8] = *b"RVPODSNP";
 /// changes, in the container or in any component's encoding.
 pub const FORMAT_VERSION: u32 = 1;
 
-/// The emulator build a snapshot belongs to: the crate version and, after a
-/// `+`, the git commit it was built from (`abc123def456`), or for a tree with
-/// uncommitted changes to its sources the commit and a hash of the sources
-/// as built (`abc123def456-dirty-<hash>`), or with no git of its own
-/// `src-<hash>`. The hash covers every file under `crates/` and the
-/// workspace manifest and lock file, and the build script reruns when any of
-/// them, or git's record of what is checked out, changes (see `build.rs`).
-/// A snapshot is rejected by any other build, because its encodings and the
-/// emulator's behaviour may differ.
-pub const EMULATOR_VERSION: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+", env!("RVPOD_GIT_VERSION"));
+/// The emulator build a snapshot belongs to, as the header records it:
+/// `<identity> <crate version>+<build>`.
+///
+/// Only the identity, the part before the space ([`STATE_IDENTITY`]), is
+/// compared. It is a hash of the sources of the crates that define saved
+/// state (`rvpod-core`, `-devices`, `-machine`, `-state`, `-snapshot`,
+/// `-storage`: each one's `src/` and `Cargo.toml`), so it is the same for
+/// every commit that leaves them alone, and for a clean tree, a modified one
+/// and a source tarball alike, on every target (see `build.rs`). The rest is
+/// for people: the crate version and the git commit (`abc123def456`, with
+/// `-dirty` for uncommitted changes to the sources, or `unknown` without
+/// git). A snapshot is rejected by any build with another identity, because
+/// its encodings and the emulator's behaviour may differ.
+pub const EMULATOR_VERSION: &str = concat!(
+    env!("RVPOD_STATE_IDENTITY"),
+    " ",
+    env!("CARGO_PKG_VERSION"),
+    "+",
+    env!("RVPOD_BUILD")
+);
+
+/// What of [`EMULATOR_VERSION`] is compared: a hash of the state-defining
+/// sources.
+pub const STATE_IDENTITY: &str = env!("RVPOD_STATE_IDENTITY");
+
+/// The compared part of an emulator version string: what precedes the first
+/// space. A string with no space is all identity.
+#[must_use]
+pub fn identity_of(version: &str) -> &str {
+    version.split(' ').next().unwrap_or(version)
+}
 
 /// The virtio device ID of a disk.
 const VIRTIO_BLOCK: u32 = 2;
@@ -405,7 +425,7 @@ impl<'a> Snapshot<'a> {
         }
         let version = bytes.get(16..16 + version_len).ok_or(Error::Truncated)?;
         let found = String::from_utf8_lossy(version).into_owned();
-        if found != expected {
+        if identity_of(&found) != identity_of(expected) {
             return Err(Error::EmulatorMismatch {
                 found,
                 expected: expected.to_owned(),

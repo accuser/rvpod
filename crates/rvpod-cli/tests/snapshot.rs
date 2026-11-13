@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 
 use rvpod_agent_protocol::{Request, Response, VERSION};
 use rvpod_cli::snapshot::{
-    self, Agent, Board, Build, Built, DiskSource, DiskSpec, Limits, RestoreFailure, wait_for_agent,
+    self, Agent, Board, Build, Built, DiskSource, DiskSpec, Limits, Reseeded, RestoreFailure,
+    wait_for_agent,
 };
 use rvpod_snapshot::{Error, Snapshot};
 use rvpod_storage::chunk_image;
@@ -156,7 +157,8 @@ fn a_restored_alpine_answers_the_agent_and_keeps_what_it_writes() {
     // Restore into a fresh machine with fresh stores, and time it to the
     // agent's Pong.
     let started = Instant::now();
-    let mut board = snapshot::restore(&built.bytes, None, &specs).expect("the snapshot restores");
+    let mut board =
+        snapshot::restore_unseeded(&built.bytes, None, &specs).expect("the snapshot restores");
     let restored = started.elapsed();
     // Saving the restored machine again gives the same bytes.
     let again = board.save(&*snapshot::compressor(3)).unwrap();
@@ -209,6 +211,70 @@ fn a_restored_alpine_answers_the_agent_and_keeps_what_it_writes() {
     assert_eq!((status, out.trim()), (0, "42"));
 }
 
+/// 32 bytes from the guest's `/dev/urandom`, as hex.
+fn urandom(board: &mut Board, agent: &mut Agent, id: u32) -> String {
+    let (status, out) = run_command(
+        board,
+        agent,
+        id,
+        &["sh", "-c", "head -c 32 /dev/urandom | od -An -tx1"],
+    );
+    assert_eq!(status, 0);
+    let hex: String = out.split_whitespace().collect();
+    assert_eq!(hex.len(), 64, "{out:?}");
+    hex
+}
+
+#[test]
+fn restored_guests_do_not_share_random_numbers() {
+    let Some((built, _, rootfs)) = built() else {
+        return;
+    };
+    let specs = [image_spec(rootfs)];
+
+    // Control: restored with no reseed (nothing but the state saved), two
+    // guests draw the very same bytes from /dev/urandom. This is the
+    // cloning problem, and it is what makes the next half mean something.
+    let drawn = |seed: bool| {
+        let started = Instant::now();
+        let mut board = if seed {
+            snapshot::restore(&built.bytes, None, &specs).unwrap()
+        } else {
+            snapshot::restore_unseeded(&built.bytes, None, &specs).unwrap()
+        };
+        println!(
+            "restore {} the reseed: {:.0} ms",
+            if seed { "with" } else { "without" },
+            started.elapsed().as_secs_f64() * 1e3
+        );
+        let mut agent = Agent::default();
+        if seed {
+            // The reseed is the first thing said to the guest, and the real
+            // kernel took it: credited, and the generator reseeded.
+            assert_eq!(
+                board.reseeded,
+                Some(Reseeded {
+                    credited: true,
+                    reseeded: true
+                })
+            );
+        }
+        ping(&mut board, &mut agent);
+        urandom(&mut board, &mut agent, 20)
+    };
+    let (a, b) = (drawn(false), drawn(false));
+    assert_eq!(a, b, "without a reseed, two restores drew different bytes");
+
+    // With the reseed restore does, they differ, from each other and from
+    // what an unseeded restore draws.
+    let (c, d) = (drawn(true), drawn(true));
+    assert_ne!(c, d, "two reseeded restores drew the same bytes");
+    assert!(
+        c != a && d != a,
+        "a reseeded restore drew the unseeded bytes"
+    );
+}
+
 #[test]
 fn a_snapshot_restores_over_a_chunked_copy_of_the_same_image() {
     let Some((built, _, rootfs)) = built() else {
@@ -255,7 +321,7 @@ fn a_snapshot_restores_over_a_chunked_copy_of_the_same_image() {
     assert_eq!(status, 0);
     assert!(out.starts_with("3.24."), "{out}");
     // And the same snapshot again over the chunked disk is byte-identical.
-    let fresh = snapshot::restore(&built.bytes, None, &specs).unwrap();
+    let fresh = snapshot::restore_unseeded(&built.bytes, None, &specs).unwrap();
     assert!(
         fresh.save(&*snapshot::compressor(3)).unwrap() == built.bytes,
         "a restore over the chunked disk saves differently"

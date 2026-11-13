@@ -72,7 +72,12 @@ pub struct Hart {
 /// Not saved, because they are pure optimisations: the decoded-instruction
 /// cache and the TLB. [`Hart::load_state`] flushes both. Everything the guest
 /// can observe is: registers, `pc`, privilege, every CSR, the LR/SC
-/// reservation, and the host-visible flags.
+/// reservation and the `WFI` flag.
+///
+/// Also not saved: [`Hart::ebreak_halts`] and [`Hart::sbi_in_host`]. They
+/// are the host's configuration of the machine (how it services `EBREAK` and
+/// `ECALL`), not something the guest can observe, so the host sets them when
+/// it builds the machine, and a restore leaves them as they are.
 impl Hart {
     /// Writes the hart's state.
     pub fn save_state(&self, w: &mut Writer) {
@@ -86,8 +91,6 @@ impl Hart {
         w.u8(self.privilege as u8);
         self.csr.save_state(w);
         w.u64(self.instret);
-        w.bool(self.ebreak_halts);
-        w.bool(self.sbi_in_host);
         w.bool(self.waiting);
         w.opt_u64(self.reservation);
     }
@@ -116,8 +119,6 @@ impl Hart {
         };
         let csr = Csrs::load_state(r)?;
         let instret = r.u64()?;
-        let ebreak_halts = r.bool()?;
-        let sbi_in_host = r.bool()?;
         let waiting = r.bool()?;
         let reservation = r.opt_u64()?;
         if x[0] != 0 {
@@ -129,8 +130,6 @@ impl Hart {
         self.privilege = privilege;
         self.csr = csr;
         self.instret = instret;
-        self.ebreak_halts = ebreak_halts;
-        self.sbi_in_host = sbi_in_host;
         self.waiting = waiting;
         self.reservation = reservation;
         self.flush_decode_cache();

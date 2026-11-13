@@ -290,8 +290,13 @@ fn restore_or_boot(args: &Args, path: &str) -> Result<(Machine, Vec<HostDisk>), 
     match snapshot::restore(&bytes, args.ram_mib, &args.disks) {
         Ok(board) => {
             eprintln!(
-                "rvpod: restored {path} in {:.0} ms; changes to the disks are not kept",
-                started.elapsed().as_secs_f64() * 1e3
+                "rvpod: restored {path} in {:.0} ms ({}); changes to the disks are not kept",
+                started.elapsed().as_secs_f64() * 1e3,
+                match board.reseeded {
+                    Some(r) if r.credited && r.reseeded => "guest reseeded",
+                    Some(_) => "guest reseeded without credit",
+                    None => "guest not reseeded",
+                }
             );
             Ok((board.machine, board.disks))
         }

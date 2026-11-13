@@ -157,8 +157,9 @@ starts on the virtio-console port (`/dev/hvc1`) the host adds with
 `Machine::add_agent_channel`. The agent announces itself with a
 `Ready` message; the host then sends framed requests
 (`rvpod-agent-protocol`) to ping it, run a command (with an optional
-timeout) and collect its status and output (up to 1 MiB per stream), or
-power the guest off. Frames start with a magic marker, so stray bytes are
+timeout) and collect its status and output (up to 1 MiB per stream), mix
+fresh random bytes into the kernel's generator (`Reseed`, see "After a
+restore"), or power the guest off. Frames start with a magic marker, so stray bytes are
 skipped rather than ending the session, and init restarts the agent if it
 exits. The agent is built for the guest
 with `cargo build --release -p rvpod-agent --target
@@ -186,7 +187,7 @@ cargo test --release -p rvpod-machine --test linux_boot -- --nocapture --test-th
 
 A snapshot is the whole machine at one instant, with the disk changes the guest
 had made by then, in one file. Alpine boots to a prompt in about 2.3 s natively
-and its snapshot restores, and the agent answers a `Ping`, in under 100 ms.
+and its snapshot restores, and the agent answers a `Ping`, in about 150 to 190 ms.
 
 ```sh
 # Build one: boots to the guest agent's Ready, runs sync, writes the file.
@@ -218,7 +219,7 @@ decoded:
 | --- | --- |
 | magic `RVPODSNP` | 8 bytes |
 | format version | `u32` (1) |
-| emulator version | `u32` length, then UTF-8: the crate version and the build's identity: the git commit (`0.0.1+ddd142829437`), or, if the sources have uncommitted changes, the commit and a hash of the sources as built (`...-dirty-<16 hex digits>`), or with no git `src-<hash>`; see below |
+| emulator version | `u32` length, then UTF-8: `<identity> <crate version>+<build>`, e.g. `0123456789abcdef 0.0.1+ddd142829437`. Only the identity, the first word, is compared; see below |
 | number of sections | `u32` |
 | per section: tag, absolute offset, length, CRC-32 of its bytes | 4 bytes, `u64`, `u64`, `u32` |
 | CRC-32 of everything above | `u32` |
@@ -259,17 +260,32 @@ fail on a frame the first accepted (decoding is deterministic); if the host runs
 out of memory there, the machine is not usable and must be discarded.
 
 The emulator version is what stops a snapshot from one build being restored by
-another whose state layout differs. `build.rs` computes it and reruns whenever
-the sources under `crates/`, the workspace manifest, `Cargo.lock` or git's
-record of the checkout (the index, `HEAD`, the branch it names, packed refs)
-changes, so editing a file and rebuilding changes it. A clean tree is its
-commit. A tree with uncommitted changes to those sources (new files count) is
-the commit plus an FNV-1a hash of the sources, so two different edits of one
-commit do not match each other. With no git of its own (a source tarball) the
-version is `src-<hash>`: two such builds match exactly when their sources do,
-which is when their state layouts do, so they accept each other's snapshots
-and a modified copy does not. The hash tells builds apart; it is not
-tamper-proofing, and does not cover the toolchain.
+another whose state layout differs. What is compared is its **identity**: a
+hash of the sources of the crates that define saved state (`rvpod-core`,
+`-devices`, `-machine`, `-state`, `-snapshot` and `-storage`: each one's `src/`
+and `Cargo.toml`). The same rule applies to a clean tree, a tree with
+uncommitted changes and a source tarball with no git, and to every target, so
+the wasm build of the same sources has the same identity as the native build
+that wrote a snapshot. The git commit (with `-dirty` for uncommitted changes to
+the sources, or `unknown`) follows it for display and is never compared.
+
+The hash is FNV-1a over each file in path order: the length and bytes of its
+`/`-separated path relative to `crates/`, then the length and bytes of its
+contents with CRLF read as LF (so a Windows checkout agrees with a Linux one).
+Every piece is length-prefixed, so two different sets of files cannot feed it
+the same bytes. It tells builds apart; it is not tamper-proofing, and it does
+not cover the toolchain. `build.rs` reruns when any hashed file changes, and
+when git's record of the checkout does (for the displayed commit).
+
+**This is what drives 6c's deploy pipeline.** A snapshot stays valid across
+every commit and merge that leaves those six crates alone: a README or `web/`
+change, a CI tweak, a squash merge that rewrites the commit hash. A snapshot
+built and tested on a branch is the one `main` loads after the merge, and the
+snapshot and the wasm need not be built from the same commit, only from the
+same state sources. It also means a change to those crates, even a comment or
+a test in one, invalidates published snapshots until they are rebuilt. A host
+that gets the mismatch falls back to a cold boot. `rvpod snapshot-info` prints
+the full string.
 
 zstd is decoded with `ruzstd`, which is pure Rust and builds for
 `wasm32-unknown-unknown`, so the browser can read the same file. Encoding is the
@@ -283,7 +299,7 @@ the Alpine boot's RAM: 4.8 MiB against 3.1 MiB at zstd level 3).
 
 | | Saved | Not saved |
 | --- | --- | --- |
-| Hart | `x` and `f` registers, `pc`, privilege, `instret`; every CSR (`mstatus`, `satp`, `mtvec`/`stvec`, `mepc`/`sepc`, `mcause`/`scause`, `mtval`/`stval`, `mie`, both halves of `mip`, `medeleg`/`mideleg`, `fcsr` as `fflags` and `frm`, `mcycle`/`minstret`, `time`, `stimecmp`, `mcounteren`/`scounteren`, `menvcfg`/`senvcfg`, `mscratch`/`sscratch`); the LR/SC reservation; the `WFI` and SBI-in-host flags | The TLB and the decoded-instruction cache: pure optimisations, flushed on restore. PMP is not implemented (it reads as zero), so there is nothing to save |
+| Hart | `x` and `f` registers, `pc`, privilege, `instret`; every CSR (`mstatus`, `satp`, `mtvec`/`stvec`, `mepc`/`sepc`, `mcause`/`scause`, `mtval`/`stval`, `mie`, both halves of `mip`, `medeleg`/`mideleg`, `fcsr` as `fflags` and `frm`, `mcycle`/`minstret`, `time`, `stimecmp`, `mcounteren`/`scounteren`, `menvcfg`/`senvcfg`, `mscratch`/`sscratch`); the LR/SC reservation; the `WFI` flag | The TLB and the decoded-instruction cache: pure optimisations, flushed on restore. `Hart::ebreak_halts` and `Hart::sbi_in_host`: the host's configuration of the machine, not guest state, so a restore keeps whatever the host set (a Linux host sets `sbi_in_host` when it builds the machine, as `Board::new` does). PMP is not implemented (it reads as zero), so there is nothing to save |
 | Platform | `mtime`, the SBI timer deadline, the external interrupt lines and the recompute flag, `tohost`, CLINT `msip` and `mtimecmp`, PLIC priorities, levels, pending, in-service, enables and thresholds, UART registers and FIFOs including unread output | `Machine::pace_idle`: the host's choice |
 | virtio slot | `Status`, feature selectors and the features the driver accepted, queue selector, interrupt status, every queue's size, `ready`, descriptor, available and used addresses, `next_avail` and `next_used`; the console's two buffers | The host backends: a disk's contents, the entropy source, the host end of the agent channel. The host attaches them again, and a restore checks the layout (kinds, order, a disk's capacity, read-only flag and serial) first |
 | RAM | every page that is not all zero | all-zero pages (restored as zero) |
@@ -328,8 +344,9 @@ container:
 | Cold boot to `Ready` | 2.3 s |
 | Save (scan, compress, write the bytes) | 4.7 s at level 19, 0.1 s at level 3 |
 | Restore (state, RAM in two passes, overlay; checksums take 1 ms) | about 110 to 140 ms (55 ms before RAM was restored in place) |
-| Restore to the agent's `Pong`, chunked disk | about 130 to 155 ms |
-| Restore to `Pong`, plain image | about 350 ms (0.2 s of it hashing the image) |
+| The reseed after a restore (one agent round trip) | about 15 to 25 ms |
+| Restore, reseed and `Pong`, chunked disk | about 150 to 190 ms |
+| Restore, reseed and `Pong`, plain image | about 370 ms (0.2 s of it hashing the image) |
 
 #### After a restore
 
@@ -342,9 +359,29 @@ container:
   host that restores a snapshot must not wait for a fresh `Ready`: it sends `Ping`
   and waits for `Pong`. The tests check that the first message after a restore is
   that `Pong`.
+- **Random numbers.** Restoring the same snapshot twice starts every guest from
+  identical kernel randomness: the CRNG state, hash seeds and any keys, nonces or
+  identifiers the guest derived before the snapshot are all in the saved RAM, and
+  the kernel does not reseed from virtio-rng at once on its own (there is no
+  VM-generation-ID device). So a host must send `Reseed` right after a restore,
+  before anything else: at least 64 bytes from its own CSPRNG, which the agent
+  adds to the kernel's pool with `RNDADDENTROPY` (credited) and then forces a
+  reseed with `RNDRESEEDCRNG`; if an ioctl is refused it writes the bytes to
+  `/dev/urandom` instead (mixed in, not credited) and the `Reseeded` response
+  says which happened. `rvpod linux --restore` and `snapshot::restore` do this;
+  `snapshot::restore_unseeded` does not, for tests that need the state as saved,
+  and the browser host (phase 6b) must do the same. The test restores one
+  snapshot twice and shows `head -c 32 /dev/urandom` differs between the two,
+  and that without the reseed it is identical. What this covers: everything the
+  guest draws from the kernel after the reseed. What it does not: processes that
+  were already running when the snapshot was taken keep any state they derived
+  before it (a Python `random` seeded at start-up, a daemon's session keys, an
+  already generated key), because they never ask the kernel again. The snapshot
+  guest runs only the agent and init, so for the published one that is little,
+  but a snapshot of a guest that ran something with secrets in memory would
+  clone them.
 - **The host's end.** The entropy source and the disks are the host's: a restore
-  does not rewind them. A guest restored twice from one file sees the same RAM
-  and different entropy afterwards.
+  does not rewind them.
 
 The tests (`cargo test --release -p rvpod-snapshot --test linux -- --test-threads 1`
 and `-p rvpod-cli --test snapshot`) boot the guest. The first snapshots the
