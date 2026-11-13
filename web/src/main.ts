@@ -11,11 +11,12 @@ import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 
 import type { DiskInfo, Stats } from "./protocol.ts";
+import { probeTimedWaits } from "./ring.ts";
 import { RvpodVm } from "./vm.ts";
 
 declare global {
   interface Window {
-    rvpodDemo?: { term: Terminal; vm: RvpodVm };
+    rvpodDemo?: { term: Terminal; vm: RvpodVm; probeTimedWaits: typeof probeTimedWaits };
   }
 }
 
@@ -160,7 +161,7 @@ const vm = new RvpodVm(
   },
 );
 vm.attach(term);
-window.rvpodDemo = { term, vm };
+window.rvpodDemo = { term, vm, probeTimedWaits };
 
 const resetButton = element("reset") as HTMLButtonElement;
 resetButton.hidden = !fromDisk;

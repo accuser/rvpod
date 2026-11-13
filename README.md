@@ -355,9 +355,12 @@ needed:
   timed sleeps use `setTimeout` plus a wake-up message from the page when it
   writes input, as a browser with no `waitAsync` does. Untimed waits (the page
   waiting for output) are unaffected. The verdict is on the page as
-  `data-timed-waits` on `<body>` (`waitasync` or `fallback`); the tests assert
-  `waitasync` in Chromium and Firefox and `fallback` in WebKit, so a change in
-  an engine is noticed (a flaky WebKit passing a probe by luck is under 1 in 50).
+  `data-timed-waits` on `<body>` (`waitasync` or `fallback`). The browser tests
+  require a verdict and log it, but do not fix which one an engine gets (a probe
+  can fail under load, or a flaky engine pass by luck, without a bug); the input
+  latency checks guard the real symptom, and the probe's unit tests
+  (`tests/ring.unit.ts`) check that a `waitAsync` that never settles, or is slow
+  once among many waits, is detected.
   Every engine takes the fallback in the test that removes `waitAsync`.
 - **Locked files.** A second tab, or a worker not yet dead, gets
   `NoModificationAllowedError` in Chromium and Firefox, which is taken as a

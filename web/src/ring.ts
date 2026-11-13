@@ -90,12 +90,14 @@ export function timedWaitsMode(): TimedWaits {
  * engine finishes in about 100 ms), and tells the machine's worker the verdict
  * with {@link setProbeResult}.
  */
-export async function probeTimedWaits(): Promise<boolean> {
-  if (!hasWaitAsync()) return (probed = false);
+export async function probeTimedWaits(env: ProbeEnv = {}): Promise<boolean> {
+  const waitAsync = env.waitAsync ?? (hasWaitAsync() ? Atomics.waitAsync.bind(Atomics) : undefined);
+  const now = env.now ?? (() => performance.now());
+  if (!waitAsync) return (probed = false);
   const cell = new Int32Array(new SharedArrayBuffer(8));
-  const begun = performance.now();
+  const begun = now();
   const bounded = async (): Promise<boolean> => {
-    const result = Atomics.waitAsync(cell, 0, 0, 10);
+    const result = waitAsync(cell, 0, 0, 10);
     if (!result.async) return false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const late = new Promise<string>((resolve) => {
@@ -109,11 +111,20 @@ export async function probeTimedWaits(): Promise<boolean> {
     const together = await Promise.all(Array.from({ length: 24 }, bounded));
     let ok = together.every(Boolean);
     for (let i = 0; ok && i < 8; i++) ok = await bounded();
-    probed = ok && performance.now() - begun <= 500;
+    probed = ok && now() - begun <= 500;
   } catch {
     probed = false;
   }
   return probed;
+}
+
+/**
+ * What the probe uses, so a test can drive it with a mock `waitAsync` and a
+ * clock of its own, with no dependence on real time.
+ */
+export interface ProbeEnv {
+  waitAsync?: typeof Atomics.waitAsync;
+  now?: () => number;
 }
 
 /** Records a verdict reached elsewhere (the probe runs in a worker of its own). */

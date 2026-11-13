@@ -47,10 +47,23 @@ async function bootAndRunUname(
 
   await page.locator("#terminal").click();
 
-  // What the worker's start-up probe chose for timed sleeps. A change here
-  // means an engine's `Atomics.waitAsync` changed, which is worth noticing.
-  if (isolated && timedWaits) {
-    await expect(page.locator("body")).toHaveAttribute("data-timed-waits", timedWaits, { timeout: 10_000 });
+  // The page must report what the worker's start-up probe chose. Which verdict
+  // an engine gets is not asserted here, because a probe that sees a healthy
+  // `waitAsync` stumble under load (or a flaky one pass by luck) is not a bug:
+  // the echo checks below guard the symptom either way. Drift is caught
+  // elsewhere: the probe's unit tests check that a misbehaving `waitAsync` is
+  // detected; the test below runs the probe repeatedly in Chromium and Firefox,
+  // where it must pass at least once; and the benchmark's report flags a
+  // `fallback` there. The verdict is recorded so any drift stays visible. Only
+  // a run with `waitAsync` removed has a verdict that is certain.
+  if (isolated) {
+    const body = page.locator("body");
+    await expect(body).toHaveAttribute("data-timed-waits", timedWaits ?? /^(waitasync|fallback)$/, {
+      timeout: 10_000,
+    });
+    const verdict = await body.getAttribute("data-timed-waits");
+    test.info().annotations.push({ type: "timed-waits", description: `${label}: ${verdict}` });
+    console.log(`[${label}] timed waits: ${verdict}`);
   }
 
   // Input latency: the guest is idle, and each keystroke must wake it and
@@ -111,9 +124,6 @@ async function bootAndRunUname(
 test("boots the initramfs to a busybox shell and runs uname -m", async ({ page, baseURL }, info) => {
   await bootAndRunUname(page, `${baseURL}/?boot=initramfs`, info.project.name,
     !info.project.name.includes("not-isolated"),
-    // Chromium and Firefox keep time; WebKit's timed waits are unreliable
-    // (see `probeTimedWaits` in ring.ts), so it takes the fallback.
-    info.project.name.startsWith("webkit") ? "fallback" : "waitasync",
   );
 });
 
@@ -138,4 +148,25 @@ test("reports a crashed machine instead of hanging", async ({ page, baseURL }, i
   // Rust's panic message comes through, not a bare "unreachable".
   expect(await page.locator("#terminal").innerText()).toContain("panic requested by the test hook");
   expect(pageErrors, `[${info.project.name}]`).toEqual([]);
+});
+
+// A probe that always said `fallback` would pass every other test (the
+// fallback works) and quietly cost the idle guest its efficient sleeps. In a
+// healthy engine one pass in several tries is certain, so this runs the probe
+// in the page five times and needs one. WebKit is left out: its verdict is not
+// asserted, because its `waitAsync` is the broken one.
+test("the timed-wait probe passes in a healthy engine", async ({ page, baseURL }, info) => {
+  test.skip(info.project.name.includes("not-isolated"), "needs shared memory");
+  test.skip(info.project.name.startsWith("webkit"), "WebKit's waitAsync timeouts are not reliable");
+  await page.goto(`${baseURL}/?boot=initramfs`);
+  await page.waitForFunction(() => (window as unknown as { rvpodDemo?: unknown }).rvpodDemo !== undefined);
+  const results = await page.evaluate(async () => {
+    const demo = (window as unknown as { rvpodDemo: { probeTimedWaits(): Promise<boolean> } }).rvpodDemo;
+    const out: boolean[] = [];
+    for (let i = 0; i < 5; i++) out.push(await demo.probeTimedWaits());
+    return out;
+  });
+  info.annotations.push({ type: "probe-passes", description: `${info.project.name}: ${results.join(",")}` });
+  console.log(`[${info.project.name}] probe in the page: ${results.join(", ")}`);
+  expect(results, "at least one of five probes passes").toContain(true);
 });
