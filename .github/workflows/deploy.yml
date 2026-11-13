@@ -1,0 +1,398 @@
+name: Deploy
+
+# Publishes the page, kernel, chunked root disk and snapshot to Cloudflare
+# (R2, served by a Worker at rvpod.agilearn.co.uk), then checks the live site
+# with a browser and records the time to a prompt. See "Deploying" in the
+# README for the design and the one-off Cloudflare steps.
+#
+# - When CI completes successfully on a push to main, or by hand from the
+#   Actions tab (main only): build, upload what R2 does not have, deploy the
+#   Worker, smoke-test the site.
+# - On a pull request that changes what is deployed: build and stage the same
+#   bundle and run `wrangler deploy --dry-run`. No secrets, nothing published.
+#
+# Only the `publish` job has the environment, and so only it can see the
+# Cloudflare token. The jobs that build and test run code from the
+# repository without it.
+#
+# Deploys are gated on CI (a `workflow_run` of "CI", not a push), so a commit
+# that fails its tests is never published, and the staged release is booted
+# locally (Worker under `wrangler dev`, the same smoke test) before anything
+# is uploaded. Everything is built from the commit CI ran on (`head_sha`), not
+# from whatever main is by then. That commit must still be the tip of main at
+# the start of the run (`gate`), again at the start of `publish`, and again
+# immediately before `wrangler deploy` switches the release: a run that has
+# been overtaken stops, visibly and without failing, and its `smoke` is
+# skipped. What is left is the few seconds between that last check and the
+# switch taking effect, not the whole build. If the post-deploy smoke test
+# fails, `rollback` puts the previous version back, unless something newer has
+# been deployed since.
+#
+# This workflow only runs once it is on `main` (a `workflow_run` trigger is
+# read from the default branch), and the first run's smoke test is expected
+# to fail until `rvpod.agilearn.co.uk` has been attached to the Worker in the
+# dashboard (see "One-off Cloudflare setup" in the README).
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  pull_request:
+    paths:
+      - ".github/workflows/deploy.yml"
+      - "deploy/**"
+      - "web/**"
+      - "scripts/build-web.sh"
+      - "scripts/chunk-rootfs.sh"
+      - "scripts/build-snapshot.sh"
+      - "crates/rvpod-web/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  # Decides whether this run builds at all, and from which commit.
+  gate:
+    name: Should this commit be built?
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      go: ${{ steps.decide.outputs.go }}
+      sha: ${{ steps.decide.outputs.sha }}
+    steps:
+      - id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          CI_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          CI_EVENT: ${{ github.event.workflow_run.event }}
+          CI_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          go=true
+          sha="$GITHUB_SHA"
+          case "$EVENT" in
+            workflow_run)
+              sha="$CI_SHA"
+              if [ "$CI_CONCLUSION" != success ] || [ "$CI_EVENT" != push ]; then
+                echo "CI on $sha was $CI_CONCLUSION for a $CI_EVENT: not deploying"
+                go=false
+              else
+                tip=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+                if [ "$tip" != "$sha" ]; then
+                  echo "main is at $tip, not $sha: the newer commit's CI run will deploy it"
+                  go=false
+                fi
+              fi
+              ;;
+          esac
+          echo "go=$go" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build the release
+    needs: gate
+    if: needs.gate.outputs.go == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      release: ${{ steps.stage.outputs.release }}
+    steps:
+      # The commit CI ran on (for a pull request, the merge commit, as usual).
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+
+      # The same key as ci.yml's. A hit is the usual case; on a miss (a push
+      # that changed the guest, racing CI's own build of it) this builds the
+      # whole guest, root disk included, and saves it for CI to find.
+      - name: Cache the guest kernel, initramfs and root disk
+        id: guest
+        uses: actions/cache@v4
+        with:
+          path: target/linux
+          key: linux-${{ runner.os }}-${{ hashFiles('scripts/build-linux.sh', 'scripts/build-rootfs.sh', 'guest/**', 'crates/rvpod-agent/**', 'crates/rvpod-agent-protocol/**', '.cargo/config.toml') }}
+      - name: Build the guest (cache miss)
+        if: steps.guest.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q gcc-riscv64-linux-gnu bc flex bison libelf-dev cpio e2fsprogs fakeroot
+          bash scripts/build-linux.sh
+          bash scripts/build-rootfs.sh
+
+      - name: Chunk the root disk
+        run: bash scripts/chunk-rootfs.sh
+      - name: Cache wasm-bindgen-cli
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/wasm-bindgen
+            ~/.cargo/bin/wasm-bindgen-test-runner
+            ~/.cargo/bin/wasm2es6js
+          key: wasm-bindgen-cli-${{ runner.os }}-${{ hashFiles('crates/rvpod-web/Cargo.toml') }}
+      - name: Build the wasm module
+        run: bash scripts/build-web.sh
+      - name: Build the browser snapshot
+        run: bash scripts/build-snapshot.sh
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            web/package-lock.json
+            deploy/worker/package-lock.json
+      - name: Bundle the page
+        working-directory: web
+        run: |
+          npm ci
+          npm run build -- --minify
+
+      # Names every file by its hash and writes the plan and the release's
+      # files into target/deploy/.
+      - name: Stage the release
+        id: stage
+        run: |
+          node deploy/stage.mjs
+          echo "release=$(node -p "require('./target/deploy/plan.json').releaseId")" >> "$GITHUB_OUTPUT"
+
+      # The Worker is type-checked and tested, its handling of requests and
+      # the upload script included, and bundled the way a deploy would,
+      # with the release id this build made. No token is needed.
+      - name: Check the Worker
+        working-directory: deploy/worker
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npm test
+          npx wrangler deploy --dry-run --outdir "$RUNNER_TEMP/worker-dry-run" --var "RELEASE_ID:${{ steps.stage.outputs.release }}"
+
+      # The release, booted before it is published: the staged files, served by
+      # the Worker under `wrangler dev` with a local R2, and the same smoke test
+      # the live site gets. `publish` needs this job, so a release that does not
+      # boot is never uploaded.
+      - name: Install Chromium
+        working-directory: web
+        run: npx playwright install --with-deps chromium
+      - name: Boot the staged release locally
+        run: bash deploy/check-local.sh
+      - name: Upload the local run's traces
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-results-local
+          path: |
+            web/test-results-deployed/
+            web/playwright-report-deployed/
+          if-no-files-found: ignore
+
+      - name: Summary
+        run: |
+          {
+            echo "### Release ${{ steps.stage.outputs.release }}"
+            node -e '
+              const plan = require("./target/deploy/plan.json");
+              const total = plan.objects.reduce((n, o) => n + o.bytes, 0);
+              console.log(`${plan.objects.length} objects, ${(total / 1e6).toFixed(1)} MB in all.`);
+            '
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # What the publishing job needs, at the same paths: the plan names files
+      # relative to the checkout.
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: release
+          path: |
+            web/dist/
+            target/linux/Image
+            target/web/rootfs/
+            target/web/snapshot/
+            target/deploy/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish to Cloudflare
+    needs: [gate, build]
+    # Only main publishes. The environment's own rule says the same, and
+    # this keeps a run from another branch from queueing a job that would be refused.
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: production
+    # One deploy at a time, and a deploy that has begun is never cancelled: an
+    # upload stopped half-way is harmless (objects are content-addressed and
+    # the Worker is switched last) but wasteful. A newer run waits its turn.
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    outputs:
+      deployed: ${{ steps.deploy.outputs.deployed }}
+      version: ${{ steps.deploy.outputs.version }}
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+      # The build took minutes and this job may have queued behind another
+      # deploy: ask again, now, whether this is still the newest commit.
+      - name: Is this still the tip of main? (before uploading)
+        id: tip-before
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.gate.outputs.sha }}
+          WHEN: before uploading
+        run: bash deploy/is-tip.sh
+      - uses: actions/download-artifact@v5
+        if: steps.tip-before.outputs.current == 'true'
+        with:
+          name: release
+      - uses: actions/setup-node@v5
+        if: steps.tip-before.outputs.current == 'true'
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: deploy/worker/package-lock.json
+      - name: Install wrangler (pinned by the lockfile)
+        if: steps.tip-before.outputs.current == 'true'
+        working-directory: deploy/worker
+        run: npm ci
+
+      # Objects first, the release file last, and only what R2 lacks. The plan
+      # came from the build job, so it is checked, not trusted (see upload.mjs).
+      - name: Upload to R2
+        if: steps.tip-before.outputs.current == 'true'
+        run: |
+          node deploy/upload.mjs | tee "$RUNNER_TEMP/upload.log"
+          {
+            echo "### Upload to R2 (release ${{ needs.build.outputs.release }})"
+            echo '```'
+            cat "$RUNNER_TEMP/upload.log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Is this still the tip of main? (before switching the Worker)
+        id: tip-after
+        if: steps.tip-before.outputs.current == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.gate.outputs.sha }}
+          WHEN: before switching the Worker
+        run: bash deploy/is-tip.sh
+
+      # The step that makes the release current. Everything it names is
+      # already in R2. Wrangler's output file names the version it made,
+      # which `rollback` needs.
+      - name: Deploy the Worker
+        id: deploy
+        if: steps.tip-after.outputs.current == 'true'
+        working-directory: deploy/worker
+        env:
+          WRANGLER_OUTPUT_FILE_PATH: ${{ runner.temp }}/wrangler-output.ndjson
+        run: |
+          npx wrangler deploy --var "RELEASE_ID:${{ needs.build.outputs.release }}"
+          version=$(node -e '
+            const lines = require("fs").readFileSync(process.env.WRANGLER_OUTPUT_FILE_PATH, "utf8").split("\n").filter(Boolean);
+            const deploy = lines.map((l) => JSON.parse(l)).filter((e) => e.type === "deploy").at(-1);
+            if (!deploy?.version_id) throw new Error("wrangler did not report the version it deployed");
+            console.log(deploy.version_id);
+          ')
+          echo "deployed=true" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "### Deployed release ${{ needs.build.outputs.release }} as Worker version \`$version\`" >> "$GITHUB_STEP_SUMMARY"
+
+  smoke:
+    name: Smoke test the live site
+    needs: [gate, build, publish]
+    # Only if this run switched the release: a run that was overtaken has
+    # nothing of its own to test, and the site now serves the newer one.
+    if: needs.publish.outputs.deployed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      RVPOD_URL: ${{ vars.RVPOD_URL || 'https://rvpod.agilearn.co.uk' }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install the web package and Chromium
+        working-directory: web
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      # A new Worker version reaches every location within moments, not
+      # instantly: wait until the site serves this release's page.
+      - name: Wait for the release to be live
+        run: |
+          for attempt in $(seq 1 30); do
+            page=$(curl -fsS "$RVPOD_URL/" || true)
+            if grep -q "/r/${{ needs.build.outputs.release }}/" <<<"$page"; then
+              echo "release ${{ needs.build.outputs.release }} is live (attempt $attempt)"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "$RVPOD_URL did not serve release ${{ needs.build.outputs.release }} within 150 s" >&2
+          exit 1
+
+      - name: Headers, a first visit, and a warm load
+        working-directory: web
+        run: npm run test:deployed
+      - name: Upload traces and screenshots
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-results-deployed
+          path: |
+            web/test-results-deployed/
+            web/playwright-report-deployed/
+          if-no-files-found: ignore
+
+  # A failed smoke test leaves a broken release serving, so put the previous
+  # version back. It needs the token, so it is a job with the environment. It
+  # acts only if the newest deployment is still the version this run made: it
+  # never undoes a newer deploy. The workflow stays red (the smoke test failed);
+  # this only limits how long the site is broken.
+  rollback:
+    name: Roll back a release that failed its smoke test
+    needs: [gate, publish, smoke]
+    if: always() && needs.publish.outputs.deployed == 'true' && needs.smoke.result == 'failure'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: production
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: deploy/worker/package-lock.json
+      - name: Install wrangler (pinned by the lockfile)
+        working-directory: deploy/worker
+        run: npm ci
+      - name: Roll back, if production is still this run's version
+        run: node deploy/rollback.mjs --version "${{ needs.publish.outputs.version }}"

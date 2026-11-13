@@ -9,3 +9,5 @@ __pycache__/
 /web/test-results/
 /web/playwright-report/
 /web/bench-results/
+/web/test-results-deployed/
+/web/playwright-report-deployed/

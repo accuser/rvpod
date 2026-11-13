@@ -232,8 +232,8 @@ const vm = new RvpodVm(
     // The spec's default for a machine on a disk; the initramfs is unpacked
     // into RAM and needs more.
     ramMiB: Number(params.get("ram") ?? (fromDisk ? 256 : 512)),
-    workerUrl: "/dist/worker.js",
-    wasmUrl: "/dist/rvpod_web_bg.wasm",
+    // `worker.js` and the wasm module are looked for beside this bundle
+    // (`RvpodVm`'s defaults), so a deployment can put the bundle anywhere.
     withoutWaitAsync: params.get("waitasync") === "off",
     crashForTesting: params.get("crash") === "1",
     stopAfterRestoreForTesting: params.get("stopafterrestore") === "1",

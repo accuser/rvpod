@@ -5,8 +5,9 @@ minimal Linux kernel in a browser tab, and runs unmodified riscv64 OCI
 containers with `crun` — entirely client-side.
 
 > **Status: phase 6a (snapshots: the format, save and restore of the whole
-> machine, and the native builder) is in; restoring in the browser and
-> publishing are 6b and 6c. Phase 5 (browser) is complete bar one manual check: Alpine boots
+> machine, and the native builder) and 6b (restoring in the browser) are in;
+> 6c, publishing to Cloudflare from CI and measuring the 2 s target there
+> ("Deploying"), is next to be checked on the real site. Phase 5 (browser) is complete bar one manual check: Alpine boots
 > from its root disk in Chromium, Firefox and WebKit (in CI), with changes that
 > survive a reload, and the first MIPS figures are recorded below. Real
 > Safari is a one-off check by hand ("Checking in Safari"). Phase 4 (storage)
@@ -468,7 +469,7 @@ identity, the disk's manifest id, the RAM size, and the file's size and SHA-256.
 The dev server serves them under `/snapshot/`. `?snapshot=off` skips them.
 The base URL, `<meta name="rvpod-base" content="https://host/path/">` (set by
 the deploy), takes every boot asset, including `snapshot/snapshot.json` and the
-file beside it, from elsewhere, so a CDN can host them.
+file beside it, from elsewhere, so a CDN can host them (which is what "Deploying" does).
 
 **What the address may say.** A link is written by someone else, so a deployed
 page is configured only by its own `<meta>` tags (`web/src/params.ts`). The only
@@ -569,7 +570,8 @@ median of 7 warm loads, the snapshot already cached in OPFS; ms):
 Those are with the default RAM check, `skip`. "Prompt" is from navigation to the
 prompt on screen, so it includes loading the page and the wasm module; the
 phase 6 criterion (a shell within 2 s of load with a warm cache) is met with a
-large margin in all three, and is measured, not gated.
+large margin in all three, and is measured, not gated. "Deploying" below
+measures it again, against the published site, after every deploy.
 
 **Checking RAM, and the double decode.** RAM is compressed in 4 KiB-page runs
 and decoding it takes time. Rather than a restore that fails half-way, the
@@ -861,6 +863,230 @@ a normal Safari window (not a Private one, which refuses OPFS: the page says so)
 Note the Safari version, the macOS version and anything that differs from the
 above. The tests in CI cover the same things in WebKit on Linux, so a
 difference points at Safari or macOS, and is worth a note in the issue tracker.
+
+### Deploying
+
+The page is published at <https://rvpod.agilearn.co.uk>: a Cloudflare Worker
+(`deploy/worker/`) in front of a private R2 bucket, `rvpod`. CI builds and
+publishes it after every successful CI run on `main` (`.github/workflows/deploy.yml`) and then
+measures it. The target is **an interactive shell within 2 s of page load with
+a warm cache**; the smoke test records the figure in the job summary of every
+deploy, against the real site, and does not gate on it (a hosted runner's speed
+varies too much; it fails only if a warm restore takes over 15 s, which is a
+hang or a fall back to a cold boot).
+
+**Why a Worker.** The page runs the machine on shared memory, which needs it to
+be cross-origin isolated: `Cross-Origin-Opener-Policy: same-origin` and
+`Cross-Origin-Embedder-Policy: require-corp` on the page, and
+`Cross-Origin-Resource-Policy` on everything it loads. R2's public access
+cannot add headers. So one Worker serves the page and every file under it,
+from one origin, with those headers (and `nosniff`) on every response, errors
+and 304s included, `same-origin` being enough for the resource policy.
+
+Every response also carries a `Content-Security-Policy` that allows what the
+page needs and nothing more: `default-src 'self'; script-src 'self'
+'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; style-src 'self'
+'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none';
+form-action 'none'; frame-ancestors 'none'`. That is the bundle and its module
+worker (a worker takes the policy of its own script's response, hence on every
+response), the wasm module (`'wasm-unsafe-eval'`, not `'unsafe-eval'`), `fetch`
+from the same origin only, and inline styles (the page's own, and xterm.js's).
+`frame-ancestors 'none'` stops another site embedding the page, which the
+opener policy does not. Both the local boot and the post-deploy smoke test
+fail on any `securitypolicyviolation` event or "Refused to ..." console message,
+so a directive that is missing shows up as a failed build, not a blank page.
+
+**Layout.** Nothing in R2 is ever overwritten with different content.
+
+```
+blobs/<sha-256>        every file, named by the SHA-256 of its bytes: the
+                       disk's chunks, the kernel, the snapshot, the wasm
+                       module, the bundle, the page
+releases/<id>.json     one small file per release: path -> blob, type, size
+```
+
+A release is everything one build publishes. Its id is the first 16 hex digits
+of a hash of its files' names and hashes (and the page's template), so the same
+inputs are the same release and a different kernel, snapshot, bundle or disk is
+a different one. The page is rendered at build time with its release's paths
+baked in (`<meta name="rvpod-base" content="/r/<id>/">`, which is how a
+deployed page learns where its assets are: see "What the address may say"), so
+the page needs no mutable pointer in R2 to find them.
+
+| Request | Answer | Cache-Control |
+| --- | --- | --- |
+| `/` | the current release's page | `no-cache`, with an ETag: a visit revalidates it (a 304) and sees a new release at once |
+| `/r/<id>/dist/*`, `Image`, `rootfs/manifest.json`, `snapshot/*` | the blob that release's file names | `public, max-age=31536000, immutable` |
+| `/r/<id>/rootfs/chunks/<sha-256>` | blob `<sha-256>`, under any release that exists | the same |
+| a missing file or release under `/r/` | 404 | `public, max-age=10` |
+| anything else | 404 (405 for anything but `GET` and `HEAD`) | `no-store` |
+
+Every blob's ETag is its hash, so `If-None-Match` is answered without reading
+it. `HEAD` and single `Range` requests work (the page uses `HEAD` for the disk's
+manifest and no ranges, but they cost little and a CDN or a curl may want them).
+Every path under `/r/` first needs its release to exist. A release is read from
+R2 once per isolate and then remembered; a release that is not there is
+remembered for ten seconds, and so is a blob that is not there (a bounded map
+of 1000), so a client asking for invented ids or hashes costs an isolate a read
+every ten seconds each, not a read a request. This is a per-isolate bound and
+not `caches.default`: it needs no second code path that cannot be tested here,
+and a client that spreads its requests across many isolates is the case for the
+rate-limiting rule below.
+The "current release" is the Worker's `RELEASE_ID` variable, set by `wrangler
+deploy --var`: switching it is the last, atomic step of a deploy, and
+`wrangler rollback` (or deploying an older build's id) undoes it. Old releases
+and blobs stay in R2, so a visitor whose page predates a deploy still finds
+every chunk and file it asks for. Chunks are the same for every release that
+shares them, so a deploy that changes only the page or the bundle uploads those files (a few hundred kilobytes) and nothing else.
+The initramfs is not published: a deployed page ignores `?boot=initramfs`.
+
+**What CI does** (`deploy.yml`):
+
+1. `build` (no secrets; also on a pull request that touches what is deployed;
+   after the `gate` job described below): the guest from the same cache key as `ci.yml`, then `chunk-rootfs.sh`,
+   `build-web.sh`, `build-snapshot.sh`, the minified bundle, and `node
+   deploy/stage.mjs`, which hashes everything, checks that each chunk is what
+   its name says and that the snapshot is what its descriptor says, and writes
+   the plan (`target/deploy/plan.json`). It then type-checks and tests the Worker
+   and the upload script, and runs `wrangler deploy --dry-run` with the new
+   release id. Then it **boots the staged release**: `deploy/check-local.sh`
+   seeds a local R2 from the plan, serves the Worker with `wrangler dev` and runs
+   the same smoke test (below) against it in Chromium, so a snapshot the wasm
+   cannot restore, a wrong content type, a missing object or a policy violation
+   fails the build and not the live site. `publish` needs this job, so a release
+   that does not boot is never uploaded. On a pull request that is the end:
+   nothing is published.
+2. `publish` (`main` only; the only job with the `production` environment, so
+   the only one that sees the token; one at a time, never cancelled, a newer run
+   queues behind it): it first checks that the commit is still the tip of `main`;
+then `node deploy/upload.mjs` checks the plan (below), lists the bucket's `blobs/` prefix
+   with the Cloudflare API (one request per page of 1000 keys, so one or two for
+   the whole disk) and `PUT`s only the objects that are missing, the release's
+   file last, then `wrangler deploy --var RELEASE_ID:<id>` switches the Worker
+   over. Nothing is downloaded. If listing fails or is not understood, the script
+   says so and checks the objects one at a time (a `HEAD` each, or a `GET` whose
+   body is dropped). If an upload fails the Worker is not deployed; what did
+   arrive is harmless and is skipped next time. It asks again whether the commit
+   is still the tip of `main` immediately before `wrangler deploy`.
+   If `main` has moved on, the remaining steps are skipped, with a line in the job
+   summary, and the run does not fail. `upload.mjs` does not trust the plan: it comes
+   from the build job, which has no secrets. It refuses a file that resolves
+   outside the staging directory (by name or through a link), hashes every file
+   and requires it to be what its `blobs/<sha-256>` key says (and again as it is
+   read to be sent), and checks the release file against the plan: every path maps
+   to a blob in the plan with the same type and size, the files a release needs are
+   there, the page names this release, and every chunk the disk's manifest names is
+   in the plan. Any mismatch stops the run before a `PUT`.
+3. `smoke` (no secrets; only if `publish` switched the release): waits until the site serves the new release, then runs
+   `npm run test:deployed` in Chromium: the headers, `crossOriginIsolated`, a
+   first visit in a fresh browser context that reaches a prompt and runs
+   `uname -m`, and a second load in another context after a first one, which must
+   restore from the snapshot in OPFS. The warm load's time to prompt, and what it
+   was made of, go to the job summary. It also fails on any Content-Security-Policy
+   violation, and requires the first visit to restore from the snapshot too (a
+   snapshot the wasm could not restore would otherwise only show as a slower
+   start).
+4. `rollback` (the `production` environment, because it needs the token; only if
+   `smoke` failed): rolls the Worker back with `wrangler rollback <version>` to
+   the deployment before this run's, which is the previous release (a version
+   carries its `RELEASE_ID`), but only if the newest deployment is still the
+   version this run made: it never undoes a newer deploy. The first deployment
+   ever has nothing to go back to, and the job says so. The workflow stays red,
+   because the smoke test failed. `rollback.mjs` reads the deployments with
+   `wrangler deployments list --json` (oldest first).
+
+**Why deploys wait for CI.** The workflow runs on `workflow_run` of "CI"
+completing on `main`, not on the push, so a commit that fails its tests is never
+published. It builds the commit CI ran on (`head_sha`, so the guest cache key and
+every build step see the same tree CI saw), and a first `gate` job skips the run
+if CI failed or if `main` has moved on since: the newer commit's own CI run will
+deploy it. The tip is checked again at the start of `publish` and immediately
+before the Worker is switched, because the build can take tens of minutes and
+`publish` jobs queue in arrival order, not commit order; what is left is the
+few seconds between the last check and the switch taking effect. The cost is that a
+deploy starts only after CI finishes (a few minutes later than a push would),
+and that the guest cache is nearly always warm from CI's own `linux` job. A
+second merge while a deploy is running queues behind it. "Run workflow" on
+`main` deploys by hand without waiting for CI. The workflow only starts from
+`workflow_run` once it exists on `main`, so the first deploy after it is merged
+is the one after the next CI run on `main`, or a manual run. Its smoke test is
+expected to fail until the custom domain is attached (below).
+
+**One-off Cloudflare setup.**
+
+1. The R2 bucket `rvpod` (private; no public access, no custom domain on the bucket).
+2. The GitHub environment `production`, limited to `main`, with the secret
+   `CLOUDFLARE_API_TOKEN` (Workers R2 Storage Edit, Workers Scripts Edit,
+   Workers Routes Edit on the zone) and the variable `CLOUDFLARE_ACCOUNT_ID`.
+3. After the first deploy has created the Worker: **attach the domain by hand**.
+   Cloudflare dashboard, Workers & Pages, `rvpod`, Settings, Domains & Routes,
+   Add, Custom domain, `rvpod.agilearn.co.uk`. This is manual because a Custom
+   Domain also creates a DNS record and a certificate, which the deploy token has
+   no right to do, so `wrangler.jsonc` has no `routes`, and a deploy leaves a domain
+   attached in the dashboard alone: in wrangler 4.155.0, `triggersDeploy` calls the
+   Custom Domains API only when the config lists a `custom_domain` route
+   (`customDomainsOnly.length > 0`), and publishes routes only when there are some. Until it is attached, the Worker has no address
+   (`workers_dev` is off), so the first run's smoke test fails; run the workflow
+   again after attaching it (Actions, Deploy, Run workflow).
+4. Optionally, the variable `RVPOD_URL`, to smoke-test another address.
+
+**Deploying by hand.** With `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` set:
+
+```sh
+bash scripts/chunk-rootfs.sh && bash scripts/build-web.sh && bash scripts/build-snapshot.sh
+(cd web && npm ci && npm run build -- --minify)
+node deploy/stage.mjs                       # target/deploy/: the plan, the page, the release file
+node deploy/upload.mjs --dry-run            # what R2 lacks
+node deploy/upload.mjs                      # upload it
+cd deploy/worker && npm ci
+npx wrangler deploy --var "RELEASE_ID:$(node -p "require('../../target/deploy/plan.json').releaseId")"
+cd ../../web && RVPOD_URL=https://rvpod.agilearn.co.uk npm run test:deployed
+```
+
+**Trying the Worker on this machine.** `wrangler dev` runs it with a local R2:
+
+```sh
+node deploy/stage.mjs
+cd deploy/worker && npm ci
+node scripts/seed-local.mjs                 # the plan's objects into .wrangler/state/
+npx wrangler dev --port 8787 --persist-to .wrangler/state \
+  --var "RELEASE_ID:$(node -p "require('../../target/deploy/plan.json').releaseId")"
+cd ../../web && RVPOD_URL=http://127.0.0.1:8787 npm run test:deployed
+```
+
+`bash deploy/check-local.sh` does all of that and tears it down (it is what CI runs
+before publishing; it needs Chromium for Playwright in `web/`).
+
+`npm test` in `deploy/worker` runs the Worker's request handling against a fake
+bucket, and the stage and upload scripts against a fake checkout and a fake R2
+API (no Cloudflare needed).
+
+**Caching, in short.** A visitor's browser keeps the bundle, kernel, chunks and
+snapshot for a year, by URL, and revalidates only the page. Because a URL names
+a release and a release names its bytes, nothing can be stale, and a deploy
+reaches a returning visitor with one conditional request for the page. The
+snapshot and chunks are also kept in OPFS (see "Restoring in the browser"),
+keyed by their hashes, so a new release that changes only the page or the
+bundle fetches no disk or snapshot at all. The snapshot is rebuilt, and so
+fetched again, when the state-defining crates change (`STATE_IDENTITY`: see
+"Snapshots").
+
+**Known limits.** Old releases and blobs are never deleted: a clean-up job that
+lists `releases/`, keeps the last few and deletes blobs that none of them name
+(after a grace period longer than a visit) is future work. Responses are not
+cached at Cloudflare's edge (`caches.default`): each first fetch is a Worker
+invocation and an R2 read. An edge cache would save R2 operations and some
+latency on first visits and is a small addition if it is wanted (see "Layout"
+above for what bounds the cost of invented ids and hashes meanwhile).
+
+**Optional hardening: a rate-limiting rule.** Nothing here is secret, but every
+request to `/r/*` is a Worker invocation and may be an R2 read. In the dashboard
+(the `agilearn.co.uk` zone, Security, WAF, Rate limiting rules) a rule on URI
+path starting `/r/` (for example, 300 requests per 10 seconds per IP, action
+Block or Managed Challenge) caps what one client can spend, including over many
+isolates, which the Worker's own bounds cannot. A page load makes a dozen
+requests and a cold boot about 20 more, so a limit of that order does not touch
+a visitor.
 
 ### Comparing against Spike
 
