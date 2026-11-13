@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 
 use rvpod_devices::virtio::Entropy;
-use rvpod_storage::{ChunkedDisk, DiskFiles, Manifest, Store, StoreError};
+use rvpod_storage::{ChunkedDisk, DiskFiles, Manifest, Start, Store, StoreError};
 use wasm_bindgen::prelude::*;
 
 use rvpod_machine::TIMEBASE_HZ;
@@ -162,9 +162,10 @@ impl WebVm {
 
     /// Attaches the root disk: the base image described by `manifest` (its
     /// JSON), with its chunk cache and its overlay in four files of the
-    /// worker's handle table. Call before [`WebVm::boot`]. Returns a bit set:
-    /// 1 if the overlay did not belong to this image and was started afresh,
-    /// 2 likewise for the chunk cache.
+    /// worker's handle table. Call before [`WebVm::boot`]. Returns what
+    /// opening found: the overlay in bits 0-1 and the chunk cache in bits
+    /// 2-3, each 0 (resumed), 1 (created), 2 (another base image's, so
+    /// discarded) or 3 (damaged, so discarded).
     ///
     /// # Errors
     /// Returns a message if the manifest is malformed or storage fails.
@@ -186,7 +187,13 @@ impl WebVm {
         };
         let (disk, opened) = ChunkedDisk::open(manifest, files).map_err(|e| e.to_string())?;
         self.vm.attach_disk(disk)?;
-        Ok(u8::from(opened.overlay_reset) | u8::from(opened.cache_reset) << 1)
+        let code = |start| match start {
+            Start::Resumed => 0,
+            Start::Created => 1,
+            Start::NewImage => 2,
+            Start::Damaged => 3,
+        };
+        Ok(code(opened.overlay) | code(opened.cache) << 2)
     }
 
     /// The indices of the base-image chunks to fetch now, each at most once.

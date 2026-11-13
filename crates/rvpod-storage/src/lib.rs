@@ -25,3 +25,4 @@ pub use base::{Base, SupplyError};
 pub use disk::{ChunkedDisk, DiskFiles, DiskStats, Opened, Shared};
 pub use manifest::{BLOCK, Chunk, DEFAULT_CHUNK_KIB, Manifest, ManifestError, chunk_image};
 pub use store::{MemoryStore, Store, StoreError};
+pub use tracked::Start;

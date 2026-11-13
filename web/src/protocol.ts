@@ -18,6 +18,8 @@ export interface DiskSpec {
   name: string;
   /** Delete the machine's overlay before opening, so the disk starts clean. */
   reset?: boolean;
+  /** For tests: how long a chunk fetch may take before it is retried. */
+  fetchTimeoutMs?: number;
 }
 
 /** What the worker needs to start a machine. */
@@ -68,6 +70,8 @@ export interface DiskStats {
   outstanding: number;
   /** Bytes in the overlay: what the guest has written (and kept). */
   overlayBytes: number;
+  /** What the machine has asked of OPFS since the worker started. */
+  storage: { flushes: number; flushMs: number; writes: number; writeBytes: number; writeMs: number };
 }
 
 /** Counters for the page's MIPS display. */
@@ -84,12 +88,19 @@ export interface Stats {
   disk?: DiskStats;
 }
 
+/**
+ * What opening one of the disk's files found: an earlier session's, resumed;
+ * none (first use); one made for another base image, discarded; or one that
+ * is damaged, discarded.
+ */
+export type Opening = "resumed" | "created" | "new-image" | "damaged";
+
 /** What opening the disk found. */
 export interface DiskInfo {
-  /** The overlay belonged to another base image and was discarded. */
-  overlayReset: boolean;
-  /** The chunk cache did, likewise. */
-  cacheReset: boolean;
+  /** The guest's overlay. */
+  overlay: Opening;
+  /** The chunk cache. */
+  cache: Opening;
   /** The overlay was deleted on request (`reset`), so this is a clean machine. */
   cleared: boolean;
 }

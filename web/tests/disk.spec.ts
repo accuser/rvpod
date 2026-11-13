@@ -47,11 +47,15 @@ test("boots Alpine from the root disk, fetching chunks on demand", async ({ page
   const mounts = await run(page, "grep -c '^/dev/root / ext4' /proc/mounts; echo m$((6*7))", "m42");
   expect(mounts).toContain("1");
 
+  // First use is not news: no notice about a discarded overlay.
+  await expect(page.locator("body")).toHaveAttribute("data-overlay", "created");
+  await expect(page.locator("#notice")).toHaveText("");
+
   const c = await counters(page);
   // Some of the image was fetched, but far from all: most is zero or unread.
   expect(c.fetched).toBeGreaterThan(0);
   expect(c.fetched).toBe(chunkRequests.length);
-  expect(await page.locator("#disk").textContent()).toMatch(/\d+ fetched .* \d+\/\d+ cached/);
+  expect(await page.locator("#disk").textContent()).toMatch(/\d+ chunks cached \(fetched on demand\), \d+ fetched this session/);
   expect(await page.locator("#overlay").textContent()).toMatch(/\d+ KiB/);
   expect(errors).toEqual([]);
   console.log(
@@ -114,9 +118,22 @@ test("Reset deletes the overlay and boots a clean machine", async ({ page }) => 
   const before = await counters(page);
   expect(before.overlay).toBeGreaterThan(0);
 
+  // Slow the stop down, as a busy runner does: for a while the old machine's
+  // prompt is on the screen and the old terminal still takes keystrokes.
+  await page.evaluate(() => {
+    const vm = (window as unknown as { rvpodDemo: { vm: { stop(): Promise<void> } } }).rvpodDemo.vm;
+    const stop = vm.stop.bind(vm);
+    vm.stop = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 2500));
+      return stop();
+    };
+  });
   await page.locator("#reset").click();
+  // The old machine's prompt is still on the screen until the page has
+  // stopped it and cleared the terminal, so a prompt cannot be taken to mean
+  // the new boot. The notice appears only when the new machine has started.
+  await expect(page.locator("#notice")).toContainText("clean base image", { timeout: 60_000 });
   await waitForPrompt(page);
-  await expect(page.locator("#notice")).toContainText("clean base image");
   await page.locator("#terminal").click();
   const lines = await run(page, "cat /root/persist.txt; echo done-$((6*7))", "done-42");
   expect(lines.some((line) => line.includes("No such file"))).toBe(true);
@@ -175,4 +192,90 @@ test("a second tab on the same machine says so instead of corrupting it", async 
   // The first tab is undisturbed.
   const lines = await run(page, "echo still-$((6*7))", "still-42");
   expect(lines).toContain("still-42");
+});
+
+test("a damaged overlay map is reported as damaged, not as a new image", async ({ page }) => {
+  await boot(page);
+  await page.locator("#terminal").click();
+  await run(page, "echo x > /root/x; sync; echo synced-$((6*7))", "synced-42");
+  await page.keyboard.type("poweroff -f\n");
+  await expect(page.locator("body")).toHaveAttribute("data-state", "stopped", { timeout: 30_000 });
+
+  // The worker has released its files, so the page may damage the map.
+  await page.evaluate(async () => {
+    const root = await navigator.storage.getDirectory();
+    const dir = await (await (await root.getDirectoryHandle("rvpod")).getDirectoryHandle("machines")).getDirectoryHandle("default");
+    const file = await dir.getFileHandle("rootfs.overlay.map");
+    const writable = await file.createWritable();
+    await writable.write(new Uint8Array([1, 2, 3, 4, 5]));
+    await writable.close();
+  });
+
+  await page.reload();
+  await waitForPrompt(page);
+  await expect(page.locator("body")).toHaveAttribute("data-overlay", "damaged");
+  await expect(page.locator("#notice")).toContainText("damaged");
+  await expect(page.locator("#notice")).not.toContainText("new disk image");
+});
+
+test("a chunk fetch that stalls is abandoned and retried", async ({ page }) => {
+  let stalled = 0;
+  await page.route("**/disk/chunks/*", async (route) => {
+    // The first request never answers; the page's timeout must notice.
+    if (stalled++ === 0) return;
+    await route.continue();
+  });
+  await page.goto("/?fetchtimeout=2000");
+  await waitForPrompt(page);
+  expect(stalled).toBeGreaterThan(1);
+  expect((await counters(page)).fetched).toBeGreaterThan(0);
+});
+
+test("a server that stalls for good stops the machine with a message, not a hang", async ({ page }) => {
+  await page.route("**/disk/chunks/*", () => {
+    // Never answered.
+  });
+  await page.goto("/?fetchtimeout=500");
+  await expect(page.locator("body")).toHaveAttribute("data-state", "error", { timeout: 60_000 });
+  await expect
+    .poll(async () => (await screenLines(page)).join("\n"), { timeout: 5_000 })
+    .toContain("cannot fetch chunk");
+});
+
+test("what a guest flush costs in OPFS", async ({ page }) => {
+  await boot(page);
+  await page.locator("#terminal").click();
+  const boots = await counters(page);
+  const at = async () =>
+    page.evaluate(() => ({
+      flushes: Number(document.body.dataset.flushes),
+      flushMs: Number(document.body.dataset.flushMs),
+    }));
+  const idle = await at();
+  const guestFlushes = async (tag: string) => {
+    // Field 16 of /sys/block/vda/stat is the number of flush requests the guest completed.
+    const lines = await run(page, `awk '{print "f${tag}", $16}' /sys/block/vda/stat; echo g${tag}-$((6*7))`, `g${tag}-42`);
+    return Number(lines.find((l) => l.startsWith(`f${tag} `))?.split(" ")[1]);
+  };
+  const guestBefore = await guestFlushes("a");
+  // 100 appends of 4 KiB, each followed by `sync`: a journal commit and a FLUSH.
+  const begun = Date.now();
+  await run(page, "i=0; while [ $i -lt 100 ]; do head -c 4096 /dev/urandom >> /root/f; sync; i=$((i+1)); done; echo dd-$((6*7))", "dd-42");
+  const seconds = (Date.now() - begun) / 1000;
+  // The worker posts its counters between slices, and an idle guest has
+  // none: a keystroke after a pause makes it post them.
+  await page.waitForTimeout(700);
+  await run(page, "echo s-$((6*7))", "s-42");
+  await page.waitForTimeout(300);
+  const after = await at();
+  const guestAfter = await guestFlushes("b");
+  const flushes = after.flushes - idle.flushes;
+  expect(guestAfter - guestBefore).toBeGreaterThan(0);
+  expect(flushes).toBeGreaterThan(0);
+  console.log(`guest saw ${guestAfter - guestBefore} flush requests during the dd`);
+  console.log(
+    `[flush cost] boot: ${idle.flushes} flushes, ${idle.flushMs.toFixed(1)} ms (${boots.fetched} chunks fetched); ` +
+      `100 x (append 4 KiB; sync): ${flushes} flushes, ${(after.flushMs - idle.flushMs).toFixed(1)} ms in OPFS ` +
+      `(${((after.flushMs - idle.flushMs) / Math.max(flushes, 1)).toFixed(2)} ms each), ${seconds.toFixed(1)} s wall`,
+  );
 });

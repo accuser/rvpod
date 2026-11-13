@@ -12,10 +12,25 @@
  */
 
 import type { WebVm } from "../pkg/rvpod_web.js";
+import { storageStats } from "./opfs.ts";
 import type { DiskStats } from "./protocol.ts";
 
 /** Chunks fetched at once. HTTP/2 multiplexes them; more only adds queueing. */
 const MAX_IN_FLIGHT = 6;
+/**
+ * How long one attempt to fetch a chunk may take, headers and body, before
+ * it is abandoned and retried. Without it a server that stalls would hold
+ * the machine, and an in-flight slot, for ever.
+ */
+export const FETCH_TIMEOUT_MS = 15_000;
+/**
+ * The cache's map is made durable when the fetches catch up, and also after
+ * this many chunks or this long since the last time, whichever comes first,
+ * while fetching goes on. A tab closed mid-fetch then loses at most 8 chunks
+ * (2 MiB) or 2 s of fetching: they are fetched again, nothing worse.
+ */
+const PERSIST_EVERY_CHUNKS = 8;
+const PERSIST_EVERY_MS = 2000;
 /** Attempts per chunk before giving up on the network. */
 const ATTEMPTS = 4;
 const RETRY_BASE_MS = 250;
@@ -33,11 +48,14 @@ export class ChunkFetcher {
   private closed = false;
   private bytesFetched = 0;
   private lastReport = 0;
+  private unsaved = 0;
+  private lastSaved = performance.now();
 
   constructor(
     private readonly vm: WebVm,
     private readonly baseUrl: string,
     private readonly hooks: FetcherHooks,
+    private readonly timeoutMs = FETCH_TIMEOUT_MS,
   ) {}
 
   /** Stops fetching; completions that arrive later are ignored. */
@@ -68,6 +86,7 @@ export class ChunkFetcher {
       bytesFetched: this.bytesFetched,
       outstanding: outstanding ?? 0,
       overlayBytes: overlay ?? 0,
+      storage: { ...storageStats },
     };
   }
 
@@ -75,7 +94,9 @@ export class ChunkFetcher {
     let delay = RETRY_BASE_MS;
     for (let attempt = 1; ; attempt++) {
       try {
-        const response = await fetch(`${this.baseUrl}${name}`);
+        const response = await fetch(`${this.baseUrl}${name}`, {
+          signal: AbortSignal.timeout(this.timeoutMs),
+        });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         return new Uint8Array(await response.arrayBuffer());
       } catch (error) {
@@ -114,7 +135,15 @@ export class ChunkFetcher {
     // have needed more chunks. When everything has arrived, make the cache
     // durable (data, then the map that names it).
     this.pump();
-    if (this.active === 0 && this.queue.length === 0) {
+    this.unsaved++;
+    const caughtUp = this.active === 0 && this.queue.length === 0;
+    if (
+      caughtUp ||
+      this.unsaved >= PERSIST_EVERY_CHUNKS ||
+      performance.now() - this.lastSaved >= PERSIST_EVERY_MS
+    ) {
+      this.unsaved = 0;
+      this.lastSaved = performance.now();
       try {
         this.vm.persistDisk();
       } catch (error) {

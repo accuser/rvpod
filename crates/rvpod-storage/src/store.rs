@@ -64,6 +64,8 @@ pub struct MemoryStore {
     bytes: Arc<Mutex<Vec<u8>>>,
     /// What the last `flush` made durable, for tests of crash behaviour.
     durable: Arc<Mutex<Vec<u8>>>,
+    /// Bytes passed to `write` so far, for tests of how much a call costs.
+    written: Arc<Mutex<u64>>,
 }
 
 impl MemoryStore {
@@ -92,7 +94,17 @@ impl MemoryStore {
         Self {
             bytes: Arc::new(Mutex::new(durable.clone())),
             durable: Arc::new(Mutex::new(durable)),
+            written: Arc::default(),
         }
+    }
+
+    /// How many bytes have been written to this file (and its clones).
+    #[must_use]
+    pub fn bytes_written(&self) -> u64 {
+        *self
+            .written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// A copy of the current contents.
@@ -122,6 +134,10 @@ impl Store for MemoryStore {
         let mut bytes = self.bytes();
         let start = usize::try_from(offset).map_err(|_| StoreError("offset too large".into()))?;
         let end = start + data.len();
+        *self
+            .written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) += data.len() as u64;
         if bytes.len() < end {
             bytes.resize(end, 0);
         }

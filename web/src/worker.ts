@@ -18,6 +18,7 @@ import type {
   DiskInfo,
   ExitReason,
   FromWorker,
+  Opening,
   StartMessage,
   Stats,
   ToWorker,
@@ -34,6 +35,9 @@ const STATS_INTERVAL_MS = 500;
 const OUTPUT_WINDOW_BYTES = 256 * 1024;
 /** Slices to run before the crash test hook panics. */
 const CRASH_AFTER_SLICES = 3;
+
+/** The codes `WebVm.attachDisk` returns, two bits each. */
+const OPENINGS: Opening[] = ["resumed", "created", "new-image", "damaged"];
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
 
@@ -240,8 +244,8 @@ async function boot(message: StartMessage): Promise<WebVm | undefined> {
         files.overlayMap,
       );
       diskInfo = {
-        overlayReset: (flags & 1) !== 0,
-        cacheReset: (flags & 2) !== 0,
+        overlay: OPENINGS[flags & 3] ?? "damaged",
+        cache: OPENINGS[(flags >> 2) & 3] ?? "damaged",
         cleared: spec.reset === true,
       };
       fetcher = new ChunkFetcher(vm, spec.chunkBaseUrl, {
@@ -256,7 +260,7 @@ async function boot(message: StartMessage): Promise<WebVm | undefined> {
           stopping = true;
           wake?.();
         },
-      });
+      }, spec.fetchTimeoutMs);
     }
     vm.boot(
       new Uint8Array(message.kernel),

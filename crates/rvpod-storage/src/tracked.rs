@@ -18,14 +18,31 @@
 //! flushed.
 //!
 //! The bitmap's header names the unit size, the image size and a key (the
-//! manifest's identity). A file whose header does not match is not trusted:
-//! it is emptied and started afresh, and [`Tracked::open`] says so.
+//! manifest's identity). A file that is not trusted is emptied and started
+//! afresh, and [`Tracked::open`] says why ([`Start`]): it is for another
+//! base image, or it is damaged. The two are different things to tell a
+//! user, so they are told apart.
 
 use crate::store::{Store, StoreError};
 
 const MAGIC: &[u8; 8] = b"RVPODMAP";
 const VERSION: u32 = 1;
 const HEADER_LEN: usize = 56;
+
+/// What [`Tracked::open`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Start {
+    /// An earlier session's files, intact and for this image.
+    Resumed,
+    /// There were none: first use.
+    Created,
+    /// The files belong to another base image (same format, different
+    /// key). They were discarded.
+    NewImage,
+    /// The map is unreadable: wrong size, bad magic, another format, or
+    /// bits that cannot be ours. Whatever it held was discarded.
+    Damaged,
+}
 
 /// A bitmap over `len` units.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,8 +84,15 @@ pub struct Tracked {
     image_size: u64,
     key: [u8; 32],
     present: Bitmap,
-    /// Bits have been set since the last [`Tracked::persist`].
-    dirty: bool,
+    /// Data has been written since the last [`Tracked::persist`], whether
+    /// or not it set a new bit: rewriting a block the overlay already holds
+    /// still has to reach storage when the guest flushes.
+    data_dirty: bool,
+    /// The bytes of the bitmap (not counting the header) changed since the
+    /// last [`Tracked::persist`], as an inclusive range: only those are
+    /// rewritten, so a flush after a few writes costs a few bytes, not the
+    /// whole map.
+    map_dirty: Option<(usize, usize)>,
 }
 
 impl std::fmt::Debug for Tracked {
@@ -94,7 +118,7 @@ impl Tracked {
     /// Opens the data file and its bitmap for an image of `image_size`
     /// bytes in units of `unit`, belonging to `key`. If the bitmap is
     /// missing, damaged or belongs to something else, both files are
-    /// emptied and the returned flag is `true`: nothing in them is used.
+    /// emptied: nothing in them is used. [`Start`] says which.
     ///
     /// # Errors
     /// [`StoreError`] if the host fails.
@@ -104,7 +128,7 @@ impl Tracked {
         unit: u64,
         image_size: u64,
         key: [u8; 32],
-    ) -> Result<(Self, bool), StoreError> {
+    ) -> Result<(Self, Start), StoreError> {
         let mut this = Self {
             data,
             map,
@@ -112,31 +136,46 @@ impl Tracked {
             image_size,
             key,
             present: Bitmap::new(image_size.div_ceil(unit)),
-            dirty: false,
+            data_dirty: false,
+            map_dirty: None,
         };
-        if this.load()? {
-            return Ok((this, false));
+        let start = this.load()?;
+        if start == Start::Resumed {
+            return Ok((this, start));
         }
         // Start afresh. Emptying the data first means a crash part-way
         // leaves a map that still does not match, and the next open
         // starts afresh again.
+        this.present = Bitmap::new(image_size.div_ceil(unit));
         this.data.truncate(0)?;
         this.map.truncate(0)?;
         this.write_map()?;
-        Ok((this, true))
+        Ok((this, start))
     }
 
-    /// Reads the bitmap if it is intact and for this image; says whether it was.
-    fn load(&mut self) -> Result<bool, StoreError> {
+    /// Reads the bitmap if it is intact and for this image, and says what
+    /// there was.
+    fn load(&mut self) -> Result<Start, StoreError> {
         let want = self.header();
         let bits_len = self.present.bits.len();
-        if self.map.size()? != (HEADER_LEN + bits_len) as u64 {
-            return Ok(false);
+        let map_len = self.map.size()?;
+        if map_len == 0 {
+            return Ok(Start::Created);
+        }
+        if map_len < HEADER_LEN as u64 {
+            return Ok(Start::Damaged);
         }
         let mut header = vec![0u8; HEADER_LEN];
         self.map.read(0, &mut header)?;
-        if header != want {
-            return Ok(false);
+        // The format, unit and image size, which come before the key.
+        if header[..24] != want[..24] {
+            return Ok(Start::Damaged);
+        }
+        if header[24..] != want[24..] {
+            return Ok(Start::NewImage);
+        }
+        if map_len != (HEADER_LEN + bits_len) as u64 {
+            return Ok(Start::Damaged);
         }
         let mut bits = vec![0u8; bits_len];
         self.map.read(HEADER_LEN as u64, &mut bits)?;
@@ -144,11 +183,11 @@ impl Tracked {
         // the file is not ours.
         let used = self.present.len;
         if !used.is_multiple_of(8) && bits.last().is_some_and(|b| b >> (used % 8) != 0) {
-            return Ok(false);
+            return Ok(Start::Damaged);
         }
         self.present.set = bits.iter().map(|b| u64::from(b.count_ones())).sum();
         self.present.bits = bits;
-        Ok(true)
+        Ok(Start::Resumed)
     }
 
     fn write_map(&mut self) -> Result<(), StoreError> {
@@ -197,27 +236,41 @@ impl Tracked {
         last: u64,
     ) -> Result<(), StoreError> {
         self.data.write(offset, bytes)?;
+        self.data_dirty = true;
         for unit in first..=last {
             if self.present.set(unit) {
-                self.dirty = true;
+                let byte = (unit / 8) as usize;
+                self.map_dirty = Some(match self.map_dirty {
+                    Some((lo, hi)) => (lo.min(byte), hi.max(byte)),
+                    None => (byte, byte),
+                });
             }
         }
         Ok(())
     }
 
     /// Makes everything written so far durable: the data first, then the
-    /// bitmap that refers to it. Does nothing if no unit has been added.
+    /// bitmap that refers to it. The data is flushed if anything was
+    /// written, even over units already present (a rewritten journal
+    /// block, say); of the bitmap, only the bytes that changed are written.
     ///
     /// # Errors
     /// [`StoreError`] if the host fails; the bitmap on storage is then
     /// still a valid, older one.
     pub fn persist(&mut self) -> Result<(), StoreError> {
-        if !self.dirty {
-            return Ok(());
+        if self.data_dirty {
+            self.data.flush()?;
+            self.data_dirty = false;
         }
-        self.data.flush()?;
-        self.write_map()?;
-        self.dirty = false;
+        if let Some((lo, hi)) = self.map_dirty {
+            // The header never changes after `open`, so only bitmap bytes
+            // are written. Bits only turn on, so a torn write of this range
+            // is still a valid bitmap.
+            self.map
+                .write((HEADER_LEN + lo) as u64, &self.present.bits[lo..=hi])?;
+            self.map.flush()?;
+            self.map_dirty = None;
+        }
         Ok(())
     }
 }
@@ -229,7 +282,7 @@ mod tests {
 
     const KEY: [u8; 32] = [1; 32];
 
-    fn open(data: &MemoryStore, map: &MemoryStore, key: [u8; 32]) -> (Tracked, bool) {
+    fn open(data: &MemoryStore, map: &MemoryStore, key: [u8; 32]) -> (Tracked, Start) {
         Tracked::open(
             Box::new(data.clone()),
             Box::new(map.clone()),
@@ -243,8 +296,8 @@ mod tests {
     #[test]
     fn a_new_file_is_empty_and_says_it_started_afresh() {
         let (data, map) = (MemoryStore::new(), MemoryStore::new());
-        let (tracked, fresh) = open(&data, &map, KEY);
-        assert!(fresh);
+        let (tracked, start) = open(&data, &map, KEY);
+        assert_eq!(start, Start::Created);
         assert_eq!(tracked.count(), 0);
         assert!(!tracked.has(0));
     }
@@ -256,8 +309,8 @@ mod tests {
         tracked.write(3 * 4096, &[9; 8192], 3, 4).unwrap();
         tracked.persist().unwrap();
 
-        let (mut again, fresh) = open(&data, &map, KEY);
-        assert!(!fresh);
+        let (mut again, start) = open(&data, &map, KEY);
+        assert_eq!(start, Start::Resumed);
         assert!(again.has(3) && again.has(4) && !again.has(2) && !again.has(5));
         assert_eq!(again.count(), 2);
         let mut buf = [0u8; 4];
@@ -275,8 +328,8 @@ mod tests {
         assert!(tracked.has(1), "present in memory at once");
 
         // The crash keeps only what was flushed: unit 1 is gone, unit 0 is not.
-        let (after, fresh) = open(&data.crashed(), &map.crashed(), KEY);
-        assert!(!fresh);
+        let (after, start) = open(&data.crashed(), &map.crashed(), KEY);
+        assert_eq!(start, Start::Resumed);
         assert!(after.has(0) && !after.has(1));
     }
 
@@ -312,26 +365,106 @@ mod tests {
         tracked.write(0, &[1; 4096], 0, 0).unwrap();
         tracked.persist().unwrap();
 
-        let (other, fresh) = open(&data, &map, [2; 32]);
-        assert!(fresh, "a new base image must not read the old overlay");
+        let (other, start) = open(&data, &map, [2; 32]);
+        assert_eq!(start, Start::NewImage, "not read through the old overlay");
         assert!(!other.has(0));
         // The old data is gone too, not just unreferenced.
         assert_eq!(data.clone().size().unwrap(), 0);
     }
 
-    #[test]
-    fn a_damaged_map_starts_afresh() {
+    /// Makes an overlay with unit 0 present and returns its stores.
+    fn persisted() -> (MemoryStore, MemoryStore) {
         let (data, map) = (MemoryStore::new(), MemoryStore::new());
         let (mut tracked, _) = open(&data, &map, KEY);
         tracked.write(0, &[1; 4096], 0, 0).unwrap();
         tracked.persist().unwrap();
-        map.clone().write(0, b"garbage!").unwrap();
-        assert!(open(&data, &map, KEY).1);
-        // And so does a truncated one.
-        let (mut t, _) = open(&data, &map, KEY);
-        t.write(0, &[1; 4096], 0, 0).unwrap();
-        t.persist().unwrap();
-        map.clone().truncate(20).unwrap();
-        assert!(open(&data, &map, KEY).1);
+        (data, map)
+    }
+
+    #[test]
+    fn a_damaged_map_is_reported_as_damaged_not_as_a_new_image() {
+        // Bad magic, a different format version, a different unit size, a
+        // truncated file, a file of the wrong length, and stray bits.
+        type Damage = Box<dyn Fn(&mut MemoryStore)>;
+        let damage: [(&str, Damage); 5] = [
+            ("magic", Box::new(|m| m.write(0, b"garbage!").unwrap())),
+            ("version", Box::new(|m| m.write(8, &[9]).unwrap())),
+            ("unit", Box::new(|m| m.write(12, &[1]).unwrap())),
+            ("short", Box::new(|m| m.truncate(20).unwrap())),
+            ("length", Box::new(|m| m.write(200, &[0]).unwrap())),
+        ];
+        for (name, hurt) in damage {
+            let (data, mut map) = persisted();
+            hurt(&mut map);
+            let (tracked, start) = open(&data, &map, KEY);
+            assert_eq!(start, Start::Damaged, "{name}");
+            assert_eq!(tracked.count(), 0, "{name}");
+            // It started afresh: the next open is an ordinary resume.
+            assert_eq!(open(&data, &map, KEY).1, Start::Resumed, "{name}");
+        }
+    }
+
+    #[test]
+    fn bits_beyond_the_last_unit_mean_a_damaged_map() {
+        // 60 units: the last byte of the bitmap has four spare bits.
+        let open = |data: &MemoryStore, map: &MemoryStore| {
+            Tracked::open(
+                Box::new(data.clone()),
+                Box::new(map.clone()),
+                4096,
+                60 * 4096,
+                KEY,
+            )
+            .unwrap()
+        };
+        let (data, mut map) = (MemoryStore::new(), MemoryStore::new());
+        assert_eq!(open(&data, &map).1, Start::Created);
+        assert_eq!(open(&data, &map).1, Start::Resumed);
+        map.write(HEADER_LEN as u64 + 7, &[0x80]).unwrap();
+        assert_eq!(open(&data, &map).1, Start::Damaged);
+    }
+
+    #[test]
+    fn a_persist_writes_only_the_bitmap_bytes_that_changed() {
+        let (data, map) = (MemoryStore::new(), MemoryStore::new());
+        let (mut tracked, _) = open(&data, &map, KEY);
+        let before = map.bytes_written();
+        // Units 17 and 20 are in byte 2 of the bitmap.
+        tracked.write(17 * 4096, &[1; 4096], 17, 17).unwrap();
+        tracked.write(20 * 4096, &[1; 4096], 20, 20).unwrap();
+        tracked.persist().unwrap();
+        assert_eq!(map.bytes_written() - before, 1);
+        // Nothing new: nothing written.
+        tracked.write(20 * 4096, &[2; 4096], 20, 20).unwrap();
+        tracked.persist().unwrap();
+        assert_eq!(map.bytes_written() - before, 1);
+        // A range spans from the first changed byte to the last.
+        tracked.write(1, &[1; 1], 3, 3).unwrap();
+        tracked.write(40 * 4096, &[1; 1], 40, 40).unwrap();
+        tracked.persist().unwrap();
+        assert_eq!(map.bytes_written() - before, 1 + 6);
+
+        let (again, start) = open(&data, &map, KEY);
+        assert_eq!(start, Start::Resumed);
+        assert!(again.has(3) && again.has(17) && again.has(20) && again.has(40));
+        assert_eq!(again.count(), 4);
+    }
+
+    #[test]
+    fn rewriting_a_present_unit_is_flushed_by_the_next_persist() {
+        let (data, map) = (MemoryStore::new(), MemoryStore::new());
+        let (mut tracked, _) = open(&data, &map, KEY);
+        tracked.write(0, &[1; 4096], 0, 0).unwrap();
+        tracked.persist().unwrap();
+        // The same unit again, with new contents: no new bit, but the data
+        // must still be flushed, or a crash loses what the guest flushed.
+        tracked.write(0, &[2; 4096], 0, 0).unwrap();
+        tracked.persist().unwrap();
+
+        let (mut after, start) = open(&data.crashed(), &map.crashed(), KEY);
+        assert_eq!(start, Start::Resumed);
+        let mut buf = [0u8; 4096];
+        after.read(0, &mut buf).unwrap();
+        assert!(buf.iter().all(|&b| b == 2), "the rewrite was lost");
     }
 }

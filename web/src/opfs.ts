@@ -44,8 +44,16 @@ export interface DiskFileIds {
 
 const handles: FileSystemSyncAccessHandle[] = [];
 
-/** How long to wait for a handle that someone else (perhaps a dying worker) holds. */
+/**
+ * How long to wait, in all, for handles that someone else (perhaps a dying
+ * worker) holds. One deadline covers every file one call opens (and the
+ * overlay's deletion on a reset), so a locked machine reports after about
+ * this long, not this long per file.
+ */
 const LOCK_PATIENCE_MS = 3000;
+
+/** What the machine has asked of storage, for the page's cost figures. */
+export const storageStats = { flushes: 0, flushMs: 0, writes: 0, writeBytes: 0, writeMs: 0 };
 
 function handle(id: number): FileSystemSyncAccessHandle {
   const found = handles[id];
@@ -62,11 +70,20 @@ export const rvpodFiles = {
     if (got < buf.length) buf.fill(0, got);
   },
   write(id: number, offset: number, data: Uint8Array): void {
+    const begun = performance.now();
     const wrote = handle(id).write(data, { at: offset });
+    storageStats.writes++;
+    storageStats.writeBytes += data.length;
+    storageStats.writeMs += performance.now() - begun;
     if (wrote !== data.length) throw new Error("short write: the browser's storage is full");
   },
   truncate: (id: number, length: number): void => handle(id).truncate(length),
-  flush: (id: number): void => handle(id).flush(),
+  flush(id: number): void {
+    const begun = performance.now();
+    handle(id).flush();
+    storageStats.flushes++;
+    storageStats.flushMs += performance.now() - begun;
+  },
 };
 
 /** Makes the functions visible to the wasm module's imports. */
@@ -87,9 +104,18 @@ function isLocked(error: unknown): boolean {
   return error instanceof DOMException && error.name === "NoModificationAllowedError";
 }
 
-/** Retries `action` while its files are locked, for a short while. */
-async function whileLocked<T>(machine: string, action: () => Promise<T>): Promise<T> {
-  const deadline = performance.now() + LOCK_PATIENCE_MS;
+/** A deadline shared by every wait of one call. */
+interface Patience {
+  deadline: number;
+}
+
+/** Retries `action` while its files are locked, until `patience` runs out. */
+async function whileLocked<T>(
+  machine: string,
+  patience: Patience,
+  action: () => Promise<T>,
+): Promise<T> {
+  const { deadline } = patience;
   for (;;) {
     try {
       return await action();
@@ -101,18 +127,23 @@ async function whileLocked<T>(machine: string, action: () => Promise<T>): Promis
   }
 }
 
-async function open(dir: FileSystemDirectoryHandle, name: string, machine: string): Promise<number> {
+async function open(
+  dir: FileSystemDirectoryHandle,
+  name: string,
+  machine: string,
+  patience: Patience,
+): Promise<number> {
   const file = await dir.getFileHandle(name, { create: true });
-  const sync = await whileLocked(machine, () => file.createSyncAccessHandle());
+  const sync = await whileLocked(machine, patience, () => file.createSyncAccessHandle());
   handles.push(sync);
   return handles.length - 1;
 }
 
 /** Deletes a machine's overlay files, if they exist. */
-async function removeOverlay(machine: string, disk: string): Promise<void> {
+async function removeOverlay(machine: string, disk: string, patience: Patience): Promise<void> {
   const dir = await directory(["rvpod", "machines", machine]);
   for (const name of [`${disk}.overlay`, `${disk}.overlay.map`]) {
-    await whileLocked(machine, async () => {
+    await whileLocked(machine, patience, async () => {
       try {
         await dir.removeEntry(name);
       } catch (error) {
@@ -134,15 +165,23 @@ export async function openDiskFiles(
   if (!navigator.storage?.getDirectory) {
     throw new Error("this browser has no Origin Private File System");
   }
-  if (reset) await removeOverlay(machine, disk);
-  const cache = await directory(["rvpod", "cache"]);
-  const overlay = await directory(["rvpod", "machines", machine]);
-  return {
-    cacheData: await open(cache, `${disk}.data`, machine),
-    cacheMap: await open(cache, `${disk}.map`, machine),
-    overlayData: await open(overlay, `${disk}.overlay`, machine),
-    overlayMap: await open(overlay, `${disk}.overlay.map`, machine),
-  };
+  const patience = { deadline: performance.now() + LOCK_PATIENCE_MS };
+  try {
+    if (reset) await removeOverlay(machine, disk, patience);
+    const cache = await directory(["rvpod", "cache"]);
+    const overlay = await directory(["rvpod", "machines", machine]);
+    return {
+      cacheData: await open(cache, `${disk}.data`, machine, patience),
+      cacheMap: await open(cache, `${disk}.map`, machine, patience),
+      overlayData: await open(overlay, `${disk}.overlay`, machine, patience),
+      overlayMap: await open(overlay, `${disk}.overlay.map`, machine, patience),
+    };
+  } catch (error) {
+    // Do not leave the files that did open held: the next attempt, or the
+    // tab that has them locked for real, would find them in use.
+    closeFiles();
+    throw error;
+  }
 }
 
 /** Closes every open file, releasing the machine for the next tab or boot. */

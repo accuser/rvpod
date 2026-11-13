@@ -11,7 +11,7 @@ use std::fmt;
 
 use crate::manifest::{Chunk, Manifest, sha256};
 use crate::store::{Store, StoreError};
-use crate::tracked::Tracked;
+use crate::tracked::{Start, Tracked};
 
 /// Where a chunk is in its journey to the cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +65,15 @@ impl fmt::Display for SupplyError {
 impl std::error::Error for SupplyError {}
 
 /// A chunked, verified, cached read-only image.
+///
+/// A chunk is verified once, when it is supplied. A cached chunk is *not*
+/// hashed again when it is read: that would cost a SHA-256 of the whole
+/// chunk for every 4 KiB read from it. The cache lives in the origin's
+/// private storage, which only this origin can write, and a chunk is
+/// marked cached only after its verified bytes are written and flushed. So
+/// the cache is trusted as far as the browser's own storage is. Damage to
+/// storage itself (bit rot, a buggy browser) would reach the guest; if that
+/// ever matters, hash on first read after a reload, or on a schedule.
 #[derive(Debug)]
 pub struct Base {
     manifest: Manifest,
@@ -79,7 +88,8 @@ pub struct Base {
 impl Base {
     /// Opens the base for `manifest`, with its cache in `data` (chunk `i`
     /// at byte `i × chunk size`) and `map` (which chunks are cached). A
-    /// cache made for another manifest is emptied; the flag says so.
+    /// cache made for another manifest, or a damaged one, is emptied; the
+    /// [`Start`] says which.
     ///
     /// # Errors
     /// [`StoreError`] if the host fails.
@@ -87,8 +97,8 @@ impl Base {
         manifest: Manifest,
         data: Box<dyn Store + Send>,
         map: Box<dyn Store + Send>,
-    ) -> Result<(Self, bool), StoreError> {
-        let (cache, reset) = Tracked::open(
+    ) -> Result<(Self, Start), StoreError> {
+        let (cache, start) = Tracked::open(
             data,
             map,
             manifest.chunk_size(),
@@ -104,7 +114,7 @@ impl Base {
                 wanted: Vec::new(),
                 supplied: 0,
             },
-            reset,
+            start,
         ))
     }
 

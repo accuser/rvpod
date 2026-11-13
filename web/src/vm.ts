@@ -67,6 +67,8 @@ export interface VmOptions {
     machine?: string;
     /** The disk's name, for its file names. Defaults to `"rootfs"`. */
     name?: string;
+    /** For tests: how long a chunk fetch may take before it is retried. */
+    fetchTimeoutMs?: number;
   };
   /** Kernel command line. */
   cmdline?: string;
@@ -220,6 +222,7 @@ export class RvpodVm {
         machine: options.disk.machine ?? "default",
         name: options.disk.name ?? "rootfs",
         reset: this.resetNext,
+        fetchTimeoutMs: options.disk.fetchTimeoutMs,
       };
     }
     this.resetNext = false;

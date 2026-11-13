@@ -20,12 +20,15 @@ use rvpod_devices::virtio::{Disk, DiskError, Ready};
 use crate::base::{Base, SupplyError};
 use crate::manifest::{BLOCK, Chunk, Manifest, to_hex};
 use crate::store::{Store, StoreError};
-use crate::tracked::Tracked;
+use crate::tracked::{Start, Tracked};
 
 /// Counters for the page's header.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DiskStats {
-    /// Chunks in the cache (fetched in this or an earlier session).
+    /// Chunks in the cache (fetched in this or an earlier session). Chunks
+    /// are fetched on demand, and a write that covers whole blocks needs
+    /// nothing from the base, so after a boot this is normally well below
+    /// [`DiskStats::chunks_total`]: that is not an incomplete download.
     pub chunks_cached: u64,
     /// Chunks fetched and accepted in this session.
     pub chunks_fetched: u64,
@@ -36,13 +39,13 @@ pub struct DiskStats {
 }
 
 /// What opening a disk found.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Opened {
-    /// The overlay did not belong to this base image, so a fresh one was
-    /// started and the old one discarded.
-    pub overlay_reset: bool,
+    /// What became of the overlay: resumed, created, discarded because it
+    /// belonged to another base image, or discarded because it was damaged.
+    pub overlay: Start,
     /// Likewise for the chunk cache.
-    pub cache_reset: bool,
+    pub cache: Start,
 }
 
 /// The four files a disk keeps.
@@ -82,8 +85,8 @@ impl ChunkedDisk {
     pub fn open(manifest: Manifest, files: DiskFiles) -> Result<(Self, Opened), StoreError> {
         let key = *manifest.id();
         let size = manifest.image_size();
-        let (base, cache_reset) = Base::open(manifest, files.cache_data, files.cache_map)?;
-        let (overlay, overlay_reset) =
+        let (base, cache) = Base::open(manifest, files.cache_data, files.cache_map)?;
+        let (overlay, overlay_start) =
             Tracked::open(files.overlay_data, files.overlay_map, BLOCK, size, key)?;
         Ok((
             Self {
@@ -92,8 +95,8 @@ impl ChunkedDisk {
                 error: None,
             },
             Opened {
-                overlay_reset,
-                cache_reset,
+                overlay: overlay_start,
+                cache,
             },
         ))
     }
@@ -615,7 +618,10 @@ mod tests {
         let remote = remote(image());
         let stores = Stores::default();
         let (mut disk, opened) = stores.open(&remote);
-        assert!(opened.overlay_reset && opened.cache_reset);
+        assert_eq!(
+            (opened.overlay, opened.cache),
+            (Start::Created, Start::Created)
+        );
         write(&mut disk, &remote, 4096, &[0x11; 4096]);
         write(&mut disk, &remote, 3 * CHUNK as u64 + 10, &[0x22; 100]);
         let before = disk.stats();
@@ -628,7 +634,10 @@ mod tests {
         // Reload (clean close): the unflushed write is in the data file but
         // not in the persisted bitmap, so it does not count.
         let (mut disk, opened) = stores.open(&remote);
-        assert!(!opened.overlay_reset && !opened.cache_reset);
+        assert_eq!(
+            (opened.overlay, opened.cache),
+            (Start::Resumed, Start::Resumed)
+        );
         assert_eq!(disk.stats().overlay_bytes, 2 * 4096);
         assert_eq!(read(&mut disk, &remote, 4096, 4096), [0x11; 4096]);
         assert_eq!(
@@ -694,13 +703,17 @@ mod tests {
         let new = remote(changed);
         assert_ne!(old.manifest.id(), new.manifest.id());
         let (mut disk, opened) = stores.open(&new);
-        assert!(opened.overlay_reset, "the overlay must start afresh");
-        assert!(opened.cache_reset, "and so must the cache");
+        assert_eq!(
+            opened.overlay,
+            Start::NewImage,
+            "the overlay must start afresh"
+        );
+        assert_eq!(opened.cache, Start::NewImage, "and so must the cache");
         assert_eq!(disk.stats().overlay_bytes, 0);
         assert_eq!(read(&mut disk, &new, 0, 4096), new.image[..4096]);
         // Going back is a fresh start again, not a resurrection.
         disk.flush().unwrap();
-        assert!(stores.open(&old).1.overlay_reset);
+        assert_eq!(stores.open(&old).1.overlay, Start::NewImage);
     }
 
     #[test]

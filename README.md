@@ -259,7 +259,12 @@ request queued in the virtqueue (as virtio-console does for buffers it cannot
 use yet). After each slice the worker takes the list of missing chunks from
 Rust and fetches them, six at a time. Each goes back to Rust, which checks its
 length and **SHA-256 against the manifest before using or caching it**; a
-mismatch stops the machine with a message and caches nothing. Then Rust kicks
+mismatch stops the machine with a message and caches nothing. Each attempt
+has a 15 s timeout (`FETCH_TIMEOUT_MS`), so a server that stalls falls into the
+same retry (four attempts), then stop, path instead of hanging the machine.
+A cached chunk is verified once, when it arrives, and not again on each read
+(that would hash 256 KiB per 4 KiB read): the cache is trusted as far as the
+browser's private storage is. Then Rust kicks
 the queue, the request is tried again, and the guest sees it complete only once
 every chunk it touches is present. A chunk already wanted or in flight is never
 requested twice. Requests wait in order, so a pending one holds back those
@@ -269,7 +274,12 @@ it is unaffected.
 *The cache.* Verified chunks are written to an OPFS file (chunk `i` at byte
 `i` × chunk size, a sparse file) with a bitmap of which are present, so a reload
 fetches nothing it already has. The cache is made durable (data, then bitmap)
-each time the fetches catch up.
+each time the fetches catch up, and at least every 8 chunks (2 MiB) or 2 s while
+they go on, so a tab closed mid-fetch loses at most that much, which is
+fetched again. A flush writes only the bitmap bytes that changed. The header
+shows "N chunks cached (fetched on demand)": most of the image is never read, and
+a write of whole blocks needs nothing from the base, so the cache stays well
+below the image's chunk count.
 
 *The overlay.* Guest writes never touch the base. They go to a per-machine
 overlay file in 4 KiB blocks, the size of ext4's blocks and of a guest page, so
@@ -289,7 +299,12 @@ exactly as a real disk's volatile write cache loses them. The page also asks
 the worker to flush when it is hidden, as a best effort that nothing depends on.
 The cache and the overlay are keyed to the manifest's hash (the SHA-256 of its
 bytes): given a different base image, they are discarded, the page says so, and
-the machine starts fresh.
+the machine starts fresh. A map that is merely unreadable (wrong size, bad
+magic, impossible bits) is told apart from that: it is also discarded for now,
+but the page says the overlay was damaged, not that the image is new. A flush
+makes the overlay's data durable whenever anything was written, even over
+blocks it already held (a rewritten journal block, say), and rewrites the
+bitmap only when a block was added.
 
 *Reset* stops the machine, deletes the overlay (not the cache: that holds the
 base image, not the guest's changes) and boots again from the clean image.

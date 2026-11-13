@@ -53,9 +53,11 @@ function showDisk(stats: Stats): void {
   const disk = stats.disk;
   if (!disk) return;
   const mib = (bytes: number) => (bytes / (1 << 20)).toFixed(1);
+  // Chunks are fetched on demand, so the cache is normally a small part of
+  // the image: say so, rather than showing a fraction that reads as unfinished.
   element("disk").textContent =
-    `${disk.chunksFetched} fetched (${mib(disk.bytesFetched)} MiB), ` +
-    `${disk.chunksCached}/${disk.chunksTotal} cached`;
+    `${disk.chunksCached} chunks cached (fetched on demand), ` +
+    `${disk.chunksFetched} fetched this session (${mib(disk.bytesFetched)} MiB)`;
   element("overlay").textContent = `${(disk.overlayBytes / 1024).toFixed(0)} KiB`;
   // For the tests, which read the counters from the page.
   const data = document.body.dataset;
@@ -63,6 +65,10 @@ function showDisk(stats: Stats): void {
   data.chunksCached = String(disk.chunksCached);
   data.bytesFetched = String(disk.bytesFetched);
   data.overlayBytes = String(disk.overlayBytes);
+  data.flushes = String(disk.storage.flushes);
+  data.flushMs = disk.storage.flushMs.toFixed(2);
+  data.writes = String(disk.storage.writes);
+  data.writeMs = disk.storage.writeMs.toFixed(2);
 }
 
 function showNotice(text: string): void {
@@ -73,10 +79,18 @@ function showNotice(text: string): void {
 function describeDisk(info: DiskInfo | undefined): void {
   if (!info) return;
   if (info.cleared) showNotice("Started from the clean base image: the overlay was deleted.");
-  else if (info.overlayReset)
+  else if (info.overlay === "new-image")
     showNotice("This is a new disk image, so the earlier overlay was discarded.");
+  else if (info.overlay === "damaged")
+    showNotice(
+      "The saved overlay was damaged (its record of written blocks could not be read), " +
+        "so it was discarded and the disk starts from the base image.",
+    );
+  else if (info.cache === "damaged")
+    showNotice("The chunk cache was damaged and was discarded; chunks are fetched again.");
   else showNotice("");
-  document.body.dataset.overlayReset = String(info.overlayReset);
+  document.body.dataset.overlay = info.overlay;
+  document.body.dataset.cache = info.cache;
 }
 
 const params = new URLSearchParams(location.search);
@@ -103,7 +117,13 @@ const vm = new RvpodVm(
   {
     kernel: "/assets/Image",
     initrd: fromDisk ? undefined : "/assets/initramfs.cpio",
-    disk: fromDisk ? { manifestUrl: MANIFEST_URL, machine: params.get("machine") ?? "default" } : undefined,
+    disk: fromDisk
+      ? {
+          manifestUrl: MANIFEST_URL,
+          machine: params.get("machine") ?? "default",
+          fetchTimeoutMs: params.has("fetchtimeout") ? Number(params.get("fetchtimeout")) : undefined,
+        }
+      : undefined,
     cmdline: fromDisk ? DISK_CMDLINE : undefined,
     // The spec's default for a machine on a disk; the initramfs is unpacked
     // into RAM and needs more.
