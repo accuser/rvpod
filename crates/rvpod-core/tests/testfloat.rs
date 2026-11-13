@@ -15,8 +15,24 @@
 //! The test runs only in release builds (`cargo test --release -p rvpod-core
 //! --test testfloat`); level 1 is about 250 million cases, five minutes of
 //! CPU time spread across every core. Without the generator it is skipped, unless
-//! `RVPOD_REQUIRE_TESTFLOAT` is set, as it is in CI. `TESTFLOAT_LEVEL=2` runs
-//! the much longer level-2 suite.
+//! `RVPOD_REQUIRE_TESTFLOAT` is set, as it is in CI.
+//!
+//! The nightly workflow goes further, with these variables:
+//!
+//! - `TESTFLOAT_LEVEL=2` runs `TestFloat`'s level 2 for every operation but
+//!   the fused multiply-adds: about a billion cases. Level 2 of a
+//!   three-operand operation is far out of reach (1.8 × 10¹¹ cases for one
+//!   `f64_mulAdd` mode, days of CPU time), and `testfloat_gen` cannot sample
+//!   it, so those rows stay at level 1.
+//! - `TESTFLOAT_SEED=N` seeds the generator's pseudo-random operands (the
+//!   default is 1, as `testfloat_gen`'s is), so each night tries new ones.
+//!   Every mismatch printed names its level and seed, so it can be
+//!   reproduced.
+//! - `TESTFLOAT_FMA_SEEDS=K` runs the fused multiply-add rows once for each of
+//!   the K seeds from `TESTFLOAT_SEED` on. Most of their level-1 cases have a
+//!   random operand, so each seed is mostly new cases.
+//! - `TESTFLOAT_SHARD=K/N` checks only every Nth (function, mode, seed) job,
+//!   starting from the Kth (counting from 0), so N runners can share a run.
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -229,10 +245,116 @@ struct Outcome {
     samples: Vec<String>,
 }
 
-/// Runs the generator for one row and mode and checks every case.
-fn check(generator: &Path, level: &str, row: &Row, mode: &str, rm: Rounding) -> Outcome {
+/// What the environment asks for (see the module documentation).
+struct Settings {
+    level: u8,
+    seed: u64,
+    fma_seeds: u64,
+    shard: Shard,
+}
+
+impl Settings {
+    fn from_env() -> Self {
+        fn var<T: std::str::FromStr>(name: &str, default: T, valid: impl Fn(&T) -> bool) -> T {
+            match std::env::var(name) {
+                Err(_) => default,
+                Ok(text) => text
+                    .trim()
+                    .parse()
+                    .ok()
+                    .filter(valid)
+                    .unwrap_or_else(|| panic!("{name}={text} is not valid")),
+            }
+        }
+        let shard = std::env::var("TESTFLOAT_SHARD").map_or(Shard::ALL, |text| {
+            Shard::parse(&text)
+                .unwrap_or_else(|| panic!("TESTFLOAT_SHARD={text}: expected K/N with K < N"))
+        });
+        Self {
+            level: var("TESTFLOAT_LEVEL", 1, |&l| l == 1 || l == 2),
+            seed: var("TESTFLOAT_SEED", 1, |_| true),
+            fma_seeds: var("TESTFLOAT_FMA_SEEDS", 1, |&k| k >= 1),
+            shard,
+        }
+    }
+}
+
+/// One run of the generator: a row in one rounding mode, at a level, with a
+/// seed.
+#[derive(Clone, Copy)]
+struct Job {
+    row: usize,
+    mode: &'static str,
+    rm: Rounding,
+    level: u8,
+    seed: u64,
+}
+
+/// Every job the settings ask for, before sharding: each row in each mode
+/// it needs, the fused multiply-adds once per seed and at level 1.
+fn jobs(rows: &[Row], settings: &Settings) -> Vec<Job> {
+    let mut jobs = Vec::new();
+    for (row, r) in rows.iter().enumerate() {
+        let modes: &[(&str, Rounding)] = match r.kind {
+            Kind::Rounded => &MODES,
+            Kind::Exact => &MODES[..1],
+        };
+        let fma = r.generator.ends_with("_mulAdd");
+        let (level, seeds) = if fma {
+            (1, settings.fma_seeds)
+        } else {
+            (settings.level, 1)
+        };
+        for seed in settings.seed..settings.seed + seeds {
+            for &(mode, rm) in modes {
+                jobs.push(Job {
+                    row,
+                    mode,
+                    rm,
+                    level,
+                    seed,
+                });
+            }
+        }
+    }
+    jobs
+}
+
+/// Which share of the jobs this run checks: those whose index is `index`
+/// modulo `count`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Shard {
+    index: usize,
+    count: usize,
+}
+
+impl Shard {
+    const ALL: Self = Self { index: 0, count: 1 };
+
+    /// Parses `K/N`, with `K < N`.
+    fn parse(text: &str) -> Option<Self> {
+        let (index, count) = text.split_once('/')?;
+        let (index, count) = (index.trim().parse().ok()?, count.trim().parse().ok()?);
+        (index < count).then_some(Self { index, count })
+    }
+
+    fn includes(self, job: usize) -> bool {
+        job % self.count == self.index
+    }
+}
+
+/// Runs the generator for one job and checks every case.
+fn check(generator: &Path, row: &Row, job: Job) -> Outcome {
+    let Job {
+        mode,
+        rm,
+        level,
+        seed,
+        ..
+    } = job;
     let mut child = Command::new(generator)
-        .args(["-level", level, &format!("-r{mode}"), "-tininessafter"])
+        .args(["-level", &level.to_string(), "-seed", &seed.to_string()])
+        .args([&format!("-r{mode}"), "-tininessafter"])
         .args(row.generator.contains("_to_").then_some("-exact"))
         .arg(row.generator)
         .stdout(Stdio::piped())
@@ -260,8 +382,8 @@ fn check(generator: &Path, level: &str, row: &Row, mode: &str, rm: Rounding) -> 
             outcome.failures += 1;
             if outcome.samples.len() < SHOW {
                 outcome.samples.push(format!(
-                    "{} -r{mode}: {operands:?} → {got:0w$X} flags {got_flags:02X}, \
-                     expected {result} flags {flags}",
+                    "{} -r{mode} -level {level} -seed {seed}: {operands:?} → \
+                     {got:0w$X} flags {got_flags:02X}, expected {result} flags {flags}",
                     row.label,
                     w = result.len()
                 ));
@@ -299,19 +421,14 @@ fn testfloat() {
         eprintln!("skipping: testfloat_gen not built (run scripts/build-testfloat.sh)");
         return;
     };
-    let level = std::env::var("TESTFLOAT_LEVEL").unwrap_or_else(|_| "1".into());
-
+    let settings = Settings::from_env();
     let rows = rows();
-    let jobs: Vec<(usize, &str, Rounding)> = rows
-        .iter()
+    let shard = settings.shard;
+    let jobs: Vec<Job> = jobs(&rows, &settings)
+        .into_iter()
         .enumerate()
-        .flat_map(|(i, row)| {
-            let modes: &[(&str, Rounding)] = match row.kind {
-                Kind::Rounded => &MODES,
-                Kind::Exact => &MODES[..1],
-            };
-            modes.iter().map(move |&(mode, rm)| (i, mode, rm))
-        })
+        .filter(|&(i, _)| shard.includes(i))
+        .map(|(_, job)| job)
         .collect();
 
     // A fixed pool of workers takes jobs in order until none are left.
@@ -321,9 +438,9 @@ fn testfloat() {
     std::thread::scope(|scope| {
         for _ in 0..workers.min(jobs.len()) {
             scope.spawn(|| {
-                while let Some(&(i, mode, rm)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let outcome = check(&generator, &level, &rows[i], mode, rm);
-                    results.lock().expect("lock").push((i, outcome));
+                while let Some(&job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let outcome = check(&generator, &rows[job.row], job);
+                    results.lock().expect("lock").push((job.row, outcome));
                 }
             });
         }
@@ -344,6 +461,50 @@ fn testfloat() {
         }
     }
     failed.dedup();
-    eprintln!("testfloat level {level}: {total} cases on {workers} threads");
+    eprintln!(
+        "testfloat level {} seed {} (fused multiply-adds: level 1, {} seeds) shard {}/{}: \
+         {} jobs, {total} cases on {workers} threads",
+        settings.level,
+        settings.seed,
+        settings.fma_seeds,
+        shard.index,
+        shard.count,
+        jobs.len()
+    );
     assert!(failed.is_empty(), "failures in {failed:?}");
+}
+
+#[test]
+fn shards_split_the_pairs_between_them() {
+    assert_eq!(Shard::parse("2/5"), Some(Shard { index: 2, count: 5 }));
+    for bad in ["5/5", "1", "a/2", "1/0", ""] {
+        assert_eq!(Shard::parse(bad), None, "{bad}");
+    }
+    // Every job is in exactly one shard.
+    let shards: Vec<Shard> = (0..3).map(|index| Shard { index, count: 3 }).collect();
+    for job in 0..20 {
+        assert_eq!(shards.iter().filter(|s| s.includes(job)).count(), 1);
+    }
+    assert!((0..20).all(|job| Shard::ALL.includes(job)));
+}
+
+#[test]
+fn fused_multiply_adds_repeat_per_seed_and_stay_at_level_1() {
+    let rows = rows();
+    let settings = Settings {
+        level: 2,
+        seed: 7,
+        fma_seeds: 3,
+        shard: Shard::ALL,
+    };
+    let jobs = jobs(&rows, &settings);
+    let fma = |job: &&Job| rows[job.row].generator.ends_with("_mulAdd");
+    let (fmas, others): (Vec<&Job>, Vec<&Job>) = jobs.iter().partition(|j| fma(j));
+    // Eight rows (four per format) in five modes, three seeds each.
+    assert_eq!(fmas.len(), 8 * 5 * 3);
+    assert!(
+        fmas.iter()
+            .all(|j| j.level == 1 && (7..10).contains(&j.seed))
+    );
+    assert!(others.iter().all(|j| j.level == 2 && j.seed == 7));
 }
