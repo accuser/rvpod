@@ -20,7 +20,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::any::Any;
 
-pub use block::{Block, Disk, DiskError, MemoryDisk};
+pub use block::{Block, Disk, DiskError, MemoryDisk, Ready};
 pub use console::Console;
 pub use queue::{BadQueue, Chain, MAX_CHAIN_BYTES, Processed, Queue};
 pub use rng::{Entropy, Rng};
@@ -58,6 +58,17 @@ pub trait VirtioDevice {
     /// later notification or [`Mmio::kick`].
     fn ready(&self, _queue: usize) -> bool {
         true
+    }
+    /// Whether `chain` can be handled now. A device that answers `false`
+    /// leaves the chain, and any after it, queued until a later
+    /// notification or [`Mmio::kick`]: virtio-blk waits like this for data
+    /// that is still being fetched. May read the chain, but must not
+    /// change anything the guest sees.
+    ///
+    /// # Errors
+    /// [`BadQueue`] for a chain no conforming driver would send.
+    fn can_process(&mut self, _queue: usize, _chain: &mut Chain<'_>) -> Result<bool, BadQueue> {
+        Ok(true)
     }
     /// Handles one descriptor chain from queue `queue`, returning how many
     /// bytes it wrote into the chain's device-writable buffers.
@@ -265,9 +276,10 @@ impl Mmio {
             return;
         }
         let device = &mut self.device;
-        // A device that is not ready leaves the chain queued for later.
+        // A device that is not ready, or cannot yet handle this chain, leaves
+        // it queued for later.
         let handle = |chain: &mut Chain<'_>| {
-            if device.ready(index) {
+            if device.ready(index) && device.can_process(index, chain)? {
                 device.process(index, chain).map(Some)
             } else {
                 Ok(None)

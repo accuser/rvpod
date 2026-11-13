@@ -116,6 +116,28 @@ impl Chain<'_> {
             .sum()
     }
 
+    /// Gathers the first `n` bytes of the device-readable buffers (fewer if
+    /// there are fewer), so a device can look at a request's header without
+    /// copying its data.
+    ///
+    /// # Errors
+    /// If a buffer lies outside guest memory.
+    pub fn read_prefix(&mut self, n: usize) -> Result<Vec<u8>, BadQueue> {
+        let mut out = Vec::new();
+        for b in self.buffers.iter().filter(|b| !b.writable) {
+            let take = (b.len as usize).min(n - out.len());
+            let at = out.len();
+            out.resize(at + take, 0);
+            if !self.memory.read(b.addr, &mut out[at..]) {
+                return Err(BadQueue);
+            }
+            if out.len() == n {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     /// Gathers every device-readable buffer, in order.
     ///
     /// # Errors

@@ -15,6 +15,7 @@ rvpod-sbi.workspace = true
 
 [dev-dependencies]
 rvpod-agent-protocol.workspace = true
+rvpod-storage.workspace = true
 
 [lints]
 workspace = true

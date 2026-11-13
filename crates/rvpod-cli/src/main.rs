@@ -4,7 +4,11 @@
 //! rvpod run <elf> [--trace] [--halt-on-ebreak] [--max-steps N] [--ram-mib N]
 //! rvpod linux <Image> [--initrd FILE] [--disk FILE[,ro]]... [--append CMDLINE]
 //!                     [--exit-on TEXT] [--max-steps N] [--ram-mib N]
+//! rvpod chunk-image <image> <out-dir> [--chunk-kib N]
 //! ```
+//!
+//! `chunk-image` cuts a disk image into content-addressed chunks and a
+//! manifest, for the browser to fetch on demand (see `rvpod-storage`).
 //!
 //! `run` loads a bare-metal ELF program (such as a `riscv-tests` binary)
 //! and runs it until it reports through HTIF `tohost`. `--trace` prints each
@@ -22,7 +26,7 @@
 //! is 6.
 
 use std::fs::File;
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::process::ExitCode;
 use std::sync::mpsc;
 use std::thread;
@@ -31,11 +35,13 @@ use std::time::{Duration, Instant};
 use rvpod_core::Stop;
 use rvpod_devices::virtio::{Block, Disk, DiskError, Entropy, Rng};
 use rvpod_machine::{LinuxImage, Machine, Outcome};
+use rvpod_storage::{DEFAULT_CHUNK_KIB, chunk_image, manifest::to_hex};
 
 const USAGE: &str = "usage:
   rvpod run <elf> [--trace] [--halt-on-ebreak] [--max-steps N] [--ram-mib N]
   rvpod linux <Image> [--initrd FILE] [--disk FILE[,ro]]... [--append CMDLINE] [--exit-on TEXT]
-              [--max-steps N] [--ram-mib N]";
+              [--max-steps N] [--ram-mib N]
+  rvpod chunk-image <image> <out-dir> [--chunk-kib N]";
 
 const DEFAULT_CMDLINE: &str = "console=ttyS0 earlycon=sbi";
 /// Steps between console flushes and input polls in `linux` mode.
@@ -363,12 +369,69 @@ fn run_linux(args: &Args) -> Result<ExitCode, String> {
     Ok(code)
 }
 
+/// `rvpod chunk-image <image> <out-dir> [--chunk-kib N]`: writes
+/// `<out-dir>/manifest.json` and one file per distinct non-zero chunk in
+/// `<out-dir>/chunks/`, named by the chunk's SHA-256.
+fn run_chunk_image(mut args: impl Iterator<Item = String>) -> Result<ExitCode, String> {
+    let (mut image, mut out_dir, mut chunk_kib) = (None, None, DEFAULT_CHUNK_KIB);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--chunk-kib" => chunk_kib = number(args.next(), "--chunk-kib")?,
+            flag if flag.starts_with("--") => return Err(format!("unknown option `{flag}`")),
+            _ if image.is_none() => image = Some(arg),
+            _ if out_dir.is_none() => out_dir = Some(arg),
+            _ => return Err(format!("unexpected argument `{arg}`")),
+        }
+    }
+    let (Some(image), Some(out_dir)) = (image, out_dir) else {
+        return Err("chunk-image needs an image and an output directory".into());
+    };
+    let out = std::path::Path::new(&out_dir);
+    let chunks_dir = out.join("chunks");
+    std::fs::create_dir_all(&chunks_dir).map_err(|e| format!("{out_dir}: {e}"))?;
+
+    let file = File::open(&image).map_err(|e| format!("{image}: {e}"))?;
+    let size = file.metadata().map_err(|e| format!("{image}: {e}"))?.len();
+    let mut written = 0u64;
+    let made = chunk_image(BufReader::new(file), size, chunk_kib, |digest, bytes| {
+        let path = chunks_dir.join(to_hex(digest));
+        // Identical chunks share a file; one already written is left alone.
+        if !path.exists() {
+            // Write to a temporary name first, so an interrupted run never
+            // leaves a truncated file under a hash it does not have.
+            let partial = path.with_extension("partial");
+            std::fs::write(&partial, bytes)?;
+            std::fs::rename(&partial, &path)?;
+            written += 1;
+        }
+        Ok(())
+    })
+    .map_err(|e| format!("{image}: {e}"))?;
+    let manifest = made.manifest;
+    std::fs::write(out.join("manifest.json"), manifest.to_json())
+        .map_err(|e| format!("{out_dir}/manifest.json: {e}"))?;
+    eprintln!(
+        "rvpod: {image}: {} MiB in {} chunks of {chunk_kib} KiB; {} hold data ({} MiB, \
+         {written} distinct files), the rest are zero",
+        size >> 20,
+        manifest.chunks().len(),
+        manifest.data_chunks(),
+        made.data_bytes >> 20,
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
 fn main() -> ExitCode {
-    let result =
-        parse_args(std::env::args().skip(1)).and_then(|args| match args.command.as_str() {
+    let mut argv = std::env::args().skip(1).peekable();
+    let result = if argv.peek().map(String::as_str) == Some("chunk-image") {
+        argv.next();
+        run_chunk_image(argv)
+    } else {
+        parse_args(argv).and_then(|args| match args.command.as_str() {
             "linux" => run_linux(&args),
             _ => run_elf(&args),
-        });
+        })
+    };
     match result {
         Ok(code) => code,
         Err(message) => {

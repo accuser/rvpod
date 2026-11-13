@@ -12,7 +12,16 @@
  */
 
 import init, { lastPanic, WebVm } from "../pkg/rvpod_web.js";
-import type { ExitReason, FromWorker, StartMessage, Stats, ToWorker } from "./protocol.ts";
+import { ChunkFetcher } from "./disk.ts";
+import { closeFiles, installFiles, openDiskFiles } from "./opfs.ts";
+import type {
+  DiskInfo,
+  ExitReason,
+  FromWorker,
+  StartMessage,
+  Stats,
+  ToWorker,
+} from "./protocol.ts";
 import { Ring } from "./ring.ts";
 import { afterSlice, OutputWindow, Status } from "./schedule.ts";
 
@@ -41,6 +50,15 @@ let pendingOutput: Uint8Array | undefined;
 const outputWindow = new OutputWindow(OUTPUT_WINDOW_BYTES);
 let crashForTesting = false;
 let exitPosted = false;
+/** Fetches the root disk's chunks, if the machine has a disk. */
+let fetcher: ChunkFetcher | undefined;
+/** Something happened (a chunk arrived) since the last slice began: do not sleep through it. */
+let kicked = false;
+/** Why the disk stopped the machine, if it did. */
+let diskFailure: string | undefined;
+/** The machine, for a flush request that arrives between slices. */
+let liveVm: WebVm | undefined;
+let currentStats: (() => Stats) | undefined;
 
 function post(message: FromWorker, transfer: Transferable[] = []): void {
   scope.postMessage(message, transfer);
@@ -82,6 +100,14 @@ scope.onmessage = (event: MessageEvent<ToWorker>) => {
     case "wake":
       wake?.();
       break;
+    case "flush":
+      // Best effort: the page is being hidden and the tab may be closed next.
+      try {
+        liveVm?.flushDisk();
+      } catch {
+        // The guest's own flushes are what its data rests on.
+      }
+      break;
   }
 };
 
@@ -100,7 +126,7 @@ function hasInput(): boolean {
 
 /** Sleeps for at most `ms` (for ever if `null`), waking early for input or a stop. */
 function sleep(ms: number | null): Promise<void> {
-  if (stopping || hasInput()) return Promise.resolve();
+  if (stopping || hasInput() || kicked) return Promise.resolve();
   return new Promise((resolve) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let settled = false;
@@ -189,6 +215,7 @@ async function drainPendingOutput(vm: WebVm): Promise<void> {
 async function boot(message: StartMessage): Promise<WebVm | undefined> {
   const begun = performance.now();
   let vm: WebVm;
+  let diskInfo: DiskInfo | undefined;
   try {
     if (message.withoutWaitAsync) Reflect.deleteProperty(Atomics, "waitAsync");
     crashForTesting = message.crashForTesting === true;
@@ -197,17 +224,53 @@ async function boot(message: StartMessage): Promise<WebVm | undefined> {
       inputRing = new Ring(message.rings.input);
       outputRing = new Ring(message.rings.output);
     }
+    // Every file the disk needs is opened now, before the machine exists:
+    // opening is asynchronous, and the machine's disk is synchronous.
+    const spec = message.disk;
+    const files = spec
+      ? (installFiles(), await openDiskFiles(spec.machine, spec.name, spec.reset === true))
+      : undefined;
     vm = new WebVm(message.ramMiB);
+    if (spec && files) {
+      const flags = vm.attachDisk(
+        new Uint8Array(spec.manifest),
+        files.cacheData,
+        files.cacheMap,
+        files.overlayData,
+        files.overlayMap,
+      );
+      diskInfo = {
+        overlayReset: (flags & 1) !== 0,
+        cacheReset: (flags & 2) !== 0,
+        cleared: spec.reset === true,
+      };
+      fetcher = new ChunkFetcher(vm, spec.chunkBaseUrl, {
+        progress: () => {
+          kicked = true;
+          wake?.();
+          // The page's counters follow the fetches, a few times a second.
+          if (fetcher?.due(250) && currentStats) post({ type: "stats", stats: currentStats() });
+        },
+        fatal: (message) => {
+          diskFailure ??= message;
+          stopping = true;
+          wake?.();
+        },
+      });
+    }
     vm.boot(
       new Uint8Array(message.kernel),
       message.initrd ? new Uint8Array(message.initrd) : new Uint8Array(0),
       message.cmdline,
     );
   } catch (error) {
-    postExit("error", `could not start: ${String(error)}`);
+    closeFiles();
+    const why = error instanceof Error && error.name === "DiskInUseError" ? error.message : String(error);
+    postExit("error", `could not start: ${why}`);
     return undefined;
   }
-  post({ type: "started", bootMs: performance.now() - begun });
+  liveVm = vm;
+  post({ type: "started", bootMs: performance.now() - begun, disk: diskInfo });
   return vm;
 }
 
@@ -231,7 +294,9 @@ async function supervise(vm: WebVm): Promise<void> {
     wallMs: performance.now() - startedAt,
     busyMs: progress.busyMs,
     guestSeconds: vm.guestSeconds(),
+    disk: fetcher?.stats(),
   });
+  currentStats = stats;
   let finish: Finish;
   try {
     finish = await runLoop(vm, progress, stats);
@@ -245,6 +310,7 @@ async function supervise(vm: WebVm): Promise<void> {
     }
     finish = { reason: "error", message: `the machine crashed: ${detail}` };
   }
+  if (diskFailure) finish = { reason: "error", message: diskFailure };
 
   // The last output (the shutdown messages, or what came before a crash)
   // matters most: give the page a moment to take it.
@@ -264,12 +330,24 @@ async function supervise(vm: WebVm): Promise<void> {
   } catch {
     // As above.
   }
-  postExit(finish.reason, finish.message, last);
+  // Whatever the guest wrote is already in the overlay file; this makes it
+  // durable, as far as it can be, and releases the files for the next boot.
+  fetcher?.close();
+  liveVm = undefined;
+  if (!diskFailure) {
+    try {
+      vm.flushDisk();
+    } catch {
+      // As above.
+    }
+  }
   try {
     vm.free();
   } catch {
     // As above.
   }
+  closeFiles();
+  postExit(finish.reason, finish.message, last);
 }
 
 async function runLoop(
@@ -284,9 +362,18 @@ async function runLoop(
 
   while (!stopping) {
     if (crashForTesting && ++slices === CRASH_AFTER_SLICES) vm.panicForTesting();
+    kicked = false;
     const before = performance.now();
     const status = vm.run(steps);
     const took = performance.now() - before;
+    // Chunks the guest's disk requests are waiting for: fetch them. The
+    // guest carries on (or idles) meanwhile, and a chunk's arrival wakes us.
+    fetcher?.pump();
+    const storageError = fetcher ? vm.diskError() : undefined;
+    if (storageError) {
+      diskFailure ??= `the disk's storage failed: ${storageError}`;
+      break;
+    }
     progress.busyMs += took;
     if (status === Status.Slice) {
       // Aim for TARGET_SLICE_MS, changing by at most a factor of two a time

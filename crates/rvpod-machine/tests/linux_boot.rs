@@ -1,10 +1,13 @@
-//! Boots the Linux guest and talks to its shell, twice:
+//! Boots the Linux guest and talks to its shell, three times:
 //!
 //! - from the initramfs (Alpine's busybox and python3), with a scratch
 //!   virtio-blk disk and a virtio-rng entropy source attached;
 //! - from the Alpine root disk, with no initramfs, checking that apk's
 //!   database is real and works offline, and talking to the guest agent
-//!   over its virtio-console channel.
+//!   over its virtio-console channel;
+//! - from the same root disk as a chunked image, fetched a chunk at a time
+//!   and verified, with the guest's writes in a copy-on-write overlay that
+//!   a second boot, over the same storage, finds again.
 //!
 //! Build the guest first with `scripts/build-linux.sh` (the kernel, the
 //! initramfs and `test-disk.ext4`) and `scripts/build-rootfs.sh`
@@ -23,6 +26,7 @@
 //! slow but still pass. One thread keeps two 512 MiB guests (plus their
 //! disks) from competing for a small machine against wall-clock limits.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -30,6 +34,7 @@ use std::time::{Duration, Instant};
 use rvpod_agent_protocol::{Deframer, OUTPUT_LIMIT, Request, Response, VERSION, frame};
 use rvpod_devices::virtio::{Block, Entropy, MemoryDisk, Rng};
 use rvpod_machine::{LinuxImage, Machine, Outcome, Reset};
+use rvpod_storage::{ChunkedDisk, DiskFiles, MemoryStore, Shared, chunk_image};
 
 const RAM_SIZE: usize = 512 << 20;
 /// Enough for the kernel to boot, or Python to start, with headroom.
@@ -174,6 +179,17 @@ fn power_off(machine: &mut Machine) {
 /// Runs until the console has printed `text` since the last call, or fails.
 /// Returns everything printed up to and including `text`.
 fn run_until(machine: &mut Machine, console: &mut String, text: &str) -> String {
+    run_until_serving(machine, console, text, &mut |_| {})
+}
+
+/// [`run_until`], calling `serve` after every slice: a host that fetches
+/// disk chunks does it there.
+fn run_until_serving(
+    machine: &mut Machine,
+    console: &mut String,
+    text: &str,
+    serve: &mut dyn FnMut(&mut Machine),
+) -> String {
     let start = machine.hart.instret;
     let deadline = Instant::now() + WAIT_LIMIT;
     loop {
@@ -186,6 +202,7 @@ fn run_until(machine: &mut Machine, console: &mut String, text: &str) -> String 
             machine.hart.instret - start
         );
         let outcome = machine.run(SLICE, |_| {});
+        serve(machine);
         let output = String::from_utf8_lossy(&machine.console_output()).into_owned();
         print!("{output}");
         console.push_str(&output);
@@ -351,4 +368,134 @@ fn boots_alpine_from_disk_with_apk_offline() {
         }
     };
     assert_eq!(outcome, Outcome::Reset(Reset::Shutdown));
+}
+
+/// The host side of a chunked root disk: the chunks (a stand-in for the
+/// CDN) and the machine's storage, which outlives the machine.
+struct ChunkedRoot {
+    chunks: HashMap<String, Vec<u8>>,
+    manifest: rvpod_storage::Manifest,
+    cache_data: MemoryStore,
+    cache_map: MemoryStore,
+    overlay_data: MemoryStore,
+    overlay_map: MemoryStore,
+}
+
+impl ChunkedRoot {
+    fn new(image: &[u8]) -> Self {
+        let mut chunks = HashMap::new();
+        let made = chunk_image(image, image.len() as u64, 256, |digest, bytes| {
+            chunks.insert(rvpod_storage::manifest::to_hex(digest), bytes.to_vec());
+            Ok(())
+        })
+        .expect("the image chunks");
+        Self {
+            chunks,
+            manifest: made.manifest,
+            cache_data: MemoryStore::new(),
+            cache_map: MemoryStore::new(),
+            overlay_data: MemoryStore::new(),
+            overlay_map: MemoryStore::new(),
+        }
+    }
+
+    /// Boots a machine over the storage, as a page load does: the stores are
+    /// kept, so a second call is a reload.
+    fn boot(&self, kernel: &[u8]) -> (Machine, Shared<ChunkedDisk>) {
+        let (disk, opened) = ChunkedDisk::open(
+            self.manifest.clone(),
+            DiskFiles {
+                cache_data: Box::new(self.cache_data.clone()),
+                cache_map: Box::new(self.cache_map.clone()),
+                overlay_data: Box::new(self.overlay_data.clone()),
+                overlay_map: Box::new(self.overlay_map.clone()),
+            },
+        )
+        .expect("the stores open");
+        println!("opened: {opened:?}");
+        let disk = Shared::new(disk);
+        let mut machine = Machine::new(256 << 20);
+        let slot = machine
+            .add_virtio(Box::new(Block::new(
+                Box::new(disk.clone()),
+                false,
+                "chunked",
+            )))
+            .unwrap();
+        assert_eq!(slot, 0);
+        machine
+            .add_virtio(Box::new(Rng::new(Box::new(Counter(1)))))
+            .unwrap();
+        machine
+            .boot_linux(&LinuxImage {
+                kernel,
+                initrd: None,
+                cmdline: "console=ttyS0 root=/dev/vda rw init=/sbin/rvpod-init",
+            })
+            .expect("guest images load");
+        (machine, disk)
+    }
+
+    /// Fetches what the disk wants, as the worker does, and retries the
+    /// guest's waiting requests.
+    fn serve(&self, machine: &mut Machine, disk: &Shared<ChunkedDisk>) {
+        let wanted = disk.lock().take_wanted();
+        for index in wanted {
+            let name = disk.lock().chunk_name(index).expect("a data chunk");
+            disk.lock().supply(index, &self.chunks[&name]).unwrap();
+            machine.kick_virtio(0, 0);
+        }
+    }
+}
+
+#[test]
+fn boots_alpine_from_a_chunked_disk_and_keeps_what_the_guest_wrote() {
+    let Some([kernel, rootfs]) = guest_files(["Image", "rootfs.ext4"]) else {
+        return;
+    };
+    let root = ChunkedRoot::new(&rootfs);
+    drop(rootfs);
+
+    // First boot, from a cold cache: the guest reads only what it needs.
+    let (mut machine, disk) = root.boot(&kernel);
+    let mut console = String::new();
+    let mut serve = |m: &mut Machine| root.serve(m, &disk);
+    run_until_serving(&mut machine, &mut console, PROMPT, &mut serve);
+    machine.console_input(b"cat /etc/alpine-release; echo r-$((6*7))\n");
+    run_until_serving(&mut machine, &mut console, "\nr-42", &mut serve);
+    let cold = disk.lock().stats();
+    assert!(
+        cold.chunks_fetched > 0 && cold.chunks_fetched < cold.chunks_total / 4,
+        "a boot should fetch some chunks and far from all: {cold:?}"
+    );
+    assert_eq!(cold.chunks_cached, cold.chunks_fetched);
+
+    // A file, flushed to the disk by `sync`.
+    machine
+        .console_input(b"echo kept-by-the-overlay > /root/note.txt; sync; echo synced-$((6*7))\n");
+    run_until_serving(&mut machine, &mut console, "\nsynced-42", &mut serve);
+    assert!(disk.lock().stats().overlay_bytes > 0);
+
+    // Close the machine without shutting it down, and reload over the same
+    // storage. The guest's flush made the note durable.
+    drop(machine);
+    drop(disk);
+    let (mut machine, disk) = root.boot(&kernel);
+    let mut console = String::new();
+    let mut serve = |m: &mut Machine| root.serve(m, &disk);
+    let warm = disk.lock().stats();
+    assert_eq!(warm.chunks_cached, cold.chunks_cached, "the cache survived");
+    assert!(warm.overlay_bytes > 0, "and so did the overlay");
+    run_until_serving(&mut machine, &mut console, PROMPT, &mut serve);
+    machine.console_input(b"cat /root/note.txt; echo d-$((6*7))\n");
+    run_until_serving(
+        &mut machine,
+        &mut console,
+        "\nkept-by-the-overlay",
+        &mut serve,
+    );
+    run_until_serving(&mut machine, &mut console, "\nd-42", &mut serve);
+    // The base image on the CDN is untouched by any of it.
+    assert_eq!(root.chunks.len(), root.manifest.data_chunks());
+    power_off(&mut machine);
 }

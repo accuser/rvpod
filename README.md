@@ -4,15 +4,17 @@ A riscv64 system emulator in Rust that compiles to WebAssembly, boots a
 minimal Linux kernel in a browser tab, and runs unmodified riscv64 OCI
 containers with `crun` — entirely client-side.
 
-> **Status: phase 5 (browser) under way; 5a boots the initramfs in a tab.
-> Phase 4 (storage) is complete.** The hart runs RV64IMAFDC in M,
+> **Status: phase 5 (browser) under way; 5b boots Alpine from its root disk
+> in a tab, with changes that survive a reload. Phase 4 (storage) is
+> complete.** The hart runs RV64IMAFDC in M,
 > S and U mode with interrupts and Sv39, on a board with a CLINT, PLIC,
 > 16550 UART and virtio-mmio block and entropy devices; the SBI is served
 > from Rust. F and D are computed in software and pass Berkeley TestFloat. A
 > Linux 6.18 kernel boots Alpine 3.24 natively from an ext4 root disk, with
 > `python3` and a working `apk` database, and the host can run commands in
 > the guest through the guest agent. The browser build runs the same machine in a Web Worker behind an xterm.js
-> terminal; its disk (phase 5b) and cross-browser tests (5c) come next.
+> terminal, with its root disk fetched in verified chunks and cached in the
+> browser's private file system; cross-browser tests (5c) come next.
 
 ## Roadmap
 
@@ -37,7 +39,8 @@ containers with `crun` — entirely client-side.
 | `rvpod-devices` | CLINT, PLIC, 16550 UART, and the virtio-mmio transport with block, entropy and console devices. |
 | `rvpod-sbi` | The SBI 2.0 calls a Linux guest needs, served in Rust instead of M-mode firmware. |
 | `rvpod-machine` | The board: RAM, memory map, timer and interrupt wiring, ELF loading, Linux boot and the device tree. |
-| `rvpod-cli` | The native `rvpod` runner: bare-metal programs with tracing, and Linux with a console. |
+| `rvpod-storage` | Chunked, hash-verified base images with a copy-on-write overlay, behind virtio-blk's `Disk` trait. Plain Rust over a small `Store` trait; the browser supplies OPFS. |
+| `rvpod-cli` | The native `rvpod` runner: bare-metal programs with tracing, Linux with a console, and `chunk-image` for the browser's disk. |
 | `rvpod-web` | The wasm-bindgen interface the browser's worker calls: build, boot and run the machine in slices. Plain Rust on native targets. |
 | `rvpod-agent` | The guest agent: a static riscv64 musl binary that runs commands for the host. |
 | `rvpod-agent-protocol` | The framed request/response protocol the host and the agent share. `no_std`. |
@@ -180,10 +183,12 @@ only draws an [xterm.js](https://xtermjs.org) terminal and relays keystrokes.
 `web/` is the TypeScript package, `crates/rvpod-web` the Rust side.
 
 ```sh
-# Once: the kernel and initramfs (see "Booting Linux"), Node 22, and the wasm
-# target, which rust-toolchain.toml installs.
+# Once: the kernel, initramfs and root disk (see "Booting Linux"), Node 22,
+# and the wasm target, which rust-toolchain.toml installs.
 bash scripts/build-linux.sh
+bash scripts/build-rootfs.sh
 
+bash scripts/chunk-rootfs.sh     # the root disk as chunks: target/web/rootfs/
 bash scripts/build-web.sh        # release wasm + wasm-bindgen into web/pkg/
 cd web
 npm ci
@@ -193,14 +198,22 @@ npm run serve                    # http://127.0.0.1:4173/
 
 `build-web.sh` needs `wasm-bindgen-cli` at exactly the version `rvpod-web`
 pins (a mismatch fails when the module loads); it installs that version if
-yours differs. The dev server serves the page, the bundles, and `Image` and
-`initramfs.cpio` from `target/linux/`, and sends
+yours differs. The dev server serves the page, the bundles, `Image` and
+`initramfs.cpio` from `target/linux/`, and the chunked disk from
+`target/web/rootfs/` under `/disk/`. It sends
 `Cross-Origin-Opener-Policy: same-origin` and
-`Cross-Origin-Embedder-Policy: require-corp`. Those headers make the page
-cross-origin isolated, which `SharedArrayBuffer` needs. `--no-isolation`
-leaves them off, `--port N` and `--assets DIR` change the port and the boot
-assets. The first boot to a prompt takes about 15 s in Chromium; the page's
-header shows the speed in MIPS.
+`Cross-Origin-Embedder-Policy: require-corp`, which make the page
+cross-origin isolated, as `SharedArrayBuffer` needs. `--no-isolation` leaves
+them off; `--port N`, `--assets DIR` and `--disk DIR` change the port and
+the directories.
+
+The page boots Alpine from the root disk, with 256 MiB of RAM, when the
+manifest is there. `?boot=initramfs` boots the initramfs instead (512 MiB,
+unpacked into RAM), as does a missing manifest. `?ram=N` sets the RAM in MiB,
+`?machine=NAME` picks another machine's overlay. A cold boot to a prompt takes
+about 5 s in Chromium and fetches 13 chunks, 3.4 MB; the page's header shows
+the speed in MIPS (about 17 in Chromium on the development machine), the
+chunks fetched and cached, and the size of the overlay.
 
 How it works:
 
@@ -220,10 +233,80 @@ How it works:
   forces the fallback.
 - **Entropy.** virtio-rng is fed from `crypto.getRandomValues`.
 
-The smoke test boots the initramfs in Chromium, types `uname -m`, expects
-`riscv64`, then powers off. It runs against two dev servers, one isolated and
-one not, and once more with `Atomics.waitAsync` removed. Playwright's Chromium
-is installed with `npx playwright install chromium`:
+#### The root disk
+
+`rvpod chunk-image <image> <out-dir> [--chunk-kib N]` (what
+`scripts/chunk-rootfs.sh` runs) cuts a disk image into fixed-size chunks and
+a manifest, so that a browser fetches only what the guest reads:
+
+```json
+{"version":1,"image_size":268435456,"chunk_size":262144,"chunks":["53962d10…","zero","zero","9eea29a5…"]}
+```
+
+Each chunk is `"zero"` (all zeros: never stored, fetched or cached) or the
+SHA-256 of its bytes. The chunk is a file named by that hash in `chunks/`, so
+a CDN can cache it for ever, and identical chunks are one file. The default
+chunk size is 256 KiB: the Alpine image is 71 MiB of data in 284 of its 1024
+chunks, and a boot fetches 13 of them (larger chunks fetch fewer, but more
+bytes that nothing reads; `crates/rvpod-storage/src/manifest.rs` has the
+measurements).
+
+*Fetching is asynchronous, but virtio-blk's `Disk` is synchronous.* The
+machine never blocks. Before each read or write, the block device asks
+`Disk::ensure(offset, len, write)`. If any chunk the request touches is
+missing, the disk notes which and answers `Pending`, and the device leaves the
+request queued in the virtqueue (as virtio-console does for buffers it cannot
+use yet). After each slice the worker takes the list of missing chunks from
+Rust and fetches them, six at a time. Each goes back to Rust, which checks its
+length and **SHA-256 against the manifest before using or caching it**; a
+mismatch stops the machine with a message and caches nothing. Then Rust kicks
+the queue, the request is tried again, and the guest sees it complete only once
+every chunk it touches is present. A chunk already wanted or in flight is never
+requested twice. Requests wait in order, so a pending one holds back those
+behind it. A native `Disk` such as the CLI's file never answers `Pending`, so
+it is unaffected.
+
+*The cache.* Verified chunks are written to an OPFS file (chunk `i` at byte
+`i` × chunk size, a sparse file) with a bitmap of which are present, so a reload
+fetches nothing it already has. The cache is made durable (data, then bitmap)
+each time the fetches catch up.
+
+*The overlay.* Guest writes never touch the base. They go to a per-machine
+overlay file in 4 KiB blocks, the size of ext4's blocks and of a guest page, so
+the guest's own writes are almost always whole blocks and need no read of the
+base; the bitmap for a 256 MiB disk is 8 KiB. A write that covers only part
+of a block merges with the block as it is now. Reads take an overlay block if
+there is one, else the base.
+
+*Consistency.* A block is marked present only after its data is written, and the
+bitmap reaches storage only after the data has been flushed (the sync handle's
+`flush()`), on every virtio-blk `FLUSH` the guest sends. Bits only ever turn
+on, so a half-written bitmap is as good as either whole one, and no persisted
+bit can name a block whose data never reached storage. Everything the guest
+flushed (what `sync`, `fsync` and ext4's journal commits ask for) survives a
+reload or a crash. Writes it never flushed may be lost when the tab closes,
+exactly as a real disk's volatile write cache loses them. The page also asks
+the worker to flush when it is hidden, as a best effort that nothing depends on.
+The cache and the overlay are keyed to the manifest's hash (the SHA-256 of its
+bytes): given a different base image, they are discarded, the page says so, and
+the machine starts fresh.
+
+*Reset* stops the machine, deletes the overlay (not the cache: that holds the
+base image, not the guest's changes) and boots again from the clean image.
+
+*One tab at a time.* OPFS sync access handles are exclusive. A second tab finds
+the files locked, waits a few seconds in case a closing tab is still releasing
+them, and then reports "the disk of machine ... is open in another tab". The
+cache is shared by every machine, so this holds whichever machine a tab asks
+for.
+
+The tests boot from the initramfs (against two dev servers, one isolated and
+one not, and once more with `Atomics.waitAsync` removed) and from the root disk
+(a cold boot; a file that survives a reload; a warm boot with no chunk
+requests; Reset; a corrupted chunk; a second tab). They need the chunked disk
+(`scripts/chunk-rootfs.sh`). Each test gets a fresh browser context, so its
+OPFS is its own. Playwright's Chromium is installed with
+`npx playwright install chromium`:
 
 ```sh
 cd web

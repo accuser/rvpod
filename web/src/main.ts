@@ -1,5 +1,6 @@
 /**
- * The demo page: an xterm.js terminal on a booted initramfs.
+ * The demo page: an xterm.js terminal on Alpine, booted from its root disk
+ * (or, with `?boot=initramfs`, from the initramfs).
  *
  * It also exposes `window.rvpodDemo` (the terminal and the machine) and keeps
  * the status line in the DOM, so the Playwright tests can read both.
@@ -9,7 +10,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 
-import type { Stats } from "./protocol.ts";
+import type { DiskInfo, Stats } from "./protocol.ts";
 import { RvpodVm } from "./vm.ts";
 
 declare global {
@@ -44,7 +45,50 @@ function showStats(stats: Stats): void {
   if (busy !== undefined) document.body.dataset.mips = busy.toFixed(2);
 }
 
+/** The manifest `scripts/chunk-rootfs.sh` makes and the dev server serves. */
+const MANIFEST_URL = "/disk/manifest.json";
+const DISK_CMDLINE = "console=ttyS0 earlycon=sbi root=/dev/vda rw init=/sbin/rvpod-init";
+
+function showDisk(stats: Stats): void {
+  const disk = stats.disk;
+  if (!disk) return;
+  const mib = (bytes: number) => (bytes / (1 << 20)).toFixed(1);
+  element("disk").textContent =
+    `${disk.chunksFetched} fetched (${mib(disk.bytesFetched)} MiB), ` +
+    `${disk.chunksCached}/${disk.chunksTotal} cached`;
+  element("overlay").textContent = `${(disk.overlayBytes / 1024).toFixed(0)} KiB`;
+  // For the tests, which read the counters from the page.
+  const data = document.body.dataset;
+  data.chunksFetched = String(disk.chunksFetched);
+  data.chunksCached = String(disk.chunksCached);
+  data.bytesFetched = String(disk.bytesFetched);
+  data.overlayBytes = String(disk.overlayBytes);
+}
+
+function showNotice(text: string): void {
+  element("notice").textContent = text;
+}
+
+/** Says what opening the disk found, when it is not the ordinary case. */
+function describeDisk(info: DiskInfo | undefined): void {
+  if (!info) return;
+  if (info.cleared) showNotice("Started from the clean base image: the overlay was deleted.");
+  else if (info.overlayReset)
+    showNotice("This is a new disk image, so the earlier overlay was discarded.");
+  else showNotice("");
+  document.body.dataset.overlayReset = String(info.overlayReset);
+}
+
 const params = new URLSearchParams(location.search);
+// Boot from the root disk when the dev server has its manifest, unless asked
+// for the initramfs.
+const wantDisk = params.get("boot") !== "initramfs";
+const hasDisk = wantDisk && (await fetch(MANIFEST_URL, { method: "HEAD" }).catch(() => undefined))?.ok === true;
+const fromDisk = wantDisk && hasDisk;
+document.body.dataset.boot = fromDisk ? "disk" : "initramfs";
+if (wantDisk && !hasDisk) {
+  showNotice("No root disk to boot (run scripts/chunk-rootfs.sh): booting the initramfs instead.");
+}
 // `convertEol`: the early boot log (SBI earlycon) ends lines with a bare
 // "\n", which the guest's tty has not yet translated, so without it the
 // log staircases across the terminal.
@@ -58,8 +102,12 @@ addEventListener("resize", () => fit.fit());
 const vm = new RvpodVm(
   {
     kernel: "/assets/Image",
-    initrd: "/assets/initramfs.cpio",
-    ramMiB: Number(params.get("ram") ?? 512),
+    initrd: fromDisk ? undefined : "/assets/initramfs.cpio",
+    disk: fromDisk ? { manifestUrl: MANIFEST_URL, machine: params.get("machine") ?? "default" } : undefined,
+    cmdline: fromDisk ? DISK_CMDLINE : undefined,
+    // The spec's default for a machine on a disk; the initramfs is unpacked
+    // into RAM and needs more.
+    ramMiB: Number(params.get("ram") ?? (fromDisk ? 256 : 512)),
     workerUrl: "/dist/worker.js",
     wasmUrl: "/dist/rvpod_web_bg.wasm",
     withoutWaitAsync: params.get("waitasync") === "off",
@@ -67,11 +115,16 @@ const vm = new RvpodVm(
     transport: params.get("transport") === "messages" ? "messages" : "auto",
   },
   {
-    onStarted: (bootMs) => {
+    onStarted: (bootMs, disk) => {
       setState("running");
       element("boot").textContent = `kernel loaded in ${(bootMs / 1000).toFixed(2)} s`;
+      describeDisk(disk);
     },
-    onStats: showStats,
+    onStats: (stats) => {
+      showStats(stats);
+      showDisk(stats);
+    },
+    onReset: () => term.reset(),
     onExit: (reason, message) => {
       setState(reason === "error" ? "error" : "stopped");
       term.write(`\r\n\x1b[33mrvpod: ${reason}${message ? `: ${message}` : ""}\x1b[0m\r\n`);
@@ -80,6 +133,22 @@ const vm = new RvpodVm(
 );
 vm.attach(term);
 window.rvpodDemo = { term, vm };
+
+const resetButton = element("reset") as HTMLButtonElement;
+resetButton.hidden = !fromDisk;
+resetButton.addEventListener("click", () => {
+  setState("booting");
+  resetButton.disabled = true;
+  vm.reset()
+    .catch((error: unknown) => {
+      setState("error");
+      term.write(`\r\n\x1b[31mrvpod: ${String(error)}\x1b[0m\r\n`);
+    })
+    .finally(() => {
+      resetButton.disabled = false;
+      term.focus();
+    });
+});
 
 setState("booting");
 vm.start()

@@ -174,6 +174,18 @@ impl Machine {
         Ok(self.bus.virtio.len() - 1)
     }
 
+    /// Processes `queue` of the device in virtio `slot` as if the guest had
+    /// notified it. A host calls this when something a device was waiting
+    /// for has arrived, such as a disk's data (see
+    /// [`rvpod_devices::virtio::Ready`]); requests that were left queued are
+    /// then tried again.
+    ///
+    /// # Panics
+    /// If `slot` has no device; use a slot [`Machine::add_virtio`] returned.
+    pub fn kick_virtio(&mut self, slot: usize, queue: usize) {
+        self.bus.kick_virtio(slot, queue);
+    }
+
     /// Adds the guest agent's control channel: a virtio-console device in
     /// the next free slot. The guest sees it as a `hvc` terminal (the agent
     /// expects `/dev/hvc1`, after the SBI console's `hvc0`).

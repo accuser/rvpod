@@ -21,6 +21,10 @@
       <span>Console: <b id="transport">-</b></span>
       <span>Boot: <b id="boot">-</b></span>
       <span>Speed: <b id="mips">-</b></span>
+      <span>Disk chunks: <b id="disk">-</b></span>
+      <span>Overlay: <b id="overlay">-</b></span>
+      <button id="reset" type="button" title="Stop the machine, delete everything the guest has written to its disk, and boot again">Reset (deletes changes)</button>
+      <span id="notice" role="status"></span>
     </header>
     <div id="terminal"></div>
     <script type="module" src="/dist/main.js"></script>

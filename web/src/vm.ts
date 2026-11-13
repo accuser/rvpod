@@ -18,7 +18,14 @@
  * again. A guest that is quiet in the background is unaffected.
  */
 
-import type { ExitReason, FromWorker, Stats, ToWorker } from "./protocol.ts";
+import type {
+  DiskInfo,
+  ExitReason,
+  FromWorker,
+  StartMessage,
+  Stats,
+  ToWorker,
+} from "./protocol.ts";
 import { hasWaitAsync, INPUT_RING_BYTES, OUTPUT_RING_BYTES, Ring } from "./ring.ts";
 
 /**
@@ -47,6 +54,20 @@ export interface VmOptions {
   kernel: string | ArrayBuffer;
   /** The initramfs: a URL, or the bytes. */
   initrd?: string | ArrayBuffer;
+  /**
+   * The root disk: a chunked base image (made by `rvpod chunk-image`) whose
+   * chunks are fetched on first read, verified and cached in OPFS, with the
+   * guest's writes kept in an overlay there. Boot it with
+   * `root=/dev/vda` in `cmdline`.
+   */
+  disk?: {
+    /** The manifest's URL; the chunks are in `chunks/` beside it. */
+    manifestUrl: string;
+    /** Which machine's overlay to use. Defaults to `"default"`. */
+    machine?: string;
+    /** The disk's name, for its file names. Defaults to `"rootfs"`. */
+    name?: string;
+  };
   /** Kernel command line. */
   cmdline?: string;
   /** Guest RAM in MiB. The Alpine initramfs is unpacked into RAM, so it needs room. */
@@ -71,9 +92,11 @@ export interface VmOptions {
 
 export interface VmEvents {
   /** The machine has booted its kernel and is running. */
-  onStarted?: (bootMs: number) => void;
+  onStarted?: (bootMs: number, disk?: DiskInfo) => void;
   onStats?: (stats: Stats) => void;
   onExit?: (reason: ExitReason, message?: string) => void;
+  /** `reset()` has stopped the machine and is about to delete the overlay and start again. */
+  onReset?: () => void;
 }
 
 export const DEFAULT_CMDLINE = "console=ttyS0 earlycon=sbi";
@@ -103,6 +126,11 @@ export class RvpodVm {
   private cancelled = false;
   /** Concurrent `stop()` calls share this. */
   private stopping?: Promise<void>;
+  /** The next start deletes the machine's overlay first. */
+  private resetNext = false;
+  private readonly onHide = () => {
+    if (document.visibilityState === "hidden") this.post({ type: "flush" });
+  };
   /** The transport in use, once started. */
   transport?: Transport;
 
@@ -153,9 +181,10 @@ export class RvpodVm {
 
     if (options.withoutWaitAsync) Reflect.deleteProperty(Atomics, "waitAsync");
 
-    const [kernel, initrd] = await Promise.all([
+    const [kernel, initrd, manifest] = await Promise.all([
       bytesOf(options.kernel),
       options.initrd === undefined ? undefined : bytesOf(options.initrd),
+      options.disk === undefined ? undefined : bytesOf(options.disk.manifestUrl),
     ]);
 
     if (this.cancelled) {
@@ -182,11 +211,28 @@ export class RvpodVm {
 
     const transfer: Transferable[] = [kernel];
     if (initrd) transfer.push(initrd);
+    let disk: StartMessage["disk"];
+    if (options.disk && manifest) {
+      transfer.push(manifest);
+      disk = {
+        manifest,
+        chunkBaseUrl: new URL("chunks/", new URL(options.disk.manifestUrl, location.href)).href,
+        machine: options.disk.machine ?? "default",
+        name: options.disk.name ?? "rootfs",
+        reset: this.resetNext,
+      };
+    }
+    this.resetNext = false;
+    // The tab may be closed once it is hidden: ask the worker to make the
+    // disk durable. Best effort; the guest's own flushes are what count.
+    document.addEventListener("visibilitychange", this.onHide);
+    addEventListener("pagehide", this.onHide);
     this.post(
       {
         type: "start",
         kernel,
         initrd,
+        disk,
         cmdline: options.cmdline ?? DEFAULT_CMDLINE,
         ramMiB: options.ramMiB ?? 512,
         wasmUrl: String(options.wasmUrl ?? new URL("rvpod_web_bg.wasm", import.meta.url)),
@@ -196,6 +242,18 @@ export class RvpodVm {
       },
       transfer,
     );
+  }
+
+  /**
+   * Stops the machine, deletes its overlay (what the guest has written to
+   * its disk) and starts it again from the clean base image. The chunk cache
+   * is kept: it holds the base image, not the guest's changes.
+   */
+  async reset(): Promise<void> {
+    await this.stop();
+    this.events.onReset?.();
+    this.resetNext = true;
+    await this.start();
   }
 
   /** Asks the machine to stop and resolves when the worker has exited. */
@@ -271,7 +329,7 @@ export class RvpodVm {
   private handle(message: FromWorker): void {
     switch (message.type) {
       case "started":
-        this.events.onStarted?.(message.bootMs);
+        this.events.onStarted?.(message.bootMs, message.disk);
         break;
       case "stats":
         this.events.onStats?.(message.stats);
@@ -303,6 +361,8 @@ export class RvpodVm {
   }
 
   private teardown(): void {
+    document.removeEventListener("visibilitychange", this.onHide);
+    removeEventListener("pagehide", this.onHide);
     this.worker?.terminate();
     this.worker = undefined;
     this.starting = false;
