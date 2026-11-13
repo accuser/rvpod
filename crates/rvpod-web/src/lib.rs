@@ -374,6 +374,7 @@ impl Vm {
         &mut self,
         snapshot: &[u8],
         how: RamCheck,
+        scan_ram: bool,
         on_phase: &mut dyn FnMut(Phase),
     ) -> Result<(), RestoreFailure> {
         self.attach_devices()
@@ -413,7 +414,7 @@ impl Vm {
                     ram: how,
                     // Nothing has run or booted here, so RAM is as `Machine::new`
                     // made it.
-                    ram_is_zero: clean,
+                    ram_is_zero: clean && !scan_ram,
                 },
                 on_phase,
             )
@@ -769,7 +770,7 @@ mod tests {
 
     fn restore(vm: &mut Vm, bytes: &[u8]) -> Result<Vec<Phase>, RestoreFailure> {
         let mut phases = Vec::new();
-        vm.restore(bytes, RamCheck::TwoPass, &mut |p| phases.push(p))?;
+        vm.restore(bytes, RamCheck::TwoPass, false, &mut |p| phases.push(p))?;
         Ok(phases)
     }
 

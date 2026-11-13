@@ -258,7 +258,8 @@ impl WebVm {
     /// Restores a snapshot instead of booting (see [`Vm::restore`]). `check`
     /// is how RAM is proved first: 0 decode every frame twice, 1 keep what the
     /// first pass decoded up to `retain_mib` MiB, 2 do not decode first (the
-    /// caller has verified the file's hash). Returns the time each step
+    /// caller has verified the file's hash); `scan_ram` clears RAM page by
+    /// page although it is fresh (6a's behaviour, for the benchmark). Returns the time each step
     /// finished, in milliseconds since the call began: `[layout checked, RAM
     /// checked, overlay imported, state applied, RAM written]`.
     ///
@@ -272,6 +273,7 @@ impl WebVm {
         snapshot: &[u8],
         check: u8,
         retain_mib: u32,
+        scan_ram: bool,
     ) -> Result<Vec<f64>, String> {
         let how = match check {
             0 => RamCheck::TwoPass,
@@ -281,7 +283,7 @@ impl WebVm {
         let begun = now();
         let mut marks = Vec::with_capacity(5);
         self.vm
-            .restore(snapshot, how, &mut |_: Phase| {
+            .restore(snapshot, how, scan_ram, &mut |_: Phase| {
                 // Each phase ends a step, and they come in the order the
                 // doc comment lists.
                 marks.push(now() - begun);

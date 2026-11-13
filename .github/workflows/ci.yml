@@ -126,6 +126,10 @@ jobs:
         env:
           RVPOD_REQUIRE_LINUX: 1
         run: cargo test --release -p rvpod-cli --test snapshot -- --nocapture --test-threads 1
+      - name: Snapshots, the browser's machine restores the builder's (no browser)
+        env:
+          RVPOD_REQUIRE_LINUX: 1
+        run: cargo test --release -p rvpod-cli --test browser_machine -- --nocapture --test-threads 1
 
   # The wasm module, the web bundle and the chunked root disk, built once for
   # the engine jobs below (rather than three times, once in each).
@@ -175,6 +179,12 @@ jobs:
       - name: Build the wasm module
         run: bash scripts/build-web.sh
 
+      # The browser restores this instead of booting. It is built by the
+      # native emulator over the chunked disk just made, with the layout the
+      # browser attaches, and its descriptor names the wasm's identity.
+      - name: Build the browser snapshot
+        run: bash scripts/build-snapshot.sh
+
       - uses: actions/setup-node@v5
         with:
           node-version: 22
@@ -196,6 +206,7 @@ jobs:
             web/pkg/
             web/dist/
             target/web/rootfs/
+            target/web/snapshot/
           if-no-files-found: error
           retention-days: 3
 

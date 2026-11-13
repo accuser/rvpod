@@ -182,7 +182,7 @@ fn a_snapshot_from_the_builder_restores_in_the_browsers_machine() {
 
     // Every way of checking RAM restores, in the order the page reports.
     let mut phases = Vec::new();
-    vm.restore(&built.bytes, RamCheck::Retain(32 << 20), &mut |p| {
+    vm.restore(&built.bytes, RamCheck::Retain(32 << 20), false, &mut |p| {
         phases.push(p);
     })
     .expect("the browser's machine restores the builder's snapshot");

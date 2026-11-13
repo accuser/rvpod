@@ -463,7 +463,7 @@ function startFetcher(vm: WebVm, message: StartMessage): void {
 }
 
 /** The default way to check RAM, chosen by measurement (see the README). */
-const DEFAULT_RAM_CHECK: RamCheck = "retain";
+const DEFAULT_RAM_CHECK: RamCheck = "skip";
 const DEFAULT_RETAIN_MIB = 32;
 /** How long the guest has to answer a reseed, in wall time. */
 const RESEED_TIMEOUT_MS = 20_000;
@@ -536,7 +536,7 @@ async function restoreSnapshot(
   const callBegun = performance.now();
   let marks: number[];
   try {
-    marks = Array.from(vm.restore(bytes, ramCheckCode(check), spec.retainMiB ?? DEFAULT_RETAIN_MIB));
+    marks = Array.from(vm.restore(bytes, ramCheckCode(check), spec.retainMiB ?? DEFAULT_RETAIN_MIB, check === "two-pass"));
   } catch (error) {
     const [kind, ...rest] = String(error instanceof Error ? error.message : error).split("|");
     // Whatever the reason, the restore had begun: the machine and the

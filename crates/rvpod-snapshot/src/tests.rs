@@ -317,7 +317,7 @@ fn every_ram_check_restores_the_same_machine_and_reports_its_phases() {
 /// the other checks (the layout, the section's shape) still come first.
 #[test]
 fn a_skipped_check_finds_a_bad_frame_late_but_still_finds_it() {
-    let (a, disk_a) = machine(ID);
+    let (a, _disk_a) = machine(ID);
     let state = a.save_state().unwrap();
     let mut damaged = ram::encode(a.ram(), &PureRust);
     let n = damaged.len();
