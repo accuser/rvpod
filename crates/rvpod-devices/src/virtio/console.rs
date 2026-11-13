@@ -94,11 +94,17 @@ impl VirtioDevice for Console {
         }
     }
 
-    /// A reset starts a new session: nothing queued for the old one, in
-    /// either direction, carries over.
+    /// A reset starts a new session, so what the host had queued for the old
+    /// one is dropped: a command meant for a guest that has gone is not
+    /// for its successor. What the guest had already sent is *kept*. It is
+    /// the guest's, complete and delivered, and the host has not read it yet;
+    /// the kernel resets its virtio devices as it powers off, so dropping it
+    /// lost the agent's `ShuttingDown` reply whenever the host did not happen
+    /// to read between the reply and the power-off (traced: 13 bytes dropped).
+    /// A host that reboots the guest should expect the old session's frames
+    /// ahead of the new one's `Ready`.
     fn reset(&mut self) {
         self.input.clear();
-        self.output.clear();
     }
 
     fn save_state(&self, w: &mut Writer) {
@@ -245,13 +251,18 @@ mod tests {
     }
 
     #[test]
-    fn input_is_bounded_and_a_reset_clears_both_directions() {
+    fn input_is_bounded_and_a_reset_clears_what_was_queued_for_the_guest_only() {
         let mut c = Console::default();
         assert_eq!(c.push_input(&vec![1; BUFFER_LIMIT + 10]), BUFFER_LIMIT);
         assert_eq!(c.push_input(b"more"), 0);
         c.output.extend_from_slice(b"old");
         c.reset();
-        assert!(c.input.is_empty() && c.output.is_empty());
+        assert!(c.input.is_empty());
+        assert_eq!(
+            c.take_output(),
+            b"old",
+            "the guest's last words survive its reset"
+        );
         assert_eq!(c.push_input(b"new"), 3);
     }
 }

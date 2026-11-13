@@ -381,6 +381,11 @@ pub fn wait_for_agent(
         match board.pump()? {
             Outcome::StepLimit | Outcome::Idle => {}
             other => {
+                // What the guest said last may be waiting in the channel (a
+                // guest that answers and powers off in one slice).
+                if let Some(response) = agent.poll(&mut board.machine) {
+                    return Ok(response);
+                }
                 return Err(format!(
                     "the guest stopped ({other:?}) while waiting for {waiting_for}"
                 ));
