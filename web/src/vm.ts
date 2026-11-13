@@ -113,6 +113,10 @@ export interface VmOptions {
   crashForTesting?: boolean;
   /** For tests: stop straight after a restore has imported the overlay (see `StartMessage`). */
   stopAfterRestoreForTesting?: boolean;
+  /** For tests: trap in the wasm after the restore call. */
+  trapDuringRestoreForTesting?: boolean;
+  /** For tests: let the guest write to its disk while it is reseeded, then fail the reseed. */
+  failReseedForTesting?: boolean;
 }
 
 export interface VmEvents {
@@ -158,6 +162,12 @@ export class RvpodVm {
   private stopping?: Promise<void>;
   /** The next start deletes the machine's overlay first. */
   private resetNext = false;
+  /** The worker has begun restoring and has not yet started the guest. */
+  private restoring = false;
+  /** The machine has started. */
+  private started = false;
+  /** A worker that died while restoring has been replaced once already. */
+  private retriedCold?: string;
   private readonly onHide = () => {
     if (document.visibilityState === "hidden") this.post({ type: "flush" });
   };
@@ -184,6 +194,9 @@ export class RvpodVm {
     if (this.starting || this.worker) throw new Error("the machine is already started");
     this.starting = true;
     this.cancelled = false;
+    this.restoring = false;
+    this.started = false;
+    this.retriedCold = undefined;
     try {
       await this.launch();
     } catch (error) {
@@ -231,6 +244,7 @@ export class RvpodVm {
     this.worker = worker;
     worker.onmessage = (event: MessageEvent<FromWorker>) => this.handle(event.data);
     worker.onerror = (event) => {
+      if (this.retryWithoutSnapshot(`the worker failed: ${event.message}`)) return;
       this.finish("error", `the worker failed: ${event.message}`);
     };
 
@@ -275,6 +289,7 @@ export class RvpodVm {
                 descriptorUrl: absolute(options.snapshot.descriptorUrl),
                 check: options.snapshot.check,
                 retainMiB: options.snapshot.retainMiB,
+                failedBefore: this.retriedCold,
               }
             : undefined,
         cmdline: options.cmdline ?? DEFAULT_CMDLINE,
@@ -283,7 +298,11 @@ export class RvpodVm {
         rings,
         withoutWaitAsync: options.withoutWaitAsync,
         crashForTesting: options.crashForTesting,
-        stopAfterRestoreForTesting: options.stopAfterRestoreForTesting,
+        // The test hooks are for the first worker; its replacement is the
+        // real thing.
+        stopAfterRestoreForTesting: this.retriedCold ? undefined : options.stopAfterRestoreForTesting,
+        trapDuringRestoreForTesting: this.retriedCold ? undefined : options.trapDuringRestoreForTesting,
+        failReseedForTesting: this.retriedCold ? undefined : options.failReseedForTesting,
       },
       transfer,
     );
@@ -401,7 +420,12 @@ export class RvpodVm {
 
   private handle(message: FromWorker): void {
     switch (message.type) {
+      case "stage":
+        this.restoring = true;
+        break;
       case "started":
+        this.started = true;
+        this.restoring = false;
         this.events.onStarted?.(message.bootMs, message.disk, message.boot);
         break;
       case "agent":
@@ -418,10 +442,30 @@ export class RvpodVm {
         break;
       }
       case "exit":
+        if (message.restoreTrap && this.retryWithoutSnapshot(message.message ?? "the worker stopped")) break;
         if (message.stats) this.events.onStats?.(message.stats);
         this.finish(message.reason, message.message);
         break;
     }
+  }
+
+  /**
+   * A worker that dies while restoring (a trap in the wasm, say) is not a
+   * failed start: the snapshot is the optimisation, and the machine can still
+   * cold boot. Starts one fresh worker that does not try the snapshot and says
+   * why. Returns whether it did; only once, so a second failure is reported.
+   */
+  private retryWithoutSnapshot(why: string): boolean {
+    if (!this.restoring || this.started || this.retriedCold || this.stopping) return false;
+    this.retriedCold = `the machine failed while restoring the snapshot (${why})`;
+    this.teardown();
+    this.starting = true;
+    this.restoring = false;
+    void this.launch().catch((error: unknown) => {
+      this.starting = false;
+      this.finish("error", `could not start: ${String(error)}`);
+    });
+    return true;
   }
 
   private finish(reason: ExitReason, message?: string): void {

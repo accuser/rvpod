@@ -7,9 +7,24 @@
 export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 export HOME=/root
 export PS1='rvpod# '
+# busybox's shell appends every command line to ~/.ash_history as it is
+# entered. That is a disk write per command, which makes an overlay "used"
+# the moment the user types anything, and a used overlay is never restored
+# over (see the README, "The overlay policy"). History is a convenience a
+# disposable guest can do without.
+export HISTFILE=/dev/null
 
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
+
+# Reading a file must not write to the disk. With atime the first exec of
+# a binary dirties its inode, so an idle session's overlay stops being
+# pristine within seconds, and the page then cold boots instead of restoring a
+# snapshot (the page keeps any overlay the guest has written to). The
+# kernel's `rootflags` cannot carry it (ext4 rejects the option there), so
+# remount, which needs /proc (busybox reads the mount table from it). The
+# initramfs root is a tmpfs and takes it harmlessly.
+mount -o remount,noatime / 2> /dev/null || true
 # The kernel mounts devtmpfs itself when the root is a disk.
 mountpoint -q /dev || mount -t devtmpfs devtmpfs /dev
 mountpoint -q /tmp || mount -t tmpfs -o mode=1777 tmpfs /tmp

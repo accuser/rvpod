@@ -40,6 +40,8 @@ const RAM_SIZE: usize = 512 << 20;
 /// Enough for the kernel to boot, or Python to start, with headroom.
 const STEP_BUDGET: u64 = 2_000_000_000;
 const SLICE: u64 = 1_000_000;
+/// How long the host runs the guest between looks at the agent's channel.
+const AGENT_SLICE: u64 = 20_000;
 /// Wall-clock limit for each wait. Generous for a debug build on a slow
 /// runner; a release build needs a few seconds for the whole test.
 const WAIT_LIMIT: Duration = Duration::from_mins(5);
@@ -107,7 +109,15 @@ impl Agent {
                 machine.hart.instret - start < STEP_BUDGET && Instant::now() < deadline,
                 "nothing from the agent while waiting for {waiting_for}"
             );
-            match machine.run(SLICE, |_| {}) {
+            // Short slices: a machine that has been told to shut down powers
+            // off inside the slice that carries out the request, and the
+            // host then never sees the agent's reply (found by shortening the
+            // slices, not by tracing the reset). So the reply is only seen
+            // if a slice ends between the two. Once the
+            // guest's `sync` took long enough for that to happen by itself;
+            // a guest with nothing dirty (root mounted `noatime`, no shell
+            // history) syncs at once.
+            match machine.run(AGENT_SLICE, |_| {}) {
                 Outcome::StepLimit | Outcome::Idle => {}
                 other => panic!("guest stopped with {other:?} while waiting for the agent"),
             }

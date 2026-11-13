@@ -47,6 +47,7 @@ async function started(page: Page) {
       memoryAfter: Number(d.wasmMemoryAfter),
       report: JSON.parse(d.timings ?? "null") as {
         totalMs: number;
+        discardedBytes?: number;
         restore?: Record<string, number | string>;
       } | null,
       note: document.getElementById("start")?.textContent ?? "",
@@ -115,11 +116,17 @@ test("restores from the snapshot: a prompt with nothing typed, a reseeded guest,
 
   // Recorded, not gated by the 2 s target (which 6c measures against the
   // published assets): only a generous bound, so a hang fails.
-  expect(s.promptMs).toBeDefined();
-  expect(s.promptMs ?? Infinity).toBeLessThan(10_000);
+  // The page records the time when it first sees the prompt in the output.
+  // `started` read the attributes the moment the machine was running, which
+  // is before the guest has answered the newline (and later still when the
+  // output comes by postMessage), so the figure is read once the prompt is
+  // there, not assumed to be.
+  await expect(page.locator("body")).toHaveAttribute("data-prompt-ms", /^\d+$/, { timeout: 30_000 });
+  const promptMs = Number(await page.locator("body").getAttribute("data-prompt-ms"));
+  expect(promptMs).toBeLessThan(10_000);
   const r = s.report?.restore ?? {};
   console.log(
-    `[restore ${info.project.name}] prompt ${s.promptMs} ms after navigation; worker ${s.report?.totalMs.toFixed(0)} ms: ` +
+    `[restore ${info.project.name}] prompt ${promptMs} ms after navigation; worker ${s.report?.totalMs.toFixed(0)} ms: ` +
       `descriptor ${Number(r.descriptorMs).toFixed(0)}, fetch ${Number(r.fetchMs).toFixed(0)}, verify ${Number(r.verifyMs).toFixed(0)}, ` +
       `layout ${Number(r.layoutMs).toFixed(0)}, check ${Number(r.checkMs).toFixed(0)}, overlay ${Number(r.overlayMs).toFixed(0)}, ` +
       `state ${Number(r.stateMs).toFixed(0)}, write ${Number(r.writeMs).toFixed(0)}, restore ${Number(r.restoreMs).toFixed(0)}, ` +
@@ -343,4 +350,111 @@ test("a page that dies after importing the snapshot leaves an overlay that resto
   // overlay is the same blocks again, but the page says it started clean).
   await expect(page.locator("#notice")).toHaveText("");
   expect(seen.errors).toEqual([]);
+});
+
+test("a leftover 'used' record on an empty overlay does not hide the restored guest's writes", async ({ page }) => {
+  // The record says U and the overlay has no blocks: what a new root disk
+  // (the overlay emptied as a new image) or a crash between the record and
+  // the first block leaves behind. A cached "already marked" flag would let
+  // the restored guest write unrecorded, and the next load would restore over
+  // its changes.
+  const seen = watch(page);
+  await page.goto("/no-such-page");
+  await page.evaluate(async () => {
+    let dir = await navigator.storage.getDirectory();
+    for (const name of ["rvpod", "machines", "default"]) dir = await dir.getDirectoryHandle(name, { create: true });
+    const file = await dir.getFileHandle("rootfs.overlay.state", { create: true });
+    const out = await file.createWritable();
+    await out.write(new Uint8Array([0x55]));
+    await out.close();
+  });
+  await page.goto("/");
+  const first = await started(page);
+  expect(first.start).toBe("restored");
+  expect(first.overlayState).toBe("empty");
+  await waitForPrompt(page, 30_000);
+  await page.locator("#terminal").click();
+  await run(page, "echo mine > /root/mine.txt; sync; echo synced-$((6*7))", "synced-42");
+
+  await page.reload();
+  const second = await started(page);
+  expect(second.start).toBe("cold");
+  expect(second.reason).toBe("overlay-in-use");
+  await waitForPrompt(page);
+  await page.locator("#terminal").click();
+  expect(await run(page, "cat /root/mine.txt; echo m-$((6*7))", "m-42")).toContain("mine");
+  expect(seen.errors).toEqual([]);
+});
+
+test("a failed reseed after the guest has written leaves nothing behind: cold boot, over an emptied overlay", async ({ page }) => {
+  const seen = watch(page);
+  await page.goto("/?reseedfail=1");
+  const s = await started(page);
+  expect(s.start).toBe("cold");
+  expect(s.reason).toBe("reseed-failed");
+  expect(s.note).toContain("could not be reseeded");
+  // The guest's writes before the reseed were the host's: they were in the
+  // overlay, which was emptied before the cold boot.
+  expect(s.report?.discardedBytes ?? 0).toBeGreaterThan(0);
+  await waitForPrompt(page);
+  await page.locator("#terminal").click();
+  // The file the failed guest wrote is not on the disk the cold boot got.
+  const lines = await run(page, "ls /host-phase; echo h-$((6*7))", "h-42");
+  expect(lines.some((l) => l.includes("No such file"))).toBe(true);
+  expect(seen.errors).toEqual([]);
+});
+
+test("a trap in the wasm during the restore starts a fresh worker that cold boots and says why", async ({ page }) => {
+  const seen = watch(page);
+  await page.goto("/?traprestore=1");
+  const s = await started(page);
+  expect(s.start).toBe("cold");
+  expect(s.reason).toBe("restore-failed");
+  expect(s.note).toContain("failed while restoring");
+  // The restore had imported the overlay: the cold boot emptied it.
+  expect(s.report?.discardedBytes ?? 0).toBeGreaterThan(0);
+  await waitForPrompt(page);
+  await page.locator("#terminal").click();
+  expect(await run(page, "uname -m; echo t-$((6*7))", "t-42")).toContain("riscv64");
+  expect(seen.errors).toEqual([]);
+});
+
+test("a deployed origin ignores the address's assets and test hooks", async ({ page }, info) => {
+  // `*.localhost` resolves to this machine in the engines, but is not one of
+  // the names the page takes for a development host, so this is a deployment.
+  const base = new URL(String(info.project.use.baseURL));
+  const url = `http://rvpod.localhost:${base.port}/?base=http://attacker.invalid/x/&kernel=http://attacker.invalid/Image&crash=1&ram=64&reseedfail=1&machine=elsewhere&snapshot=off`;
+  const seen = watch(page);
+  await page.goto(url).catch(() => undefined);
+  test.skip(!page.url().startsWith("http://rvpod.localhost"), "this engine does not resolve *.localhost");
+  await expect(page.locator("body")).toHaveAttribute("data-params", "deployed");
+  const ignored = await page.locator("body").getAttribute("data-params-ignored");
+  for (const name of ["base", "kernel", "crash", "ram", "reseedfail", "machine"]) expect(ignored).toContain(name);
+  expect(ignored).not.toContain("snapshot");
+  // ?snapshot=off is the one that is read: the machine cold boots, from the
+  // page's own assets, at the default RAM, and no hook crashed it.
+  const s = await started(page);
+  expect(s.start).toBe("cold");
+  expect(s.reason).toBe("disabled");
+  await waitForPrompt(page);
+  expect(seen.requests.filter((u) => u.includes("attacker.invalid") && !u.startsWith("http://rvpod.localhost"))).toEqual([]);
+  expect(seen.errors).toEqual([]);
+});
+
+test("an idle session stays pristine: after 30 s unattended a reload still restores", async ({ page }, info) => {
+  test.setTimeout(180_000);
+  await page.goto("/");
+  expect((await started(page)).start).toBe("restored");
+  await waitForPrompt(page, 30_000);
+  await page.locator("#terminal").click();
+  // Only reading: the guest's root is mounted noatime, so running `ls` and
+  // `cat` is not a write.
+  const mounts = await run(page, "grep ' / ' /proc/mounts | grep -c noatime; echo a-$((6*7))", "a-42");
+  expect(mounts).toContain("1");
+  await page.waitForTimeout(30_000);
+  await page.reload();
+  const again = await started(page);
+  console.log(`[idle ${info.project.name}] reload after 30 s idle: ${again.start} (${again.reason || "ok"}), overlay ${again.overlayState}`);
+  expect(again.start).toBe("restored");
+  expect(again.overlayState).toBe("imported");
 });

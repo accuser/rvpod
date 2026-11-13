@@ -430,7 +430,9 @@ the directories.
 The page boots Alpine from the root disk, with 256 MiB of RAM, when the
 manifest is there. `?boot=initramfs` boots the initramfs instead (512 MiB,
 unpacked into RAM), as does a missing manifest. `?ram=N` sets the RAM in MiB,
-`?machine=NAME` picks another machine's overlay. A cold boot to a prompt takes
+`?machine=NAME` picks another machine's overlay. (These parameters, like the
+other developer knobs, are read only on a development page: see "What the address
+may say".) A cold boot to a prompt takes
 about 4 to 5 s in each engine and fetches 13 chunks, 3.4 MB; the page's header
 shows the speed in MIPS (see "Speed" below), the chunks fetched and cached, and
 the size of the overlay.
@@ -463,11 +465,23 @@ which the browser attaches on cold boots too), waits for the shell's prompt,
 runs `sync`, and writes `target/web/snapshot/snapshot.bin` plus
 `snapshot.json`, a descriptor (`rvpod snapshot --json`) with the emulator's
 identity, the disk's manifest id, the RAM size, and the file's size and SHA-256.
-The dev server serves them under `/snapshot/`. `?snapshot=off` skips them;
-the base URL (`?base=https://host/path/` or `<meta name="rvpod-base">`, which a
-deploy sets) takes every boot asset, including `snapshot/snapshot.json` and the
-file beside it, from elsewhere, so a CDN can host them (`?snapshot=URL` names a
-descriptor on its own). A native test
+The dev server serves them under `/snapshot/`. `?snapshot=off` skips them.
+The base URL, `<meta name="rvpod-base" content="https://host/path/">` (set by
+the deploy), takes every boot asset, including `snapshot/snapshot.json` and the
+file beside it, from elsewhere, so a CDN can host them.
+
+**What the address may say.** A link is written by someone else, so a deployed
+page is configured only by its own `<meta>` tags (`web/src/params.ts`). The only
+public URL parameter is `?snapshot=off` (it turns an optimisation off for the
+visitor who follows the link, names no asset and changes nothing they have
+kept). Every other parameter (`base`, `kernel`, `disk`, `snapshot=URL`, `boot`,
+`ram`, `machine`, `snapshotcheck`, `transport`, `waitasync`, and the test hooks
+`crash`, `stopafterrestore`, `traprestore`, `reseedfail`, `fetchtimeout`) is read
+only when the page is served from `localhost`, `127.0.0.1` or `[::1]`, or its
+own `<meta name="rvpod-dev" content="1">` says it is a development page; and even
+then an asset URL must be on the page's own origin or one listed in
+`<meta name="rvpod-base-allow" content="https://a.example https://b.example">`.
+Parameters that are ignored are logged, and listed in `data-params-ignored`. A native test
 (`cargo test --release -p rvpod-cli --test browser_machine`) checks that the
 browser's machine has the builder's layout, and that a builder snapshot restores
 in it.
@@ -500,19 +514,48 @@ machine, and cold boots, with a note. There is no half-restored machine.
 
 **The overlay policy.** A snapshot holds the disk changes the guest had made by
 then, so restoring it replaces the disk's. The page therefore restores only over
-a *pristine* overlay: one just created, reset or emptied. A one-byte marker in
+a *pristine* overlay: one just created, reset or empty. A one-byte marker in
 OPFS says `P` (pristine, written durably before the snapshot's delta is
 imported) or `U` (used, written durably before the guest's first write
 reaches the disk). An empty overlay is always pristine; a non-empty overlay with
 no marker, from before this existed, counts as used. A used overlay always cold
 boots, keeping the user's changes, with the note "the disk holds changes from an
 earlier session"; Reset deletes the overlay and the next load restores again.
-If the page dies between the import and the first run, the overlay holds the
-delta marked `P`: the next load either restores the same snapshot again, or, if
-it cannot, empties the imported overlay before cold booting, so it is never
-mistaken for the user's work. In practice this means that once the guest has
-written to the disk in a session, later loads cold boot (about 4 s) until Reset.
-The snapshot is for the first visit and for starting clean.
+Details that matter:
+
+- Nothing about the marker is cached. Every guest write looks at the record as
+  it is now (a cached "already marked" flag went stale when a restore wrote `P`
+  over a leftover `U`, and the restored guest's writes then went unrecorded and
+  were wiped by the next load). A leftover `U` on an overlay with no blocks (a
+  new root disk emptied it, or the page died between the record and the first
+  block) is cleared when the disk is attached.
+- The *host phase*: between the restore and the answer to the reseed the guest
+  is not yet the user's, and what it writes (a journal commit) is the host's.
+  Writes then leave the record at `P`; the first write after `Reseeded` records
+  `U`. A reseed that fails after the guest wrote therefore leaves an overlay the
+  cold boot may empty (the page says how many bytes it threw away), and the next
+  load can restore.
+- If the page dies between the import and the first run, the overlay holds the
+  delta marked `P`: the next load either restores the same snapshot again, or,
+  if it cannot, empties the imported overlay before cold booting, so it is never
+  mistaken for the user's work.
+- If the worker traps in the wasm while restoring (a bug, or a forged snapshot),
+  that wasm instance is never used again: the page starts a fresh worker with the
+  snapshot disabled and says why.
+
+**Return visits.** Once the guest has written to the disk in a session, later
+loads cold boot (about 4 s) until Reset: the snapshot serves the first visit and
+a clean start. To make an *idle* session stay pristine the guest does not write
+on its own account: `guest/init` remounts the root `noatime` (the first exec of
+a binary otherwise dirties its inode) and sets `HISTFILE=/dev/null` (busybox's
+shell appends every command line to `~/.ash_history`, a disk write per command,
+so merely typing made the overlay used). Nothing else runs in the guest (no
+syslog, no cron), and the agent writes nothing. A load, 30 s idle, typing `ls`
+and `echo`, and a reload still takes the snapshot path (the Playwright test
+"an idle session stays pristine"). Anything the user saves is a write, and
+makes the overlay theirs. The proper fix for return visits is *per-user
+snapshots* (a snapshot taken from the user's own session, restored with their
+own overlay): a later phase, and a known gap below.
 
 **Measurements** (`web/bench/restore.spec.ts`; Playwright's engines on Linux;
 median of 7 warm loads, the snapshot already cached in OPFS; ms):
@@ -549,6 +592,20 @@ a fresh machine's RAM is known to be zero, so writing a snapshot skips scanning
 256 MiB of zero pages (that scan alone was 216 ms of the write phase). Memory
 is asserted, not assumed: the Playwright test checks that `WebAssembly.Memory`
 grows by far less than the 256 MiB of RAM.
+
+**Known gaps.**
+
+- *Per-user snapshots* are the proper fix for return visits. Today the one
+  published snapshot is only restored over a pristine overlay, so a user who has
+  saved anything cold boots (about 4 s) on every later visit until Reset.
+  Snapshotting the user's own session, with their overlay, would restore it
+  whole. It needs somewhere to put it (the browser's OPFS is the obvious
+  place) and a way to take it safely; it is not part of 6b.
+- The reseed covers what the guest draws from the kernel afterwards; processes
+  that derived randomness before the snapshot keep it. The snapshot guest runs
+  almost nothing.
+- There is no RTC, so the guest's calendar date is that of snapshot time.
+- The guest keeps no shell history (`HISTFILE=/dev/null`; see "Return visits").
 
 #### The root disk
 

@@ -261,16 +261,19 @@ impl Vm {
             );
         }
         let marker = Shared::new(Marker::open(marker).map_err(|e| e.to_string())?);
-        let used = marker.lock().byte() == Some(overlay_state::USED);
         let shared = Shared::new(disk);
+        // A leftover `U` on an overlay with no blocks (it was emptied for a
+        // new root disk or a damaged map, or the page died between the record
+        // and the block) protects nothing. Clearing it keeps the record
+        // describing the overlay it sits beside.
+        let blocks = shared.lock().stats().overlay_bytes / rvpod_storage::BLOCK;
+        if blocks == 0 && marker.lock().byte() == Some(overlay_state::USED) {
+            marker.lock().clear().map_err(|e| e.to_string())?;
+        }
         let slot = self
             .machine
             .add_virtio(Box::new(Block::new(
-                Box::new(MarkUsed {
-                    disk: shared.clone(),
-                    marker: marker.clone(),
-                    marked: used,
-                }),
+                Box::new(MarkUsed::new(shared.clone(), marker.clone())),
                 false,
                 ROOT_DISK_ID,
             )))
@@ -399,6 +402,8 @@ impl Vm {
             .lock()
             .set(PRISTINE)
             .map_err(|e| RestoreFailure::new(RestoreKind::Storage, e.to_string()))?;
+        // Until the reseed is answered the guest's writes are the host's.
+        marker.lock().begin_host_phase();
         let mut handle = disk.clone();
         let mut slots = [DiskSlot {
             slot: *slot,
@@ -463,7 +468,12 @@ impl Vm {
             Ok(Response::Pong { .. }) => AgentEvent::Pong,
             Ok(Response::Reseeded {
                 credited, reseeded, ..
-            }) => AgentEvent::Reseeded { credited, reseeded },
+            }) => {
+                if let Some(marker) = &self.marker {
+                    marker.lock().end_host_phase();
+                }
+                AgentEvent::Reseeded { credited, reseeded }
+            }
             Ok(Response::Error { message, .. }) => AgentEvent::Failed(message),
             Ok(_) | Err(_) => AgentEvent::Other,
         }
@@ -676,10 +686,15 @@ mod tests {
 
     /// A disk over in-memory files: 8 chunks of 16 KiB, two of them data.
     fn test_disk() -> ChunkedDisk {
+        test_disk_of(2)
+    }
+
+    /// The same, with `fill` in its last data chunk: another image.
+    fn test_disk_of(fill: u8) -> ChunkedDisk {
         use rvpod_storage::{DiskFiles, MemoryStore, chunk_image};
         let mut image = vec![0u8; 8 * 16 * 1024];
         image[..16 * 1024].fill(1);
-        image[3 * 16 * 1024..4 * 16 * 1024].fill(2);
+        image[3 * 16 * 1024..4 * 16 * 1024].fill(fill);
         let made = chunk_image(&image[..], image.len() as u64, 16, |_, _| Ok(())).unwrap();
         let files = DiskFiles {
             cache_data: Box::new(MemoryStore::new()),
@@ -728,8 +743,14 @@ mod tests {
         /// A machine with the test disk over these files, 1 MiB of RAM and the
         /// devices the page attaches, as a page load makes one.
         fn machine(&self) -> Vm {
+            self.machine_of(2)
+        }
+
+        /// The same over the image `fill` makes, as a page load after the
+        /// root disk was republished.
+        fn machine_of(&self, fill: u8) -> Vm {
             use rvpod_storage::{DiskFiles, MemoryStore};
-            let manifest = test_disk().manifest().clone();
+            let manifest = test_disk_of(fill).manifest().clone();
             let (disk, _) = ChunkedDisk::open(
                 manifest,
                 DiskFiles {
@@ -801,11 +822,7 @@ mod tests {
         let vm = files.machine();
         // The guest's first write, through the device's own path.
         let (slot, disk) = vm.disk.clone().unwrap();
-        let mut device = MarkUsed {
-            disk,
-            marker: vm.marker.clone().unwrap(),
-            marked: false,
-        };
+        let mut device = MarkUsed::new(disk, vm.marker.clone().unwrap());
         assert_eq!(slot, 0);
         device.write(4096 * 6, &[1; 4096]).unwrap();
         assert_eq!(vm.overlay_state(), Some(OverlayState::Used));
@@ -833,6 +850,97 @@ mod tests {
         assert_eq!(legacy.overlay_state(), Some(OverlayState::Used));
     }
 
+    /// What the guest's disk does: the device the machine's own attach made.
+    fn guest_disk(vm: &Vm) -> MarkUsed {
+        MarkUsed::new(vm.disk.clone().unwrap().1, vm.marker.clone().unwrap())
+    }
+
+    /// The agent has answered the reseed: the guest is the user's from here.
+    fn reseeded(vm: &Vm) {
+        vm.marker.as_ref().unwrap().lock().end_host_phase();
+    }
+
+    #[test]
+    fn a_leftover_used_record_on_an_empty_overlay_does_not_hide_later_writes() {
+        // The page died between recording U and writing the block: the record
+        // says U, the overlay is empty.
+        let bytes = snapshot();
+        let files = Persist::default();
+        files.marker.clone().write(0, b"U").unwrap();
+        let mut vm = files.machine();
+        assert_eq!(vm.overlay_state(), Some(OverlayState::Empty));
+        assert_eq!(
+            vm.marker.as_ref().unwrap().lock().byte(),
+            None,
+            "attaching clears a record that guards nothing"
+        );
+        restore(&mut vm, &bytes).unwrap();
+        reseeded(&vm);
+        // The restored guest's first write must record U again.
+        let mut device = guest_disk(&vm);
+        device.write(4096 * 6, &[1; 4096]).unwrap();
+        device.flush().unwrap();
+        let later = files.machine();
+        assert_eq!(later.overlay_state(), Some(OverlayState::Used));
+    }
+
+    #[test]
+    fn a_republished_root_disk_does_not_leave_a_used_record_behind() {
+        // A user's session: U and a block.
+        let bytes = snapshot();
+        let files = Persist::default();
+        let vm = files.machine();
+        let mut device = guest_disk(&vm);
+        device.write(4096 * 6, &[1; 4096]).unwrap();
+        device.flush().unwrap();
+        assert_eq!(files.machine().overlay_state(), Some(OverlayState::Used));
+
+        // The next load is of a new image: the overlay is emptied as
+        // `NewImage`, and the record goes with it. (The snapshot is of the old
+        // disk, so a real page would refuse it; the record is the point here,
+        // and the restore is of a snapshot that names this disk.)
+        let mut vm = files.machine_of(9);
+        assert_eq!(vm.overlay_state(), Some(OverlayState::Empty));
+        assert_eq!(vm.marker.as_ref().unwrap().lock().byte(), None);
+        assert_eq!(
+            restore(&mut vm, &bytes).unwrap_err().kind,
+            RestoreKind::Disk,
+            "a snapshot of the old image is refused"
+        );
+        // A restore over an overlay that was NewImage-emptied, then a guest
+        // write after the reseed, is the user's.
+        let mut vm = files.machine_of(2);
+        restore(&mut vm, &bytes).unwrap();
+        reseeded(&vm);
+        let mut device = guest_disk(&vm);
+        device.write(4096 * 7, &[2; 4096]).unwrap();
+        device.flush().unwrap();
+        assert_eq!(
+            files.machine_of(2).overlay_state(),
+            Some(OverlayState::Used)
+        );
+    }
+
+    #[test]
+    fn writes_before_the_reseed_are_the_hosts_and_can_be_thrown_away() {
+        let bytes = snapshot();
+        let files = Persist::default();
+        let mut vm = files.machine();
+        restore(&mut vm, &bytes).unwrap();
+        // The guest commits its journal while it is being reseeded.
+        let mut device = guest_disk(&vm);
+        device.write(4096 * 6, &[1; 4096]).unwrap();
+        device.flush().unwrap();
+        // The reseed failed: a new machine finds an overlay it may empty.
+        let mut again = files.machine();
+        assert_eq!(again.overlay_state(), Some(OverlayState::Imported));
+        again.discard_imported_overlay().unwrap();
+        assert_eq!(again.overlay_state(), Some(OverlayState::Empty));
+        // And the next load can restore.
+        let mut next = files.machine();
+        restore(&mut next, &bytes).unwrap();
+    }
+
     #[test]
     fn the_mark_is_made_durable_before_the_first_write_reaches_the_overlay() {
         /// A file that cannot be written.
@@ -858,11 +966,7 @@ mod tests {
         vm.attach_disk(test_disk(), Box::new(Broken(MemoryStore::new())))
             .unwrap();
         let (_, disk) = vm.disk.clone().unwrap();
-        let mut device = MarkUsed {
-            disk: disk.clone(),
-            marker: vm.marker.clone().unwrap(),
-            marked: false,
-        };
+        let mut device = MarkUsed::new(disk.clone(), vm.marker.clone().unwrap());
         // The write is refused, so the overlay is still empty.
         assert!(device.write(0, &[1; 4096]).is_err());
         assert_eq!(disk.lock().stats().overlay_bytes, 0);

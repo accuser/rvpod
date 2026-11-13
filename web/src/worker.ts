@@ -72,6 +72,8 @@ let pendingOutput: Uint8Array | undefined;
 const outputWindow = new OutputWindow(OUTPUT_WINDOW_BYTES);
 let crashForTesting = false;
 let stopAfterRestore = false;
+let trapDuringRestore = false;
+let failReseed = false;
 let exitPosted = false;
 /** Fetches the root disk's chunks, if the machine has a disk. */
 let fetcher: ChunkFetcher | undefined;
@@ -90,10 +92,10 @@ function post(message: FromWorker, transfer: Transferable[] = []): void {
 }
 
 /** Tells the page the machine is finished. Only the first call counts. */
-function postExit(reason: ExitReason, message?: string, stats?: Stats): void {
+function postExit(reason: ExitReason, message?: string, stats?: Stats, restoreTrap?: boolean): void {
   if (exitPosted) return;
   exitPosted = true;
-  post({ type: "exit", reason, message, stats });
+  post({ type: "exit", reason, message, stats, restoreTrap });
 }
 
 // Backstops: whatever escapes, the page must hear about it instead of
@@ -255,6 +257,13 @@ const OVERLAY_STATES = ["empty", "imported", "used"] as const;
 /** Why a start could not go on and the page must be told (not a reason to cold boot). */
 class StartFailure extends Error {}
 
+/**
+ * The wasm trapped (or JavaScript threw) while a snapshot was being restored
+ * or the guest reseeded. Unlike an `Err` from Rust, this leaves the module's
+ * state unknown, so the worker is abandoned and the page starts another.
+ */
+class RestoreTrap extends Error {}
+
 /** A reason to boot cold, found while trying to restore. */
 class ColdBoot extends Error {
   constructor(
@@ -345,6 +354,8 @@ async function boot(message: StartMessage): Promise<WebVm | undefined> {
     if (message.withoutWaitAsync) Reflect.deleteProperty(Atomics, "waitAsync");
     crashForTesting = message.crashForTesting === true;
     stopAfterRestore = message.stopAfterRestoreForTesting === true;
+    trapDuringRestore = message.trapDuringRestoreForTesting === true;
+    failReseed = message.failReseedForTesting === true;
     const wasm = await init({ module_or_path: message.wasmUrl });
     if (message.rings) {
       inputRing = new Ring(message.rings.input);
@@ -374,12 +385,15 @@ async function boot(message: StartMessage): Promise<WebVm | undefined> {
     const ram = message.ramMiB * 1024 * 1024;
 
     let cold: ColdBoot | undefined;
+    let discardedBytes: number | undefined;
     let restored: { timings: RestoreTimings; reseed: Reseed; memory: BootReport["memory"] } | undefined;
     const snapshot = message.snapshot;
     // A boot that will not try a snapshot starts fetching its kernel now.
-    const early = !spec || !snapshot?.enabled ? sourceBytes(message.kernel) : undefined;
+    const early = !spec || !snapshot?.enabled || snapshot.failedBefore ? sourceBytes(message.kernel) : undefined;
     if (!spec) cold = new ColdBoot("no-disk", "no root disk, so no snapshot");
-    else if (!snapshot || !snapshot.enabled) cold = new ColdBoot("disabled", "snapshots are turned off");
+    else if (snapshot?.failedBefore) {
+      cold = new ColdBoot("restore-failed", snapshot.failedBefore);
+    } else if (!snapshot || !snapshot.enabled) cold = new ColdBoot("disabled", "snapshots are turned off");
     else {
       try {
         restored = await restoreSnapshot(vm, snapshot, prepared, message.ramMiB, memory, ram);
@@ -413,12 +427,15 @@ async function boot(message: StartMessage): Promise<WebVm | undefined> {
       // A cold boot starts from the base image: an overlay that holds only
       // what a restore put there (the page died after importing, or the
       // restore failed) is emptied first. The guest's own is never touched.
-      if (spec && vm.overlayState() === 1) vm.discardImportedOverlay();
+      if (spec && vm.overlayState() === 1) {
+        discardedBytes = currentOverlayBytes(vm);
+        vm.discardImportedOverlay();
+      }
       const kernel = await (early ?? sourceBytes(message.kernel));
       const initrd = message.initrd ? await sourceBytes(message.initrd) : new Uint8Array(0);
       vm.boot(kernel, initrd, message.cmdline);
       watchAgent = true;
-      report = { mode: "cold", reason: cold.reason, detail: cold.detail, totalMs: 0 };
+      report = { mode: "cold", reason: cold.reason, detail: cold.detail, discardedBytes, totalMs: 0 };
       if (cold.reason !== "disabled" && cold.reason !== "no-disk") hostNote(coldNote(cold.reason, cold.detail));
     } else {
       throw new Error("no way to start the machine");
@@ -431,7 +448,7 @@ async function boot(message: StartMessage): Promise<WebVm | undefined> {
     const plain =
       error instanceof Error && (error.name === "DiskInUseError" || error.name === "StorageUnavailableError");
     const why = plain ? (error as Error).message : String(error);
-    postExit("error", `could not start: ${why}`);
+    postExit("error", `could not start: ${why}`, undefined, error instanceof RestoreTrap);
     return undefined;
   }
   liveVm = vm;
@@ -535,9 +552,16 @@ async function restoreSnapshot(
   const before = memory();
   const callBegun = performance.now();
   let marks: number[];
+  // From here the machine and the overlay change; if this worker dies the
+  // page starts another that does not try again.
+  post({ type: "stage", stage: "restoring" });
   try {
     marks = Array.from(vm.restore(bytes, ramCheckCode(check), spec.retainMiB ?? DEFAULT_RETAIN_MIB, check === "two-pass"));
+    if (trapDuringRestore) vm.panicForTesting();
   } catch (error) {
+    // Rust's errors arrive as strings. An `Error` is a trap (the build aborts
+    // on panic) or a bug: the module cannot be trusted with another machine.
+    if (error instanceof Error) throw new RestoreTrap(error.message);
     const [kind, ...rest] = String(error instanceof Error ? error.message : error).split("|");
     // Whatever the reason, the restore had begun: the machine and the
     // overlay are discarded and a fresh machine boots.
@@ -556,6 +580,7 @@ async function restoreSnapshot(
     vm.beginReseed(entropy);
     reseed = await runUntilReseeded(vm);
   } catch (error) {
+    if (error instanceof Error && error.name === "RuntimeError") throw new RestoreTrap(error.message);
     throw new ColdBoot("reseed-failed", String(error instanceof Error ? error.message : error), true);
   }
   const reseedMs = performance.now() - reseedBegun;
@@ -586,6 +611,11 @@ async function restoreSnapshot(
   };
 }
 
+/** Bytes the overlay holds now. */
+function currentOverlayBytes(vm: WebVm): number {
+  return vm.diskStats()[3] ?? 0;
+}
+
 /**
  * Runs the restored guest until its agent has answered the reseed, serving
  * its disk meanwhile. Nothing is delivered to the guest's console, and no
@@ -595,6 +625,7 @@ async function restoreSnapshot(
 async function runUntilReseeded(vm: WebVm): Promise<Reseed> {
   const deadline = performance.now() + RESEED_TIMEOUT_MS;
   let steps = 200_000;
+  let typed = false;
   while (performance.now() < deadline) {
     const status = vm.run(steps);
     fetcher?.pump();
@@ -607,10 +638,19 @@ async function runUntilReseeded(vm: WebVm): Promise<Reseed> {
     for (;;) {
       const event = vm.pollAgent();
       if (event === 0) break;
-      if ((event & 15) === 3) return { credited: (event & 16) !== 0, reseeded: (event & 32) !== 0 };
+      if ((event & 15) === 3 && !failReseed) return { credited: (event & 16) !== 0, reseeded: (event & 32) !== 0 };
       if (event === 4) throw new Error(`the guest's agent refused the reseed: ${vm.agentError()}`);
       // A `Ready` or a `Pong` here would be the agent talking out of turn;
       // ignored, and the wait goes on.
+    }
+    if (failReseed) {
+      // The test's guest writes to its disk while it is being reseeded (a
+      // journal commit would), and then the reseed fails.
+      if (!typed) {
+        vm.consoleInput(new TextEncoder().encode("echo host-phase > /host-phase; sync\r"));
+        typed = true;
+      }
+      if ((vm.diskStats()[3] ?? 0) > 0) throw new Error("the reseed failed, as the test asked");
     }
     if (status === Status.Waiting) {
       const waitStart = performance.now();

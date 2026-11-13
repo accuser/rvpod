@@ -42,6 +42,12 @@ export interface SnapshotSpec {
   check?: RamCheck;
   /** For `retain`: the budget in MiB. */
   retainMiB?: number;
+  /**
+   * Set when an earlier worker died while restoring: do not try again, cold
+   * boot and say this is why. The page retries once, with a fresh worker,
+   * because a wasm instance that has trapped is not used again.
+   */
+  failedBefore?: string;
 }
 
 /** What the worker needs to start a machine. */
@@ -74,6 +80,13 @@ export interface StartMessage {
    * check that what it leaves is safe.
    */
   stopAfterRestoreForTesting?: boolean;
+  /** For tests: trap in the wasm straight after the restore call, as a bug in it would. */
+  trapDuringRestoreForTesting?: boolean;
+  /**
+   * For tests: after the reseed is sent, make the guest write to its disk, then
+   * fail the reseed, to check that those writes are thrown away.
+   */
+  failReseedForTesting?: boolean;
 }
 
 /** Page to worker. */
@@ -223,6 +236,8 @@ export interface BootReport {
   memory?: { before: number; after: number; ram: number };
   /** What the disk's overlay held when the machine was opened, if it has a disk. */
   overlay?: "empty" | "imported" | "used";
+  /** Bytes of overlay a failed restore had put there (or the guest wrote before its reseed), emptied before the cold boot. */
+  discardedBytes?: number;
   /** The worker's whole start, from the message to the machine being ready. */
   totalMs: number;
 }
@@ -245,6 +260,15 @@ export type FromWorker =
   /** From the probe worker: which timed waits the engine can be trusted with. */
   | { type: "waits"; mode: TimedWaits }
   | { type: "stats"; stats: Stats }
+  /** The worker has begun restoring a snapshot (and is not yet running the guest). */
+  | { type: "stage"; stage: "restoring" }
   /** Guest output, when there are no rings. */
   | { type: "output"; data: Uint8Array }
-  | { type: "exit"; reason: ExitReason; message?: string; stats?: Stats };
+  | {
+      type: "exit";
+      reason: ExitReason;
+      message?: string;
+      stats?: Stats;
+      /** The wasm trapped while a snapshot was being restored: the page may retry without one. */
+      restoreTrap?: boolean;
+    };

@@ -8,6 +8,16 @@
 //! the page does, without a browser. It needs the guest in `target/linux/`
 //! (see `snapshot.rs`) and skips without it unless `RVPOD_REQUIRE_LINUX` is
 //! set. Run with `--release`.
+//!
+//! Not built for WASI. The tests cut a disk image into chunk files under
+//! `std::env::temp_dir()`, and a WASI sandbox has no temporary directory (the
+//! CI job runs the workspace's tests under Wasmtime with none preopened), so
+//! the first test panicked there. What the tests check is the layout of the
+//! native builder against the browser's machine, which is the same code under
+//! either target; the native test run keeps all of it, and the wasm32 build of
+//! `rvpod-web` is checked by clippy and by the browser tests.
+
+#![cfg(not(target_os = "wasi"))]
 
 use std::fs;
 use std::path::{Path, PathBuf};

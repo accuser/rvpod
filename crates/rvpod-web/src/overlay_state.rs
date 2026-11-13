@@ -25,6 +25,22 @@
 //! reset, or from a crash between the mark and the write, costs nothing), and a
 //! non-empty overlay with no record is from before this record existed, so it
 //! is a user's.
+//!
+//! Nothing is cached about the record. A flag read once at start-up goes
+//! stale the moment a restore writes [`PRISTINE`] over a leftover [`USED`],
+//! and the guest's writes after it would then go unmarked and be thrown away
+//! by the next load. So every guest write looks at the record as it is now:
+//! one byte compare under an uncontended lock. A leftover [`USED`] on an empty
+//! overlay is also cleared when the disk is attached ([`Marker::clear`]),
+//! together with the overlay having been emptied (a new root disk, a damaged
+//! overlay) or never written (a crash between the mark and the block).
+//!
+//! **The host phase.** After a restore the guest runs for a short while
+//! before the user is handed it: the reseed. Whatever it writes then (a
+//! journal commit) is the host's doing, not the user's, so in the host phase
+//! writes leave the record at [`PRISTINE`]. If the reseed fails, the overlay
+//! is still the host's to empty before the cold boot. The phase ends when the
+//! reseed is answered ([`Marker::end_host_phase`]).
 
 use rvpod_devices::virtio::{Disk, DiskError, Ready};
 use rvpod_storage::{ChunkedDisk, Shared, Store, StoreError};
@@ -49,6 +65,8 @@ pub enum OverlayState {
 pub struct Marker {
     store: Box<dyn Store + Send>,
     byte: Option<u8>,
+    /// A restored guest is being reseeded: its writes are the host's.
+    host_phase: bool,
     /// The last failure to write it, for the page to report.
     error: Option<String>,
 }
@@ -77,6 +95,7 @@ impl Marker {
         Ok(Self {
             store,
             byte,
+            host_phase: false,
             error: None,
         })
     }
@@ -114,6 +133,27 @@ impl Marker {
         }
     }
 
+    /// Forgets the record, durably. For a leftover [`USED`] on an overlay
+    /// that has no blocks.
+    ///
+    /// # Errors
+    /// [`StoreError`] if the host fails; the record is then unknown.
+    pub fn clear(&mut self) -> Result<(), StoreError> {
+        self.byte = None;
+        self.store.truncate(0)?;
+        self.store.flush()
+    }
+
+    /// Starts the host phase: guest writes keep the record as it is.
+    pub fn begin_host_phase(&mut self) {
+        self.host_phase = true;
+    }
+
+    /// Ends the host phase: the next guest write records [`USED`].
+    pub fn end_host_phase(&mut self) {
+        self.host_phase = false;
+    }
+
     /// What the overlay holds, given how many blocks it has.
     #[must_use]
     pub fn state(&self, overlay_blocks: u64) -> OverlayState {
@@ -134,10 +174,14 @@ impl Marker {
 /// The root disk as the device sees it: the first write the guest makes
 /// records [`USED`] before it goes anywhere.
 pub(crate) struct MarkUsed {
-    pub disk: Shared<ChunkedDisk>,
-    pub marker: Shared<Marker>,
-    /// The record is [`USED`] already, so there is nothing left to check.
-    pub marked: bool,
+    disk: Shared<ChunkedDisk>,
+    marker: Shared<Marker>,
+}
+
+impl MarkUsed {
+    pub(crate) fn new(disk: Shared<ChunkedDisk>, marker: Shared<Marker>) -> Self {
+        Self { disk, marker }
+    }
 }
 
 impl Disk for MarkUsed {
@@ -154,11 +198,13 @@ impl Disk for MarkUsed {
     }
 
     fn write(&mut self, offset: u64, data: &[u8]) -> Result<(), DiskError> {
-        if !self.marked {
+        {
+            let mut marker = self.marker.lock();
             // A write that cannot be recorded is refused: the guest sees an
             // I/O error, and the page the marker's message.
-            self.marker.lock().set(USED).map_err(|_| DiskError)?;
-            self.marked = true;
+            if !marker.host_phase && marker.byte() != Some(USED) {
+                marker.set(USED).map_err(|_| DiskError)?;
+            }
         }
         self.disk.write(offset, data)
     }

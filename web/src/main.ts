@@ -11,6 +11,7 @@ import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 
 import type { BootReport, DiskInfo, Stats } from "./protocol.ts";
+import { resolveParams } from "./params.ts";
 import { probeTimedWaits } from "./ring.ts";
 import { coldNote } from "./snapshot.ts";
 import { RvpodVm } from "./vm.ts";
@@ -52,14 +53,31 @@ function showStats(stats: Stats): void {
   data.wallMs = stats.wallMs.toFixed(2);
 }
 
-const params = new URLSearchParams(location.search);
+/**
+ * What the address may say depends on where the page is served from: see
+ * `params.ts`. On a deployment only `?snapshot=off` is read; the assets come
+ * from `<meta name="rvpod-base">`.
+ */
+const params = resolveParams({
+  search: location.search,
+  hostname: location.hostname,
+  origin: location.origin,
+  href: location.href,
+  meta: (name) => document.querySelector<HTMLMetaElement>(`meta[name="${name}"]`)?.content,
+});
+document.body.dataset.params = params.mode;
+document.body.dataset.paramsIgnored = params.ignored.join(",");
+if (params.ignored.length > 0) {
+  console.warn(`rvpod: ignored the address's ${params.ignored.join(", ")} (see params.ts for what a page honours)`);
+}
 
 /**
  * Where the boot assets are. By default the dev server's own paths; with a
- * base (`?base=https://assets.example/rvpod/` or a `<meta name="rvpod-base">`
- * in the page, which the deploy sets) the same files are looked for under it:
+ * base (`<meta name="rvpod-base">` in the page, which the deploy sets, or
+ * `?base=` on a development page) the same files are looked for under it:
  * `Image`, `initramfs.cpio`, `rootfs/manifest.json` and `snapshot/snapshot.json`.
- * Each can still be set on its own (`?kernel=`, `?disk=`, `?snapshot=`). A base on
+ * Each can still be set on its own (`?kernel=`, `?disk=`, `?snapshot=`) on a
+ * development page, to an allowed origin. A base on
  * another origin must send CORS headers, and `Cross-Origin-Resource-Policy:
  * cross-origin` for a page that is cross-origin isolated.
  */
@@ -219,6 +237,8 @@ const vm = new RvpodVm(
     withoutWaitAsync: params.get("waitasync") === "off",
     crashForTesting: params.get("crash") === "1",
     stopAfterRestoreForTesting: params.get("stopafterrestore") === "1",
+    trapDuringRestoreForTesting: params.get("traprestore") === "1",
+    failReseedForTesting: params.get("reseedfail") === "1",
     transport: params.get("transport") === "messages" ? "messages" : "auto",
   },
   {
