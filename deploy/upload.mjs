@@ -5,15 +5,19 @@
 //     node deploy/upload.mjs [--plan target/deploy/plan.json] [--bucket rvpod] [--root DIR] [--dry-run]
 //
 // Objects are named by the hash of their bytes, so an object that exists is
-// the object wanted: there is nothing to compare, and the check is only
-// "is the key there?". It is one request per object, a dozen at a time
-// (about 300 for the root disk's chunks, which takes seconds), and it is
-// what `wrangler r2 object get` does: the Cloudflare API's
-// `GET /accounts/:id/r2/buckets/:bucket/objects/:key` answers 404 for a
-// missing object. The upload is the same API's `PUT`, as `wrangler r2 object
-// put --remote` makes it. This script calls the API itself rather than
-// spawning wrangler per object (a Node start-up each, minutes for a full
-// upload).
+// the object wanted: there is nothing to compare, and the question is only
+// "is the key there?". It is answered by listing the bucket's `blobs/` prefix
+// with the Cloudflare API's list-objects call (`GET .../objects?prefix=&cursor=`,
+// one request per page of up to 1000 keys: one or two requests for the
+// whole root disk), and only the missing objects are sent, with the API's
+// `PUT` (as `wrangler r2 object put --remote` makes it). Nothing is
+// downloaded, and a deploy costs a handful of API requests, not one per object.
+//
+// If listing fails (an error, or an answer that is not the documented shape),
+// the script says so and falls back to one `HEAD` per object, or a `GET`
+// whose body is dropped if `HEAD` is refused (that is how `wrangler r2 object
+// get` learns an object is missing: a 404). This script calls the API itself
+// rather than spawning wrangler per object (a Node start-up each).
 //
 // The release file is last in the plan and is uploaded last, after every
 // other upload has finished, so a release that is in R2 has all it names.
@@ -38,6 +42,7 @@ const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 /** The R2 object API of one bucket. */
 export function r2(apiBase, account, bucket, token) {
   const url = (key) => `${apiBase}/accounts/${account}/r2/buckets/${bucket}/objects/${key}`;
+  const listUrl = `${apiBase}/accounts/${account}/r2/buckets/${bucket}/objects`;
   const headers = { Authorization: `Bearer ${token}` };
 
   /** `fetch`, retried on what is worth retrying: the network, 429 and 5xx. */
@@ -63,11 +68,46 @@ export function r2(apiBase, account, bucket, token) {
   }
 
   return {
-    /** Is `key` in the bucket? */
+    /**
+     * The keys under `prefix`, listed a page at a time. Throws if the API
+     * does not answer as documented (`result` an array of `{ key }`,
+     * `result_info.cursor` while `is_truncated`), so the caller can fall back.
+     */
+    async list(prefix) {
+      const keys = new Set();
+      let cursor;
+      for (let page = 0; page < 1000; page++) {
+        const query = new URLSearchParams({ prefix, per_page: "1000" });
+        if (cursor) query.set("cursor", cursor);
+        const response = await request(`list ${prefix}`, () => fetch(`${listUrl}?${query}`, { headers }));
+        if (!response.ok) {
+          await response.body?.cancel();
+          throw new Error(`list ${prefix}: HTTP ${response.status}`);
+        }
+        let body;
+        try {
+          body = await response.json();
+        } catch {
+          throw new Error(`list ${prefix}: the answer is not JSON`);
+        }
+        if (!Array.isArray(body?.result) || body.result.some((o) => typeof o?.key !== "string")) {
+          throw new Error(`list ${prefix}: unexpected answer`);
+        }
+        for (const { key } of body.result) keys.add(key);
+        const info = body.result_info ?? {};
+        cursor = info.is_truncated === false ? undefined : info.cursor;
+        if (!cursor) return keys;
+      }
+      throw new Error(`list ${prefix}: too many pages`);
+    },
+    /** Is `key` in the bucket? One `HEAD`; a `GET` (body dropped) if `HEAD` is refused. */
     async exists(key) {
-      const response = await request(`check ${key}`, () => fetch(url(key), { method: "GET", headers }));
-      // The body is not wanted (it may be the whole object).
-      await response.body?.cancel();
+      let response = await request(`check ${key}`, () => fetch(url(key), { method: "HEAD", headers }));
+      if (response.status === 405 || response.status === 501) {
+        response = await request(`check ${key}`, () => fetch(url(key), { method: "GET", headers }));
+        // The body is not wanted (it may be the whole object).
+        await response.body?.cancel();
+      }
       if (response.status === 404) return false;
       if (response.ok) return true;
       throw new Error(`check ${key}: HTTP ${response.status}`);
@@ -115,10 +155,22 @@ export async function upload(plan, api, { dryRun = false, log = console.log, roo
   if (!release?.key.startsWith("releases/")) throw new Error("the plan's last object is not the release file");
   const blobs = plan.objects.slice(0, -1);
 
+  // What is there: a listing if the API gives one, else a check per object.
+  let present;
+  try {
+    present = await api.list("blobs/");
+    log(`listed ${present.size} objects under blobs/`);
+  } catch (error) {
+    log(`listing failed (${error instanceof Error ? error.message : String(error)}); checking objects one by one`);
+  }
   const missing = [];
-  await pool(blobs, CONCURRENCY, async (object) => {
-    if (!(await api.exists(object.key))) missing.push(object);
-  });
+  if (present) {
+    for (const object of blobs) if (!present.has(object.key)) missing.push(object);
+  } else {
+    await pool(blobs, CONCURRENCY, async (object) => {
+      if (!(await api.exists(object.key))) missing.push(object);
+    });
+  }
   missing.sort((a, b) => (a.key < b.key ? -1 : 1));
   const bytes = missing.reduce((n, o) => n + o.bytes, 0);
   log(`${blobs.length - missing.length} of ${blobs.length} objects already in R2; ${missing.length} to upload (${(bytes / 1e6).toFixed(1)} MB)`);

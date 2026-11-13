@@ -5,8 +5,9 @@ name: Deploy
 # with a browser and records the time to a prompt. See "Deploying" in the
 # README for the design and the one-off Cloudflare steps.
 #
-# - On a push to main, or by hand from the Actions tab (main only): build,
-#   upload what R2 does not have, deploy the Worker, smoke-test the site.
+# - When CI completes successfully on a push to main, or by hand from the
+#   Actions tab (main only): build, upload what R2 does not have, deploy the
+#   Worker, smoke-test the site.
 # - On a pull request that changes what is deployed: build and stage the same
 #   bundle and run `wrangler deploy --dry-run`. No secrets, nothing published.
 #
@@ -14,11 +15,17 @@ name: Deploy
 # Cloudflare token. The jobs that build and test run code from the
 # repository without it.
 #
-# This workflow does not wait for CI: a push to main is a merged pull request
-# that CI has already passed.
+# Deploys are gated on CI (a `workflow_run` of "CI", not a push), so a commit
+# that fails its tests is never published. Everything here is built from the
+# commit CI ran on (`head_sha`), not from whatever main is by then. If main has
+# moved on by the time CI finishes, the `gate` job skips that deploy: the newer
+# commit's CI run will deploy it, and an older commit can never overwrite a
+# newer one.
 
 on:
-  push:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
     branches: [main]
   pull_request:
     paths:
@@ -39,14 +46,56 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
+  # Decides whether this run builds at all, and from which commit.
+  gate:
+    name: Should this commit be built?
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      go: ${{ steps.decide.outputs.go }}
+      sha: ${{ steps.decide.outputs.sha }}
+    steps:
+      - id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          CI_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          CI_EVENT: ${{ github.event.workflow_run.event }}
+          CI_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          go=true
+          sha="$GITHUB_SHA"
+          case "$EVENT" in
+            workflow_run)
+              sha="$CI_SHA"
+              if [ "$CI_CONCLUSION" != success ] || [ "$CI_EVENT" != push ]; then
+                echo "CI on $sha was $CI_CONCLUSION for a $CI_EVENT: not deploying"
+                go=false
+              else
+                tip=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+                if [ "$tip" != "$sha" ]; then
+                  echo "main is at $tip, not $sha: the newer commit's CI run will deploy it"
+                  go=false
+                fi
+              fi
+              ;;
+          esac
+          echo "go=$go" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build the release
+    needs: gate
+    if: needs.gate.outputs.go == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     outputs:
       release: ${{ steps.stage.outputs.release }}
     steps:
+      # The commit CI ran on (for a pull request, the merge commit, as usual).
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -143,7 +192,7 @@ jobs:
 
   publish:
     name: Publish to Cloudflare
-    needs: build
+    needs: [gate, build]
     # Only main publishes. The environment's own rule says the same, and
     # this keeps a run from another branch from queueing a job that would be refused.
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
@@ -162,6 +211,8 @@ jobs:
       WRANGLER_SEND_METRICS: "false"
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
       - uses: actions/download-artifact@v5
         with:
           name: release
@@ -193,13 +244,15 @@ jobs:
 
   smoke:
     name: Smoke test the live site
-    needs: [build, publish]
+    needs: [gate, build, publish]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
       RVPOD_URL: ${{ vars.RVPOD_URL || 'https://rvpod.agilearn.co.uk' }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
       - uses: actions/setup-node@v5
         with:
           node-version: 22

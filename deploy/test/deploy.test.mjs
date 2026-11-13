@@ -137,22 +137,46 @@ test("a template that has changed shape is refused, not published", () => {
   assert.equal(releaseId(["b 2", "a 1"]), releaseId(["a 1", "b 2"]));
 });
 
-/** A fake of the R2 object API: GET (404 when missing), PUT, and counts. */
+/**
+ * A fake of the R2 object API: list (paged), HEAD, GET (404 when missing), PUT,
+ * and a log of requests. `pageSize` sets the page; `list` can be "off" (404),
+ * "garbage" (200 with another shape) or "second-page-fails"; `head: false`
+ * refuses HEAD with 405.
+ */
 async function fakeApi(options = {}) {
   const objects = new Map();
   const log = [];
   let failures = options.failFirstPuts ?? 0;
+  const pageSize = options.pageSize ?? 1000;
   const server = createServer(async (request, response) => {
-    const match = /^\/accounts\/acct\/r2\/buckets\/rvpod\/objects\/(.+)$/.exec(request.url ?? "");
-    const key = match?.[1];
-    if (request.headers.authorization !== "Bearer secret-token" || !key) {
+    const url = new URL(request.url ?? "/", "http://fake");
+    const base = "/accounts/acct/r2/buckets/rvpod/objects";
+    if (request.headers.authorization !== "Bearer secret-token" || !url.pathname.startsWith(base)) {
       response.writeHead(403).end();
       return;
     }
+    const key = url.pathname.length > base.length ? url.pathname.slice(base.length + 1) : undefined;
+    if (key === undefined) {
+      log.push(`LIST ${url.searchParams.get("prefix")} ${url.searchParams.get("cursor") ?? ""}`.trim());
+      if (options.list === "off") return void response.writeHead(404).end("{}");
+      if (options.list === "garbage") return void response.writeHead(200).end('{"result":"nope"}');
+      const prefix = url.searchParams.get("prefix") ?? "";
+      const keys = [...objects.keys()].filter((k) => k.startsWith(prefix)).sort();
+      const from = Number(url.searchParams.get("cursor") ?? 0);
+      if (options.list === "second-page-fails" && from > 0) return void response.writeHead(500).end();
+      const page = keys.slice(from, from + pageSize);
+      const more = from + pageSize < keys.length;
+      response
+        .writeHead(200, { "content-type": "application/json" })
+        .end(JSON.stringify({ success: true, result: page.map((k) => ({ key: k, size: objects.get(k).length })), result_info: { is_truncated: more, cursor: more ? String(from + pageSize) : undefined, per_page: pageSize } }));
+      return;
+    }
     log.push(`${request.method} ${key}`);
-    if (request.method === "GET") {
-      if (objects.has(key)) response.writeHead(200).end(objects.get(key));
-      else response.writeHead(404).end("{}");
+    if (request.method === "HEAD" && options.head === false) {
+      response.writeHead(405).end();
+    } else if (request.method === "GET" || request.method === "HEAD") {
+      if (objects.has(key)) response.writeHead(200).end(request.method === "GET" ? objects.get(key) : undefined);
+      else response.writeHead(404).end(request.method === "GET" ? "{}" : undefined);
     } else if (request.method === "PUT") {
       const parts = [];
       for await (const part of request) parts.push(part);
@@ -242,5 +266,61 @@ test("a throttled or failing upload is retried, and a refusal stops the run with
     assert.equal(refusing.objects.size, 0);
   } finally {
     refusing.close();
+  }
+});
+
+test("existing objects are found by listing, across pages, with no per-object request", async () => {
+  const root = join(tmp, "k");
+  fakeCheckout(root);
+  const { plan } = runStage(root);
+  const fake = await fakeApi({ pageSize: 2 });
+  try {
+    const api = r2(fake.base, "acct", "rvpod", "secret-token");
+    await upload(plan, api, { root, log: () => undefined });
+    fake.log.length = 0;
+    const again = await upload(plan, api, { root, log: () => undefined });
+    assert.equal(again.uploaded, 0);
+    const lists = fake.log.filter((l) => l.startsWith("LIST"));
+    // 7 blobs at 2 a page is 4 pages, each asked for with the last one's cursor.
+    assert.equal(lists.length, Math.ceil((plan.objects.length - 1) / 2));
+    assert.deepEqual(lists.slice(0, 2), ["LIST blobs/", "LIST blobs/ 2"]);
+    // Nothing was fetched or sent but the listing and the one check of the release file.
+    assert.deepEqual(fake.log.filter((l) => !l.startsWith("LIST")), [`HEAD releases/${plan.releaseId}.json`]);
+
+    // Something missing from the bucket is sent, and only that.
+    const [victim] = [...fake.objects.keys()].filter((k) => k.startsWith("blobs/"));
+    fake.objects.delete(victim);
+    fake.log.length = 0;
+    const repaired = await upload(plan, api, { root, log: () => undefined });
+    assert.equal(repaired.uploaded, 1);
+    assert.deepEqual(fake.log.filter((l) => l.startsWith("PUT")), [`PUT ${victim}`]);
+  } finally {
+    fake.close();
+  }
+});
+
+test("when listing fails or is not understood, objects are checked one by one", async () => {
+  const root = join(tmp, "l");
+  fakeCheckout(root);
+  const { plan } = runStage(root);
+  for (const mode of ["off", "garbage", "second-page-fails"]) {
+    const fake = await fakeApi({ list: mode, pageSize: 2, head: mode !== "garbage" });
+    try {
+      const api = r2(fake.base, "acct", "rvpod", "secret-token");
+      const lines = [];
+      await upload(plan, api, { root, log: (l) => lines.push(l) });
+      // Seed one more than the listing could see, then run again.
+      fake.log.length = 0;
+      const again = await upload(plan, api, { root, log: (l) => lines.push(l) });
+      assert.equal(again.uploaded, 0, mode);
+      assert.ok(lines.some((l) => l.startsWith("listing failed")), mode);
+      const checks = fake.log.filter((l) => l.startsWith("HEAD blobs/") || l.startsWith("GET blobs/"));
+      assert.equal(new Set(checks.map((l) => l.split(" ")[1])).size, plan.objects.length - 1, mode);
+      assert.ok(!fake.log.some((l) => l.startsWith("PUT")), mode);
+      // With HEAD refused (the "garbage" run), the check is a GET.
+      if (mode === "garbage") assert.ok(checks.some((l) => l.startsWith("GET")));
+    } finally {
+      fake.close();
+    }
   }
 });

@@ -868,7 +868,7 @@ difference points at Safari or macOS, and is worth a note in the issue tracker.
 
 The page is published at <https://rvpod.agilearn.co.uk>: a Cloudflare Worker
 (`deploy/worker/`) in front of a private R2 bucket, `rvpod`. CI builds and
-publishes it on every push to `main` (`.github/workflows/deploy.yml`) and then
+publishes it after every successful CI run on `main` (`.github/workflows/deploy.yml`) and then
 measures it. The target is **an interactive shell within 2 s of page load with
 a warm cache**; the smoke test records the figure in the job summary of every
 deploy, against the real site, and does not gate on it (a hosted runner's speed
@@ -920,8 +920,8 @@ The initramfs is not published: a deployed page ignores `?boot=initramfs`.
 
 **What CI does** (`deploy.yml`):
 
-1. `build` (no secrets; also on a pull request that touches what is deployed):
-   the guest from the same cache key as `ci.yml`, then `chunk-rootfs.sh`,
+1. `build` (no secrets; also on a pull request that touches what is deployed;
+   after the `gate` job described below): the guest from the same cache key as `ci.yml`, then `chunk-rootfs.sh`,
    `build-web.sh`, `build-snapshot.sh`, the minified bundle, and `node
    deploy/stage.mjs`, which hashes everything, checks that each chunk is what
    its name says and that the snapshot is what its descriptor says, and writes
@@ -929,13 +929,15 @@ The initramfs is not published: a deployed page ignores `?boot=initramfs`.
    and the upload script, and runs `wrangler deploy --dry-run` with the new
    release id. On a pull request that is the end: nothing is published.
 2. `publish` (`main` only; the only job with the `production` environment, so
-   the only one that sees the token; one at a time, never cancelled): `node
-   deploy/upload.mjs` asks R2 for each object in the plan (about 300, a dozen at
-   once: a `GET` that is a 404 when the key is missing, as `wrangler r2 object
-   get` does) and `PUT`s only the missing ones, the release's file last, then
-   `wrangler deploy --var RELEASE_ID:<id>` switches the Worker over. If an upload
-   fails the Worker is not deployed; what did arrive is harmless and is skipped
-   next time.
+   the only one that sees the token; one at a time, never cancelled, a newer run
+   queues behind it): `node deploy/upload.mjs` lists the bucket's `blobs/` prefix
+   with the Cloudflare API (one request per page of 1000 keys, so one or two for
+   the whole disk) and `PUT`s only the objects that are missing, the release's
+   file last, then `wrangler deploy --var RELEASE_ID:<id>` switches the Worker
+   over. Nothing is downloaded. If listing fails or is not understood, the script
+   says so and checks the objects one at a time (a `HEAD` each, or a `GET` whose
+   body is dropped). If an upload fails the Worker is not deployed; what did
+   arrive is harmless and is skipped next time.
 3. `smoke` (no secrets): waits until the site serves the new release, then runs
    `npm run test:deployed` in Chromium: the headers, `crossOriginIsolated`, a
    first visit in a fresh browser context that reaches a prompt and runs
@@ -943,8 +945,18 @@ The initramfs is not published: a deployed page ignores `?boot=initramfs`.
    restore from the snapshot in OPFS. The warm load's time to prompt, and what it
    was made of, go to the job summary.
 
-A push to `main` deploys without waiting for `ci.yml`: `main` is only ever a
-merged pull request that CI has passed.
+**Why deploys wait for CI.** The workflow runs on `workflow_run` of "CI"
+completing on `main`, not on the push, so a commit that fails its tests is never
+published. It builds the commit CI ran on (`head_sha`, so the guest cache key and
+every build step see the same tree CI saw), and a first `gate` job skips the run
+if CI failed or if `main` has moved on since: the newer commit's own CI run will
+deploy it, so an older commit cannot overwrite a newer one. The cost is that a
+deploy starts only after CI finishes (a few minutes later than a push would),
+and that the guest cache is nearly always warm from CI's own `linux` job. A
+second merge while a deploy is running queues behind it. "Run workflow" on
+`main` deploys by hand without waiting for CI. The workflow only starts from
+`workflow_run` once it exists on `main`, so the first deploy after it is merged
+is the one after the next CI run on `main`, or a manual run.
 
 **One-off Cloudflare setup.**
 
@@ -957,7 +969,9 @@ merged pull request that CI has passed.
    Add, Custom domain, `rvpod.agilearn.co.uk`. This is manual because a Custom
    Domain also creates a DNS record and a certificate, which the deploy token has
    no right to do, so `wrangler.jsonc` has no `routes`, and a deploy leaves a domain
-   attached in the dashboard alone (check this after the second deploy). Until it is attached, the Worker has no address
+   attached in the dashboard alone: in wrangler 4.155.0, `triggersDeploy` calls the
+   Custom Domains API only when the config lists a `custom_domain` route
+   (`customDomainsOnly.length > 0`), and publishes routes only when there are some. Until it is attached, the Worker has no address
    (`workers_dev` is off), so the first run's smoke test fails; run the workflow
    again after attaching it (Actions, Deploy, Run workflow).
 4. Optionally, the variable `RVPOD_URL`, to smoke-test another address.
