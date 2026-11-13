@@ -319,7 +319,8 @@ impl Agent {
     /// Takes whatever the agent has sent and returns the next message, if a
     /// whole one has arrived.
     pub fn poll(&mut self, machine: &mut Machine) -> Option<Response> {
-        self.0.push(&machine.agent_receive());
+        let (bytes, starts) = machine.agent_receive_sessions();
+        self.0.push_sessions(&bytes, &starts);
         self.0
             .next_payload()
             .and_then(|payload| Response::decode(&payload).ok())
@@ -381,6 +382,11 @@ pub fn wait_for_agent(
         match board.pump()? {
             Outcome::StepLimit | Outcome::Idle => {}
             other => {
+                // What the guest said last may be waiting in the channel (a
+                // guest that answers and powers off in one slice).
+                if let Some(response) = agent.poll(&mut board.machine) {
+                    return Ok(response);
+                }
                 return Err(format!(
                     "the guest stopped ({other:?}) while waiting for {waiting_for}"
                 ));

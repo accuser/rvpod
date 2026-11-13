@@ -459,7 +459,8 @@ impl Vm {
     /// Reading it also keeps the channel from filling, which a cold boot
     /// needs for the agent's `Ready`.
     pub fn poll_agent(&mut self) -> AgentEvent {
-        self.agent.push(&self.machine.agent_receive());
+        let (bytes, starts) = self.machine.agent_receive_sessions();
+        self.agent.push_sessions(&bytes, &starts);
         let Some(payload) = self.agent.next_payload() else {
             return AgentEvent::None;
         };

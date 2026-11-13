@@ -40,8 +40,6 @@ const RAM_SIZE: usize = 512 << 20;
 /// Enough for the kernel to boot, or Python to start, with headroom.
 const STEP_BUDGET: u64 = 2_000_000_000;
 const SLICE: u64 = 1_000_000;
-/// How long the host runs the guest between looks at the agent's channel.
-const AGENT_SLICE: u64 = 20_000;
 /// Wall-clock limit for each wait. Generous for a debug build on a slow
 /// runner; a release build needs a few seconds for the whole test.
 const WAIT_LIMIT: Duration = Duration::from_mins(5);
@@ -93,33 +91,46 @@ fn guest_files<const N: usize>(names: [&str; N]) -> Option<[Vec<u8>; N]> {
 
 /// The host's end of the agent channel: reassembles the agent's frames.
 #[derive(Default)]
-struct Agent(Deframer);
+struct Agent {
+    frames: Deframer,
+}
 
 impl Agent {
-    /// Runs the machine until the agent sends a message, and returns it.
-    fn receive(&mut self, machine: &mut Machine, waiting_for: &str) -> Response {
+    /// Runs the machine until the agent sends a message, and returns it, with
+    /// how the machine stopped if it did in the slice that carried the reply
+    /// (a guest that answers `Shutdown` powers off straight after).
+    ///
+    /// The slice size does not matter: the console device keeps what the
+    /// guest has sent across the guest's reset, so the reply is there to read
+    /// however the host's slices fall. Do not shorten them to find it.
+    fn receive(&mut self, machine: &mut Machine, waiting_for: &str) -> (Response, Option<Outcome>) {
         let start = machine.hart.instret;
         let deadline = Instant::now() + WAIT_LIMIT;
         loop {
-            self.0.push(&machine.agent_receive());
-            if let Some(payload) = self.0.next_payload() {
-                return Response::decode(&payload).expect("valid response");
+            let (bytes, starts) = machine.agent_receive_sessions();
+            self.frames.push_sessions(&bytes, &starts);
+            if let Some(payload) = self.frames.next_payload() {
+                return (Response::decode(&payload).expect("valid response"), None);
             }
             assert!(
                 machine.hart.instret - start < STEP_BUDGET && Instant::now() < deadline,
                 "nothing from the agent while waiting for {waiting_for}"
             );
-            // Short slices: a machine that has been told to shut down powers
-            // off inside the slice that carries out the request, and the
-            // host then never sees the agent's reply (found by shortening the
-            // slices, not by tracing the reset). So the reply is only seen
-            // if a slice ends between the two. Once the
-            // guest's `sync` took long enough for that to happen by itself;
-            // a guest with nothing dirty (root mounted `noatime`, no shell
-            // history) syncs at once.
-            match machine.run(AGENT_SLICE, |_| {}) {
+            match machine.run(SLICE, |_| {}) {
                 Outcome::StepLimit | Outcome::Idle => {}
-                other => panic!("guest stopped with {other:?} while waiting for the agent"),
+                // What the guest said last is waiting in the channel: read it
+                // before calling the stop a failure.
+                other => {
+                    let (bytes, starts) = machine.agent_receive_sessions();
+                    self.frames.push_sessions(&bytes, &starts);
+                    if let Some(payload) = self.frames.next_payload() {
+                        return (
+                            Response::decode(&payload).expect("valid response"),
+                            Some(other),
+                        );
+                    }
+                    panic!("guest stopped with {other:?} while waiting for the agent");
+                }
             }
             print!("{}", String::from_utf8_lossy(&machine.console_output()));
         }
@@ -130,19 +141,20 @@ impl Agent {
     fn connect(machine: &mut Machine) -> Self {
         let mut agent = Self::default();
         assert_eq!(
-            agent.receive(machine, "Ready"),
+            agent.receive(machine, "Ready").0,
             Response::Ready { version: VERSION }
         );
         agent
     }
 
-    /// Sends `request` and returns the agent's response to it.
-    fn call(&mut self, machine: &mut Machine, request: &Request) -> Response {
+    /// Sends `request` and returns the agent's response to it, and the stop
+    /// that came with it, if any.
+    fn call(&mut self, machine: &mut Machine, request: &Request) -> (Response, Option<Outcome>) {
         let bytes = frame(&request.encode());
         assert_eq!(machine.agent_send(&bytes), bytes.len());
-        let response = self.receive(machine, &format!("{request:?}"));
+        let (response, stopped) = self.receive(machine, &format!("{request:?}"));
         assert_eq!(response.id(), request.id());
-        response
+        (response, stopped)
     }
 }
 
@@ -276,13 +288,15 @@ fn boots_to_a_shell_and_powers_off() {
 /// once; too few bytes are refused.
 fn reseeds_the_kernel(agent: &mut Agent, machine: &mut Machine) {
     assert_eq!(
-        agent.call(
-            machine,
-            &Request::Reseed {
-                id: 7,
-                entropy: (0..64).collect(),
-            }
-        ),
+        agent
+            .call(
+                machine,
+                &Request::Reseed {
+                    id: 7,
+                    entropy: (0..64).collect(),
+                }
+            )
+            .0,
         Response::Reseeded {
             id: 7,
             credited: true,
@@ -290,13 +304,15 @@ fn reseeds_the_kernel(agent: &mut Agent, machine: &mut Machine) {
         }
     );
     assert!(matches!(
-        agent.call(
-            machine,
-            &Request::Reseed {
-                id: 8,
-                entropy: vec![1; 8],
-            }
-        ),
+        agent
+            .call(
+                machine,
+                &Request::Reseed {
+                    id: 8,
+                    entropy: vec![1; 8],
+                }
+            )
+            .0,
         Response::Error { id: 8, .. }
     ));
 }
@@ -348,7 +364,7 @@ fn boots_alpine_from_disk_with_apk_offline() {
     // long), then power the guest off through it.
     let mut agent = Agent::connect(&mut machine);
     assert_eq!(
-        agent.call(&mut machine, &Request::Ping { id: 1 }),
+        agent.call(&mut machine, &Request::Ping { id: 1 }).0,
         Response::Pong {
             id: 1,
             version: VERSION
@@ -361,7 +377,7 @@ fn boots_alpine_from_disk_with_apk_offline() {
         timeout_ms,
     };
     assert_eq!(
-        agent.call(&mut machine, &run(2, &["uname", "-m"], 0)),
+        agent.call(&mut machine, &run(2, &["uname", "-m"], 0)).0,
         Response::Exited {
             id: 2,
             status: 0,
@@ -371,8 +387,9 @@ fn boots_alpine_from_disk_with_apk_offline() {
             timed_out: false,
         }
     );
-    let Response::Exited { status, stderr, .. } =
-        agent.call(&mut machine, &run(3, &["ls", "/nonexistent"], 0))
+    let Response::Exited { status, stderr, .. } = agent
+        .call(&mut machine, &run(3, &["ls", "/nonexistent"], 0))
+        .0
     else {
         panic!("ls did not run");
     };
@@ -380,34 +397,37 @@ fn boots_alpine_from_disk_with_apk_offline() {
     assert!(String::from_utf8_lossy(&stderr).contains("No such file"));
     let Response::Exited {
         stdout, truncated, ..
-    } = agent.call(
-        &mut machine,
-        &run(4, &["head", "-c", "3000000", "/dev/zero"], 0),
-    )
+    } = agent
+        .call(
+            &mut machine,
+            &run(4, &["head", "-c", "3000000", "/dev/zero"], 0),
+        )
+        .0
     else {
         panic!("head did not run");
     };
     assert_eq!((stdout.len(), truncated), (OUTPUT_LIMIT, true));
     assert!(matches!(
-        agent.call(&mut machine, &run(5, &["sleep", "60"], 500)),
+        agent.call(&mut machine, &run(5, &["sleep", "60"], 500)).0,
         Response::Exited {
             id: 5,
             timed_out: true,
             ..
         }
     ));
-    assert_eq!(
-        agent.call(&mut machine, &Request::Shutdown { id: 6 }),
-        Response::ShuttingDown { id: 6 }
-    );
+    let (reply, stopped) = agent.call(&mut machine, &Request::Shutdown { id: 6 });
+    assert_eq!(reply, Response::ShuttingDown { id: 6 });
+    // The reply may have been read in the slice that went on to power off.
     let deadline = Instant::now() + WAIT_LIMIT;
-    let outcome = loop {
-        assert!(Instant::now() < deadline, "no shutdown after the agent's");
-        match machine.run(SLICE, |_| {}) {
-            Outcome::StepLimit | Outcome::Idle => {}
-            other => break other,
+    let outcome = stopped.unwrap_or_else(|| {
+        loop {
+            assert!(Instant::now() < deadline, "no shutdown after the agent's");
+            match machine.run(SLICE, |_| {}) {
+                Outcome::StepLimit | Outcome::Idle => {}
+                other => break other,
+            }
         }
-    };
+    });
     assert_eq!(outcome, Outcome::Reset(Reset::Shutdown));
 }
 

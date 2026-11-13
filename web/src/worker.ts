@@ -632,9 +632,8 @@ async function runUntilReseeded(vm: WebVm): Promise<Reseed> {
     const storageError = fetcher ? vm.diskError() : undefined;
     if (storageError) throw new Error(`the disk's storage failed: ${storageError}`);
     if (diskFailure) throw new Error(diskFailure);
-    if (status === Status.Error || status === Status.Shutdown || status === Status.Reboot) {
-      throw new Error(`the guest stopped (${vm.error() || status})`);
-    }
+    // The agent is read before a stop is judged: what a guest said just before
+    // it stopped is in the channel (the device keeps it across the reset).
     for (;;) {
       const event = vm.pollAgent();
       if (event === 0) break;
@@ -642,6 +641,9 @@ async function runUntilReseeded(vm: WebVm): Promise<Reseed> {
       if (event === 4) throw new Error(`the guest's agent refused the reseed: ${vm.agentError()}`);
       // A `Ready` or a `Pong` here would be the agent talking out of turn;
       // ignored, and the wait goes on.
+    }
+    if (status === Status.Error || status === Status.Shutdown || status === Status.Reboot) {
+      throw new Error(`the guest stopped (${vm.error() || status})`);
     }
     if (failReseed) {
       // The test's guest writes to its disk while it is being reseeded (a
