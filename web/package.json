@@ -9,7 +9,8 @@
     "build": "node build.mjs",
     "typecheck": "tsc --noEmit",
     "serve": "node serve.mjs",
-    "test": "playwright test"
+    "test": "playwright test",
+    "test:unit": "node --test tests/schedule.unit.ts"
   },
   "dependencies": {
     "@xterm/addon-fit": "0.11.0",

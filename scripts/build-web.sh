@@ -6,15 +6,20 @@
 # wasm-bindgen's CLI must be the same version as the crate, or the module
 # fails at load time. This script installs the pinned one if need be:
 #
-#   cargo install wasm-bindgen-cli --version =0.2.130 --locked
+#   cargo install wasm-bindgen-cli --version =<the version in Cargo.lock> --locked
 
 set -euo pipefail
 
-# Keep in step with the `wasm-bindgen` pin in crates/rvpod-web/Cargo.toml.
-WASM_BINDGEN_VERSION=0.2.130
-
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
+
+# The version the crate resolves to (pinned with `=` in crates/rvpod-web/Cargo.toml),
+# read from Cargo.lock so there is one pin and no second copy to forget.
+WASM_BINDGEN_VERSION=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/[^0-9.]/, "", $3); print $3; exit }' Cargo.lock)
+if [ -z "$WASM_BINDGEN_VERSION" ]; then
+    echo "no wasm-bindgen in Cargo.lock" >&2
+    exit 1
+fi
 
 installed=$(wasm-bindgen --version 2>/dev/null | awk '{print $2}' || true)
 if [ "$installed" != "$WASM_BINDGEN_VERSION" ]; then

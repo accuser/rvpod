@@ -17,7 +17,7 @@
 //! requires there to be no operating system.
 
 use rvpod_devices::virtio::{Entropy, Rng};
-use rvpod_machine::{LinuxImage, Machine, Outcome, Reset};
+use rvpod_machine::{LinuxImage, Machine, Outcome, Reset, TIMEBASE_HZ};
 
 /// How a slice of the machine ended, as a small code the worker can switch on.
 ///
@@ -41,6 +41,28 @@ pub enum Status {
     Reboot = 4,
     /// Something went wrong; see [`Vm::error`].
     Error = 5,
+}
+
+/// Converts guest ticks to milliseconds of real time.
+#[must_use]
+pub fn ticks_to_ms(ticks: u64) -> f64 {
+    #[allow(clippy::cast_precision_loss)] // sub-tick precision is irrelevant
+    let ticks = ticks as f64;
+    ticks * 1000.0 / f64::from(TIMEBASE_HZ)
+}
+
+/// Converts `ms` of real waiting into guest ticks, never more than `max`.
+///
+/// Rounds up: a wait that lasted the whole of [`ticks_to_ms`]`(max)` must
+/// come back as exactly `max`. Truncating would give `max - 1` and cost
+/// an extra `Waiting { ticks: 1 }` round trip on every wait. The cap stops
+/// the rounding, and a late wake, from skipping past a timer.
+#[must_use]
+pub fn wait_ticks_for(ms: f64, max: u64) -> u64 {
+    // Saturating casts: a negative or NaN wait is no wait at all.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let ticks = (ms.max(0.0) * f64::from(TIMEBASE_HZ) / 1000.0).ceil() as u64;
+    ticks.min(max)
 }
 
 /// A booted (or bootable) machine and the last slice's details.
@@ -171,8 +193,6 @@ mod web;
 
 #[cfg(test)]
 mod tests {
-    use rvpod_machine::TIMEBASE_HZ;
-
     use super::*;
 
     #[test]
@@ -201,6 +221,25 @@ mod tests {
     fn refuses_something_that_is_not_a_kernel() {
         let mut vm = Vm::new(1, None).unwrap();
         assert!(vm.boot(&[0; 16], None, "").is_err());
+    }
+
+    #[test]
+    fn a_full_wait_advances_exactly_the_deadline() {
+        // Whatever the tick count, waiting its whole duration yields all of it.
+        for ticks in [1, 2, 3, 99, 12_345, 99_999, 1_000_001, 123_456_789] {
+            assert_eq!(wait_ticks_for(ticks_to_ms(ticks), ticks), ticks, "{ticks}");
+        }
+    }
+
+    #[test]
+    fn waits_are_capped_and_never_negative() {
+        assert_eq!(wait_ticks_for(1e9, 500), 500);
+        assert_eq!(wait_ticks_for(0.0, 500), 0);
+        assert_eq!(wait_ticks_for(-3.0, 500), 0);
+        assert_eq!(wait_ticks_for(f64::NAN, 500), 0);
+        // A short wake advances by about the time waited, rounded up.
+        assert_eq!(wait_ticks_for(0.0001, 500), 1);
+        assert_eq!(wait_ticks_for(1.0, 1_000_000), 10_000);
     }
 
     #[test]

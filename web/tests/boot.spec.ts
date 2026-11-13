@@ -52,6 +52,25 @@ async function bootAndRunUname(
   expect(warnings.some((text) => text.includes("not cross-origin isolated"))).toBe(!isolated);
 
   await page.locator("#terminal").click();
+
+  // Input latency: the guest is idle, and each keystroke must wake it and
+  // echo promptly. A lost wake-up shows as a character that waits for the
+  // next one.
+  let typed = "";
+  for (const key of "abcde") {
+    await page.keyboard.type(key);
+    typed += key;
+    await expect
+      .poll(async () => (await screenLines(page)).includes(`rvpod# ${typed}`), {
+        message: `${typed} echoing`,
+        timeout: 500,
+        intervals: [20],
+      })
+      .toBe(true);
+    await page.waitForTimeout(300);
+  }
+  await page.keyboard.press("Control+u"); // clear the line
+
   await page.keyboard.type("uname -m\n");
   // The answer is a line of its own; the echoed command is `rvpod# uname -m`.
   await expect

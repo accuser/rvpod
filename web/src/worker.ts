@@ -14,16 +14,7 @@
 import init, { WebVm } from "../pkg/rvpod_web.js";
 import type { ExitReason, FromWorker, StartMessage, Stats, ToWorker } from "./protocol.ts";
 import { Ring } from "./ring.ts";
-
-/** Mirrors `rvpod_web::Status`. */
-const enum Status {
-  Slice = 0,
-  Waiting = 1,
-  Idle = 2,
-  Shutdown = 3,
-  Reboot = 4,
-  Error = 5,
-}
+import { afterSlice, Status } from "./schedule.ts";
 
 /** How long one slice should take, in milliseconds of wall time. */
 const TARGET_SLICE_MS = 4;
@@ -112,13 +103,21 @@ function sleep(ms: number | null): Promise<void> {
   });
 }
 
-/** Moves any waiting keystrokes into the guest's console. */
-function deliverInput(vm: WebVm): void {
+/** Moves any waiting keystrokes into the guest's console; says whether there were any. */
+function deliverInput(vm: WebVm): boolean {
+  let delivered = false;
   if (inputRing) {
     const bytes = inputRing.read();
-    if (bytes.length > 0) vm.consoleInput(bytes);
+    if (bytes.length > 0) {
+      vm.consoleInput(bytes);
+      delivered = true;
+    }
   }
-  for (const bytes of messageInput.splice(0)) vm.consoleInput(bytes);
+  for (const bytes of messageInput.splice(0)) {
+    vm.consoleInput(bytes);
+    delivered = true;
+  }
+  return delivered;
 }
 
 /** Sends guest output to the page, keeping what does not fit for later. */
@@ -187,7 +186,7 @@ async function runLoop(vm: WebVm): Promise<void> {
 
   while (!stopping) {
     const before = performance.now();
-    const status: Status = vm.run(steps);
+    const status = vm.run(steps);
     const took = performance.now() - before;
     busyMs += took;
     if (status === Status.Slice) {
@@ -198,32 +197,26 @@ async function runLoop(vm: WebVm): Promise<void> {
     }
 
     deliverOutput(vm);
-    deliverInput(vm);
+    const delivered = deliverInput(vm);
 
-    if (status === Status.Waiting) {
+    const waitMs = status === Status.Waiting ? vm.waitMs() : 0;
+    const action = afterSlice(status, delivered, waitMs);
+    if (action.kind === "stop") {
+      reason = action.reason;
+      if (reason === "error") message = vm.error();
+      break;
+    }
+    await drainPendingOutput(vm);
+    if (action.kind === "sleep") {
       // Sleep to the guest's next timer deadline, or until input arrives;
-      // then move the guest clock by the time really waited. Rust caps it
-      // at the deadline, so a late wake cannot skip a timer.
-      const waitMs = vm.waitMs();
+      // then move the guest clock by the time really waited. Rust rounds it
+      // up to whole ticks and caps it at the deadline, so a full wait costs
+      // no extra round trip and a late wake cannot skip a timer.
       const waitStart = performance.now();
-      await drainPendingOutput(vm);
-      await sleep(waitMs);
-      const waited = performance.now() - waitStart;
-      vm.advanceTime(waited >= waitMs ? waitMs : waited);
+      await sleep(action.ms);
+      if (status === Status.Waiting) vm.advanceTime(performance.now() - waitStart);
       deliverInput(vm);
-    } else if (status === Status.Idle) {
-      await drainPendingOutput(vm);
-      await sleep(null);
-      deliverInput(vm);
-    } else if (status === Status.Shutdown || status === Status.Reboot) {
-      reason = status === Status.Shutdown ? "shutdown" : "reboot";
-      break;
-    } else if (status === Status.Error) {
-      reason = "error";
-      message = vm.error();
-      break;
     } else {
-      await drainPendingOutput(vm);
       await yieldNow();
     }
 

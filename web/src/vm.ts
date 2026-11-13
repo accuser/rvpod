@@ -10,6 +10,12 @@
  *
  * The main thread only moves bytes and draws; the machine lives in the
  * worker (`worker.ts`).
+ *
+ * Known limitation: where `Atomics.waitAsync` is missing (Firefox), the page
+ * drains the output ring on a 10 ms `setInterval`. Browsers throttle timers
+ * in background tabs to about once a second, so a chatty guest can fill the
+ * 256 KiB ring there, and the worker then pauses it until the tab is visible
+ * again. A guest that is quiet in the background is unaffected.
  */
 
 import type { ExitReason, FromWorker, Stats, ToWorker } from "./protocol.ts";

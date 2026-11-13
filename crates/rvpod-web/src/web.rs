@@ -9,7 +9,7 @@ use wasm_bindgen::prelude::*;
 
 use rvpod_machine::TIMEBASE_HZ;
 
-use crate::{Status, Vm};
+use crate::{Status, Vm, ticks_to_ms, wait_ticks_for};
 
 #[wasm_bindgen]
 extern "C" {
@@ -74,20 +74,15 @@ impl WebVm {
     #[wasm_bindgen(js_name = waitMs)]
     #[must_use]
     pub fn wait_ms(&self) -> f64 {
-        #[allow(clippy::cast_precision_loss)] // sub-tick precision is irrelevant
-        let ticks = self.vm.wait_ticks() as f64;
-        ticks * 1000.0 / f64::from(TIMEBASE_HZ)
+        ticks_to_ms(self.vm.wait_ticks())
     }
 
     /// Moves the guest clock forward by `ms` milliseconds of real waiting,
-    /// capped at the deadline the last `Waiting` status reported, so a wake
-    /// that comes late never skips past a timer.
+    /// capped at the deadline the last `Waiting` status reported.
     #[wasm_bindgen(js_name = advanceTime)]
     pub fn advance_time(&mut self, ms: f64) {
-        let max = self.vm.wait_ticks();
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let ticks = (ms.max(0.0) * f64::from(TIMEBASE_HZ) / 1000.0) as u64;
-        self.vm.advance_time(ticks.min(max));
+        let ticks = wait_ticks_for(ms, self.vm.wait_ticks());
+        self.vm.advance_time(ticks);
     }
 
     /// Takes the console output written since the last call.
