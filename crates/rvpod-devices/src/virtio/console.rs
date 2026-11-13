@@ -32,6 +32,11 @@ pub const BUFFER_LIMIT: usize = 1 << 20;
 pub struct Console {
     input: VecDeque<u8>,
     output: Vec<u8>,
+    /// Offsets in `output` at which the guest was reset, so a new session's
+    /// bytes begin. Ascending, without repeats, so never more than
+    /// `output.len() + 1` of them, whatever the guest does. Not saved: a
+    /// snapshot is taken with the host's reads up to date.
+    session_starts: Vec<usize>,
 }
 
 impl Console {
@@ -50,7 +55,21 @@ impl Console {
     /// Takes everything the guest has written so far. The host should then
     /// kick [`TRANSMIT_QUEUE`], in case the guest was held back.
     pub fn take_output(&mut self) -> Vec<u8> {
+        self.session_starts.clear();
         core::mem::take(&mut self.output)
+    }
+
+    /// As [`Console::take_output`], and with the offsets in the bytes at
+    /// which the guest was reset (an offset of 0 means a reset since the last
+    /// call, with nothing written in between). Each is where one session's
+    /// stream ends and the next one's begins: a host reassembling frames must
+    /// end its frame parser's session there, or the head of a frame the old
+    /// session never finished swallows the new session's first bytes.
+    pub fn take_session_output(&mut self) -> (Vec<u8>, Vec<usize>) {
+        (
+            core::mem::take(&mut self.output),
+            core::mem::take(&mut self.session_starts),
+        )
     }
 }
 
@@ -101,10 +120,15 @@ impl VirtioDevice for Console {
     /// the kernel resets its virtio devices as it powers off, so dropping it
     /// lost the agent's `ShuttingDown` reply whenever the host did not happen
     /// to read between the reply and the power-off (traced: 13 bytes dropped).
-    /// A host that reboots the guest should expect the old session's frames
-    /// ahead of the new one's `Ready`.
+    /// A host that reboots the guest gets the old session's bytes first, with
+    /// the point where the new session begins ([`Console::take_session_output`]).
+    /// Output stays bounded: it is the same buffer, held to [`BUFFER_LIMIT`]
+    /// by `ready`, and a reset adds only a boundary, not bytes.
     fn reset(&mut self) {
         self.input.clear();
+        if self.session_starts.last() != Some(&self.output.len()) {
+            self.session_starts.push(self.output.len());
+        }
     }
 
     fn save_state(&self, w: &mut Writer) {
@@ -248,6 +272,40 @@ mod tests {
         mmio.kick(TRANSMIT_QUEUE, &mut ram);
         assert_eq!(used_idx(&ram), 1);
         assert_eq!(console(&mut mmio).take_output().len(), 4);
+    }
+
+    #[test]
+    fn a_reset_does_not_lift_the_limit_on_what_the_guest_may_leave_unread() {
+        let mut c = Console {
+            output: vec![0; BUFFER_LIMIT],
+            ..Console::default()
+        };
+        assert!(!c.ready(TRANSMIT_QUEUE));
+        // Resets, however many, keep the bytes (the host has not read them)
+        // and add boundaries only, never bytes: still held back.
+        for _ in 0..1000 {
+            c.reset();
+        }
+        assert!(!c.ready(TRANSMIT_QUEUE), "the guest is still held back");
+        assert_eq!(c.output.len(), BUFFER_LIMIT);
+        let (bytes, starts) = c.take_session_output();
+        assert_eq!((bytes.len(), starts), (BUFFER_LIMIT, vec![BUFFER_LIMIT]));
+        assert!(c.ready(TRANSMIT_QUEUE));
+    }
+
+    #[test]
+    fn the_host_is_told_where_a_session_ends() {
+        let mut c = Console::default();
+        c.output.extend_from_slice(b"torn fra");
+        c.reset();
+        c.reset(); // twice at one place: one boundary
+        c.output.extend_from_slice(b"ready");
+        let (bytes, starts) = c.take_session_output();
+        assert_eq!((bytes.as_slice(), starts), (&b"torn fraready"[..], vec![8]));
+        // A reset after the host has read everything is a boundary at 0.
+        c.reset();
+        assert_eq!(c.take_session_output(), (vec![], vec![0]));
+        assert_eq!(c.take_session_output(), (vec![], vec![]));
     }
 
     #[test]

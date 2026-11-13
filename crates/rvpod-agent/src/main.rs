@@ -284,18 +284,6 @@ fn is_terminal(file: &std::fs::File) -> bool {
     file.is_terminal()
 }
 
-/// Waits until what has been written to the terminal `file` has been handed on.
-#[cfg(target_os = "linux")]
-fn drain(file: &std::fs::File) {
-    use std::os::fd::AsRawFd;
-    // SAFETY: `tcdrain` only waits on the descriptor, which is open.
-    unsafe { libc::tcdrain(file.as_raw_fd()) };
-}
-
-/// The agent only runs in the guest; other builds are for its tests.
-#[cfg(not(target_os = "linux"))]
-fn drain(_file: &std::fs::File) {}
-
 fn main() -> ExitCode {
     let port = std::env::args()
         .nth(1)
@@ -330,16 +318,6 @@ fn main() -> ExitCode {
     };
     match serve(&mut channel, &mut writer) {
         Ok(true) => {
-            // Wait until the `ShuttingDown` reply has left the tty for the
-            // device: the hvc tty buffers writes, and `flush()` on a `File`
-            // does not wait for it. (Traced: with the reply already in the
-            // device, what lost it was the kernel resetting the device as it
-            // powered off, which the device and the hosts now allow for; this
-            // keeps the guest's half of the hand-over explicit.) Pipes, which
-            // the tests use, have nothing to drain.
-            if is_terminal(&channel) {
-                drain(&channel);
-            }
             // busybox's poweroff -f syncs the disks first.
             let _ = Command::new("poweroff").arg("-f").status();
             ExitCode::SUCCESS

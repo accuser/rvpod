@@ -231,10 +231,24 @@ impl Machine {
     }
 
     /// Takes the bytes the guest agent has sent since the last call, and
-    /// lets a guest that was held back by a full buffer carry on.
+    /// lets a guest that was held back by a full buffer carry on. A host that
+    /// reassembles frames from them wants [`Machine::agent_receive_sessions`],
+    /// which also says where the guest was reset.
     pub fn agent_receive(&mut self) -> Vec<u8> {
         let Some(output) = self.agent().map(Console::take_output) else {
             return Vec::new();
+        };
+        let slot = self.agent_slot.unwrap_or_default();
+        self.bus.kick_virtio(slot, console::TRANSMIT_QUEUE);
+        output
+    }
+
+    /// As [`Machine::agent_receive`], with the offsets in the bytes where the
+    /// guest was reset and a new console session began. Feed both to
+    /// `Deframer::push_sessions`.
+    pub fn agent_receive_sessions(&mut self) -> (Vec<u8>, Vec<usize>) {
+        let Some(output) = self.agent().map(Console::take_session_output) else {
+            return (Vec::new(), Vec::new());
         };
         let slot = self.agent_slot.unwrap_or_default();
         self.bus.kick_virtio(slot, console::TRANSMIT_QUEUE);

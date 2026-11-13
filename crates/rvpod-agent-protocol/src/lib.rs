@@ -35,6 +35,7 @@
 
 extern crate alloc;
 
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -442,6 +443,9 @@ pub fn frame(payload: &[u8]) -> Vec<u8> {
 #[derive(Debug, Default)]
 pub struct Deframer {
     buffer: Vec<u8>,
+    /// Payloads of frames that were whole when their session ended, and have
+    /// not been asked for yet.
+    finished: VecDeque<Vec<u8>>,
     skipped: u64,
 }
 
@@ -463,8 +467,41 @@ impl Deframer {
         self.skipped += n as u64;
     }
 
+    /// Adds `bytes`, which may span console sessions: `session_starts` are the
+    /// offsets in `bytes` at which a new session began (as the device's
+    /// `Console::take_session_output` reports them), in ascending order.
+    /// At each the old session is ended with [`Deframer::end_session`].
+    pub fn push_sessions(&mut self, bytes: &[u8], session_starts: &[usize]) {
+        let mut from = 0;
+        for &start in session_starts {
+            let start = start.min(bytes.len());
+            self.push(&bytes[from..start]);
+            self.end_session();
+            from = start;
+        }
+        self.push(&bytes[from..]);
+    }
+
+    /// The stream's session has ended (the guest was reset): the frames that
+    /// are whole stay available, and a frame cut short is dropped. Without
+    /// this the head of a half-sent frame, with its magic and length, would
+    /// swallow the first bytes of the next session's `Ready` as its tail.
+    pub fn end_session(&mut self) {
+        while let Some(payload) = self.parse() {
+            self.finished.push_back(payload);
+        }
+        self.skip(self.buffer.len());
+    }
+
     /// The next complete payload, if one has arrived.
     pub fn next_payload(&mut self) -> Option<Vec<u8>> {
+        if let Some(payload) = self.finished.pop_front() {
+            return Some(payload);
+        }
+        self.parse()
+    }
+
+    fn parse(&mut self) -> Option<Vec<u8>> {
         loop {
             // Drop everything before the next possible start of a frame.
             let Some(start) = self.buffer.windows(MAGIC.len()).position(|w| w == MAGIC) else {
@@ -497,6 +534,53 @@ mod tests {
     use super::*;
     use alloc::string::ToString;
     use alloc::vec;
+
+    #[test]
+    fn a_frame_cut_short_by_a_session_end_does_not_swallow_the_next_sessions() {
+        let whole = frame(&Response::ShuttingDown { id: 6 }.encode());
+        let ready = frame(&Response::Ready { version: 1 }.encode());
+        let torn = &frame(&Response::Pong { id: 1, version: 1 }.encode())[..10];
+        let mut stream = whole.clone();
+        stream.extend_from_slice(torn);
+        let boundary = stream.len();
+        stream.extend_from_slice(&ready);
+
+        // Without the boundary the torn frame eats the start of `Ready`.
+        let mut plain = Deframer::default();
+        plain.push(&stream);
+        assert_eq!(
+            Response::decode(&plain.next_payload().unwrap()).unwrap(),
+            Response::ShuttingDown { id: 6 }
+        );
+        let swallowed = plain.next_payload().and_then(|p| Response::decode(&p).ok());
+        assert_ne!(swallowed, Some(Response::Ready { version: 1 }));
+
+        // With it: the whole frame, then `Ready` intact, in one read or in
+        // pieces, with the boundary at the start of a read too.
+        let mut d = Deframer::default();
+        d.push_sessions(&stream, &[boundary]);
+        assert_eq!(
+            Response::decode(&d.next_payload().unwrap()).unwrap(),
+            Response::ShuttingDown { id: 6 }
+        );
+        assert_eq!(
+            Response::decode(&d.next_payload().unwrap()).unwrap(),
+            Response::Ready { version: 1 }
+        );
+        assert!(d.next_payload().is_none());
+
+        let mut d = Deframer::default();
+        d.push_sessions(&stream[..boundary], &[]);
+        assert_eq!(
+            Response::decode(&d.next_payload().unwrap()).unwrap(),
+            Response::ShuttingDown { id: 6 }
+        );
+        d.push_sessions(&stream[boundary..], &[0]);
+        assert_eq!(
+            Response::decode(&d.next_payload().unwrap()).unwrap(),
+            Response::Ready { version: 1 }
+        );
+    }
 
     #[test]
     fn requests_round_trip() {
