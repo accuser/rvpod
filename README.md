@@ -333,7 +333,7 @@ needed:
 
 | | Chromium 153 | Firefox 155 | WebKit 26 (Playwright) |
 | --- | --- | --- | --- |
-| `Atomics.waitAsync` | works | works (older Firefox has none) | exists, but a timed wait often never settles |
+| `Atomics.waitAsync` | works | works (older Firefox has none) | exists, but a timed wait sometimes never settles |
 | OPFS sync handles in a worker | yes | yes | yes, in a persistent profile only |
 | `getDirectory()` on the main thread | yes | yes | no |
 | Second open of a locked file | `NoModificationAllowedError` | `NoModificationAllowedError` | `InvalidStateError` |
@@ -345,14 +345,26 @@ needed:
   (a 200 ms wait), and 3 of 20 timed 20 ms waits took 5 s between them. The
   worker sleeps to the guest's next timer with a timed wait, so the guest
   slept through its timers: the disk boot stalled before probing the disk, and
-  keystrokes echoed late. Timed waits therefore take the same path as a browser
-  with no `waitAsync` at all (`setTimeout`, plus a wake-up message from the page
-  when it writes input; `timedWaitsWork()` in `web/src/ring.ts`). Untimed waits
-  (the page waiting for output) are fine in WebKit and still use `waitAsync`.
-  Every engine takes that path in the test that removes `waitAsync`.
+  keystrokes echoed late. The failure is intermittent, so the worker probes
+  rather than sniffs the browser: at start-up, in a worker of its own beside the
+  boot (the machine's worker is busy with long synchronous steps that would
+  delay a healthy engine's timers too), the page starts 24
+  waits of 10 ms together and 8 more in turn, and every one must settle within
+  250 ms (the probe within 500 ms in all; `probeTimedWaits()` in
+  `web/src/ring.ts`). Until the probe has passed, and for good if it fails,
+  timed sleeps use `setTimeout` plus a wake-up message from the page when it
+  writes input, as a browser with no `waitAsync` does. Untimed waits (the page
+  waiting for output) are unaffected. The verdict is on the page as
+  `data-timed-waits` on `<body>` (`waitasync` or `fallback`); the tests assert
+  `waitasync` in Chromium and Firefox and `fallback` in WebKit, so a change in
+  an engine is noticed (a flaky WebKit passing a probe by luck is under 1 in 50).
+  Every engine takes the fallback in the test that removes `waitAsync`.
 - **Locked files.** A second tab, or a worker not yet dead, gets
-  `NoModificationAllowedError` in Chromium and Firefox and `InvalidStateError`
-  in WebKit; both mean "locked" (`isLocked` in `web/src/opfs.ts`).
+  `NoModificationAllowedError` in Chromium and Firefox, which is taken as a
+  lock. WebKit says `InvalidStateError`, which can mean other things, so it is
+  retried within the same few seconds and, if it persists, reported as a disk in
+  use with the browser's own error kept as the cause and quoted in the message
+  (`web/src/opfs.ts`).
 - **No OPFS in a private window.** WebKit's Private Browsing, which is also
   Playwright's default for WebKit, fails `getDirectory()` with
   "UnknownError: ... unknown transient reason". The page now says so in words
@@ -466,6 +478,11 @@ a normal Safari window (not a Private one, which refuses OPFS: the page says so)
 6. In Safari's Develop menu, Show Web Inspector, the Console should show no
    errors, and Storage should show the page's file system use of a few MiB
    (not 256 MiB).
+
+7. Note what the start-up probe chose: in the Web Inspector console run
+   `document.body.dataset.timedWaits`. Playwright's WebKit gives `fallback`; if
+   Safari gives `waitasync`, say so, since it means Safari's timed waits keep
+   time and the fallback is not needed there.
 
 Note the Safari version, the macOS version and anything that differs from the
 above. The tests in CI cover the same things in WebKit on Linux, so a

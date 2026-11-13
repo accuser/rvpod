@@ -8,6 +8,7 @@ async function bootAndRunUname(
   url: string | undefined,
   label: string,
   isolated: boolean,
+  timedWaits?: "waitasync" | "fallback",
 ): Promise<void> {
   const warnings: string[] = [];
   page.on("console", (message) => {
@@ -45,6 +46,12 @@ async function bootAndRunUname(
   expect(warnings.some((text) => text.includes("not cross-origin isolated"))).toBe(!isolated);
 
   await page.locator("#terminal").click();
+
+  // What the worker's start-up probe chose for timed sleeps. A change here
+  // means an engine's `Atomics.waitAsync` changed, which is worth noticing.
+  if (isolated && timedWaits) {
+    await expect(page.locator("body")).toHaveAttribute("data-timed-waits", timedWaits, { timeout: 10_000 });
+  }
 
   // Input latency: the guest is idle, and each keystroke must wake it and
   // echo promptly. A lost wake-up shows as a character that waits for the
@@ -102,7 +109,12 @@ async function bootAndRunUname(
 }
 
 test("boots the initramfs to a busybox shell and runs uname -m", async ({ page, baseURL }, info) => {
-  await bootAndRunUname(page, `${baseURL}/?boot=initramfs`, info.project.name, !info.project.name.includes("not-isolated"));
+  await bootAndRunUname(page, `${baseURL}/?boot=initramfs`, info.project.name,
+    !info.project.name.includes("not-isolated"),
+    // Chromium and Firefox keep time; WebKit's timed waits are unreliable
+    // (see `probeTimedWaits` in ring.ts), so it takes the fallback.
+    info.project.name.startsWith("webkit") ? "fallback" : "waitasync",
+  );
 });
 
 // Where `Atomics.waitAsync` is missing (older Firefox) or cannot time out
@@ -110,7 +122,7 @@ test("boots the initramfs to a busybox shell and runs uname -m", async ({ page, 
 // message. This takes that path in every engine, whatever it has natively.
 test("boots and takes input without Atomics.waitAsync", async ({ page, baseURL }, info) => {
   test.skip(info.project.name.includes("not-isolated"), "needs the rings");
-  await bootAndRunUname(page, `${baseURL}/?waitasync=off&boot=initramfs`, "no waitAsync", true);
+  await bootAndRunUname(page, `${baseURL}/?waitasync=off&boot=initramfs`, "no waitAsync", true, "fallback");
 });
 
 // A panic in the machine is a wasm trap. The page must say so and stop,

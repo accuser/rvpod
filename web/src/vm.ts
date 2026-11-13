@@ -24,6 +24,7 @@ import type {
   FromWorker,
   StartMessage,
   Stats,
+  TimedWaits,
   ToWorker,
 } from "./protocol.ts";
 import { hasWaitAsync, INPUT_RING_BYTES, OUTPUT_RING_BYTES, Ring } from "./ring.ts";
@@ -96,6 +97,8 @@ export interface VmEvents {
   /** The machine has booted its kernel and is running. */
   onStarted?: (bootMs: number, disk?: DiskInfo) => void;
   onStats?: (stats: Stats) => void;
+  /** The worker's start-up probe of `Atomics.waitAsync` timeouts has finished. */
+  onWaits?: (mode: TimedWaits) => void;
   onExit?: (reason: ExitReason, message?: string) => void;
   /** `reset()` has stopped the machine and is about to delete the overlay and start again. */
   onReset?: () => void;
@@ -135,6 +138,9 @@ export class RvpodVm {
   };
   /** The transport in use, once started. */
   transport?: Transport;
+  /** How the worker sleeps to timers, once its probe has finished (rings only). */
+  timedWaits?: TimedWaits;
+  private probe?: Promise<TimedWaits>;
 
   constructor(
     private readonly options: VmOptions,
@@ -226,6 +232,7 @@ export class RvpodVm {
       };
     }
     this.resetNext = false;
+    if (rings) this.watchProbe(worker, options);
     // The tab may be closed once it is hidden: ask the worker to make the
     // disk durable. Best effort; the guest's own flushes are what count.
     document.addEventListener("visibilitychange", this.onHide);
@@ -245,6 +252,34 @@ export class RvpodVm {
       },
       transfer,
     );
+  }
+
+  /**
+   * Runs the `Atomics.waitAsync` probe in a worker of its own (once per page)
+   * and gives the machine's worker the verdict when it arrives. Until then the
+   * machine sleeps without timed waits, so a slow probe costs nothing.
+   */
+  private watchProbe(worker: Worker, options: VmOptions): void {
+    this.probe ??= new Promise<TimedWaits>((resolve) => {
+      const probe = new Worker(options.workerUrl ?? new URL("worker.js", import.meta.url), {
+        type: "module",
+        name: "rvpod-probe",
+      });
+      const done = (mode: TimedWaits) => {
+        probe.terminate();
+        resolve(mode);
+      };
+      probe.onmessage = (event: MessageEvent<FromWorker>) => {
+        if (event.data.type === "waits") done(event.data.mode);
+      };
+      probe.onerror = () => done("fallback");
+      probe.postMessage({ type: "probe", withoutWaitAsync: options.withoutWaitAsync } satisfies ToWorker);
+    });
+    void this.probe.then((mode) => {
+      this.timedWaits = mode;
+      if (this.worker === worker) worker.postMessage({ type: "probed", ok: mode === "waitasync" } satisfies ToWorker);
+      this.events.onWaits?.(mode);
+    });
   }
 
   /**

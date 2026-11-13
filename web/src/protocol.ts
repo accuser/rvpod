@@ -51,6 +51,10 @@ export type ToWorker =
   | { type: "input"; data: Uint8Array }
   /** The page has written `bytes` of `output` messages to its terminal. */
   | { type: "ack"; bytes: number }
+  /** The probe worker's verdict on timed `Atomics.waitAsync` (see `probeTimedWaits`). */
+  | { type: "probed"; ok: boolean }
+  /** Sent to a worker made only to run the probe, which answers with `waits`. */
+  | { type: "probe"; withoutWaitAsync?: boolean }
   /** Wake the worker: input has landed in the ring while it was asleep. */
   | { type: "wake" }
   /** The page is being hidden: make the disk durable now, as far as possible. */
@@ -108,9 +112,18 @@ export interface DiskInfo {
 /** Why the machine stopped. */
 export type ExitReason = "shutdown" | "reboot" | "stopped" | "error";
 
+/**
+ * How the worker sleeps to a timer: `waitasync` (`Atomics.waitAsync` with a
+ * timeout, which the start-up probe saw keep time) or `fallback`
+ * (`setTimeout` and a wake-up message).
+ */
+export type TimedWaits = "waitasync" | "fallback";
+
 /** Worker to page. */
 export type FromWorker =
   | { type: "started"; bootMs: number; disk?: DiskInfo }
+  /** From the probe worker: which timed waits the engine can be trusted with. */
+  | { type: "waits"; mode: TimedWaits }
   | { type: "stats"; stats: Stats }
   /** Guest output, when there are no rings. */
   | { type: "output"; data: Uint8Array }

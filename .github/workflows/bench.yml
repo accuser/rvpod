@@ -13,7 +13,9 @@ name: Benchmark
 #
 # - nightly, from nightly.yml (which calls this workflow);
 # - by hand from the Actions tab;
-# - on a pull request when it is labelled `bench`.
+# - on a pull request when it is labelled `bench`. GitHub cannot filter a
+#   trigger by label, so adding any other label to a pull request also starts
+#   this workflow, which skips its job at once (a skipped run in the list).
 
 on:
   workflow_call:
@@ -24,9 +26,11 @@ on:
 permissions:
   contents: read
 
+# Each run has a group of its own, so a manual run never cancels the
+# nightly's (or the reverse). Runs are minutes long and rare.
 concurrency:
-  group: bench-${{ github.ref }}
-  cancel-in-progress: true
+  group: bench-${{ github.run_id }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always

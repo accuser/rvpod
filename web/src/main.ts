@@ -145,6 +145,9 @@ const vm = new RvpodVm(
       element("boot").textContent = `kernel loaded in ${(bootMs / 1000).toFixed(2)} s`;
       describeDisk(disk);
     },
+    onWaits: (mode) => {
+      document.body.dataset.timedWaits = mode;
+    },
     onStats: (stats) => {
       showStats(stats);
       showDisk(stats);

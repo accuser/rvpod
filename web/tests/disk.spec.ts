@@ -337,5 +337,11 @@ test("storage costs what was written, not the size of the image", async ({ page 
     `[storage ${info.project.name}] ${(used / 2 ** 20).toFixed(1)} MiB used for ${c.fetched} chunks ` +
       `and a ${(c.overlay / 1024).toFixed(0)} KiB overlay (image: 256 MiB)`,
   );
+  // An absolute bound with plenty of headroom (a boot costs 3 to 7 MiB, and
+  // engines pad differently), and one relative to the image: a sparse layout
+  // costs the image's size, so staying under a quarter of it is the property
+  // that matters, whatever an engine's padding.
+  const IMAGE_BYTES = 256 << 20;
   expect(used).toBeLessThan(48 << 20);
+  expect(used).toBeLessThan(IMAGE_BYTES / 4);
 });

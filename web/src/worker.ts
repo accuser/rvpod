@@ -23,7 +23,7 @@ import type {
   Stats,
   ToWorker,
 } from "./protocol.ts";
-import { Ring } from "./ring.ts";
+import { probeTimedWaits, Ring, setProbeResult, timedWaitsMode } from "./ring.ts";
 import { afterSlice, OutputWindow, Status } from "./schedule.ts";
 
 /** How long one slice should take, in milliseconds of wall time. */
@@ -89,6 +89,15 @@ scope.onmessage = (event: MessageEvent<ToWorker>) => {
   switch (message.type) {
     case "start":
       void boot(message).then((vm) => vm && supervise(vm));
+      break;
+    case "probe":
+      // This worker exists only to run the probe on an idle event loop.
+      if (message.withoutWaitAsync) Reflect.deleteProperty(Atomics, "waitAsync");
+      void probeTimedWaits().then(() => post({ type: "waits", mode: timedWaitsMode() }));
+      break;
+    case "probed":
+      // Until this arrives, timed sleeps use the fallback.
+      setProbeResult(message.ok);
       break;
     case "ack":
       outputWindow.acked(message.bytes);

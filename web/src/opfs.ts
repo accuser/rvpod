@@ -25,10 +25,14 @@
 
 /** Another tab (or a worker not yet dead) holds the disk's files. */
 export class DiskInUseError extends Error {
-  constructor(machine: string) {
+  constructor(machine: string, cause?: unknown) {
+    // The browser's own words stay in the message and as the cause, so a
+    // refusal that was not a lock after all is still diagnosable.
+    const detail = cause instanceof Error ? ` (the browser said ${cause.name}: ${cause.message})` : "";
     super(
       `the disk of machine "${machine}" is open in another tab or window: only one tab can run ` +
-        "a machine at a time. Close the other tab and reload this one",
+        `a machine at a time. Close the other tab and reload this one${detail}`,
+      { cause },
     );
     this.name = "DiskInUseError";
   }
@@ -126,15 +130,21 @@ async function directory(path: string[]): Promise<FileSystemDirectoryHandle> {
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
- * Whether `error` is the browser refusing because another handle is open.
- * Chromium and Firefox say `NoModificationAllowedError`; WebKit says
- * `InvalidStateError` (measured with Playwright's WebKit 26).
+ * Whether `error` is the browser refusing because another handle is open:
+ * `NoModificationAllowedError`, in Chromium and Firefox.
  */
 function isLocked(error: unknown): boolean {
-  return (
-    error instanceof DOMException &&
-    (error.name === "NoModificationAllowedError" || error.name === "InvalidStateError")
-  );
+  return error instanceof DOMException && error.name === "NoModificationAllowedError";
+}
+
+/**
+ * WebKit reports the same refusal as `InvalidStateError` (Playwright's
+ * WebKit 26), a name that can mean other things too. It is retried like a
+ * lock, because a lock that is about to be released does clear, but it is
+ * never taken for one on the name alone: see {@link whileLocked}.
+ */
+function isMaybeLocked(error: unknown): boolean {
+  return error instanceof DOMException && error.name === "InvalidStateError";
 }
 
 /** A deadline shared by every wait of one call. */
@@ -142,7 +152,13 @@ interface Patience {
   deadline: number;
 }
 
-/** Retries `action` while its files are locked, until `patience` runs out. */
+/**
+ * Retries `action` while its files are locked, until `patience` runs out.
+ * `NoModificationAllowedError` is a lock. `InvalidStateError` is retried
+ * too, and if it is still there at the deadline it is reported as a disk in
+ * use (the usual cause, and what WebKit says for a second tab), with the
+ * browser's own error kept as the cause and quoted in the message.
+ */
 async function whileLocked<T>(
   machine: string,
   patience: Patience,
@@ -153,8 +169,8 @@ async function whileLocked<T>(
     try {
       return await action();
     } catch (error) {
-      if (!isLocked(error)) throw error;
-      if (performance.now() >= deadline) throw new DiskInUseError(machine);
+      if (!isLocked(error) && !isMaybeLocked(error)) throw error;
+      if (performance.now() >= deadline) throw new DiskInUseError(machine, error);
       await sleep(100);
     }
   }

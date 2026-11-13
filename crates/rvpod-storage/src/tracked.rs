@@ -221,6 +221,17 @@ impl Tracked {
             return Ok(Start::Damaged);
         }
         self.persisted = self.slots.len();
+        // The data must reach as far as the last entry needs. It is flushed
+        // before its entries, so a shorter file means data was lost or
+        // truncated behind our back, and the units it held would read as
+        // zeros. The last unit of the image may be short.
+        if let Some((slot, &unit)) = self.slots.iter().enumerate().next_back() {
+            let start = u64::try_from(slot).unwrap_or(u64::MAX) * self.unit;
+            let len = self.unit.min(self.image_size - u64::from(unit) * self.unit);
+            if self.data.size()? < start + len {
+                return Ok(Start::Damaged);
+            }
+        }
         // Drop what follows the valid entries, in both files. A stale entry
         // left in the map's tail would otherwise come back to life when the
         // log grows over it; data past the last slot is of units that never
@@ -651,6 +662,47 @@ mod tests {
             // It started afresh: the next open is an ordinary resume.
             assert_eq!(open(&data, &map, KEY).1, Start::Resumed, "{name}");
         }
+    }
+
+    #[test]
+    fn data_shorter_than_the_log_needs_means_a_damaged_map() {
+        let (data, map) = (MemoryStore::new(), MemoryStore::new());
+        let (mut tracked, _) = open(&data, &map, KEY);
+        for u in 0..3 {
+            tracked.write(u * UNIT, &[u as u8 + 1; 4096]).unwrap();
+        }
+        tracked.persist().unwrap();
+        // The data file lost its last slot, as a bad copy or a quota
+        // eviction of part of a file might leave it.
+        let mut cut = data.clone();
+        cut.truncate(2 * UNIT + 100).unwrap();
+        let (tracked, start) = open(&data, &map, KEY);
+        assert_eq!(start, Start::Damaged);
+        assert_eq!(tracked.count(), 0);
+        // Started afresh: an ordinary resume next time.
+        assert_eq!(open(&data, &map, KEY).1, Start::Resumed);
+    }
+
+    #[test]
+    fn a_short_last_unit_does_not_make_the_data_too_short() {
+        // The image's last unit is 100 bytes, so its slot needs only 100.
+        let (data, map) = (MemoryStore::new(), MemoryStore::new());
+        let size = UNIT + 100;
+        let open = || {
+            Tracked::open(
+                Box::new(data.clone()),
+                Box::new(map.clone()),
+                UNIT,
+                size,
+                KEY,
+            )
+            .unwrap()
+        };
+        let (mut tracked, _) = open();
+        tracked.write(UNIT, &[4; 100]).unwrap();
+        tracked.persist().unwrap();
+        assert_eq!(data.clone().size().unwrap(), 100);
+        assert_eq!(open().1, Start::Resumed);
     }
 
     #[test]

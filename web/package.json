@@ -10,7 +10,7 @@
     "typecheck": "tsc --noEmit",
     "serve": "node serve.mjs",
     "test": "playwright test",
-    "test:unit": "node --test tests/schedule.unit.ts",
+    "test:unit": "node --test tests/schedule.unit.ts tests/ring.unit.ts",
     "bench": "playwright test --config playwright.bench.config.ts"
   },
   "dependencies": {

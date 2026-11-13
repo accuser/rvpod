@@ -116,18 +116,13 @@ jobs:
           RVPOD_REQUIRE_LINUX: 1
         run: cargo test --release -p rvpod-machine --test linux_boot -- --nocapture --test-threads 1
 
-  # The same suite in each engine: Playwright's Chromium, Firefox and WebKit
-  # on Linux. Playwright's WebKit is not Safari (see "Checking in Safari" in
-  # the README), but it is the same engine and finds what is engine-specific.
-  browser:
-    name: Browser (${{ matrix.browser }})
+  # The wasm module, the web bundle and the chunked root disk, built once for
+  # the engine jobs below (rather than three times, once in each).
+  web:
+    name: Build the web package
     runs-on: ubuntu-24.04
     needs: linux
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        browser: [chromium, firefox, webkit]
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - name: Install toolchain from rust-toolchain.toml
@@ -177,12 +172,67 @@ jobs:
       - name: Install the web package
         working-directory: web
         run: npm ci
-      - name: Type-check and bundle
+      - name: Type-check, test and bundle
         working-directory: web
         run: |
           npx tsc --noEmit
           npm run test:unit
           npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-build
+          path: |
+            web/pkg/
+            web/dist/
+            target/web/rootfs/
+          if-no-files-found: error
+          retention-days: 3
+
+  # The same suite in each engine: Playwright's Chromium, Firefox and WebKit
+  # on Linux. Playwright's WebKit is not Safari (see "Checking in Safari" in
+  # the README), but it is the same engine and finds what is engine-specific.
+  browser:
+    name: Browser (${{ matrix.browser }})
+    runs-on: ubuntu-24.04
+    needs: web
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
+    steps:
+      - uses: actions/checkout@v5
+
+      # The kernel and initramfs, from the same cache as above. If it has
+      # been evicted since the `linux` job ran, build them here.
+      - name: Restore the guest kernel, initramfs and root disk
+        id: guest
+        uses: actions/cache/restore@v4
+        with:
+          path: target/linux
+          key: linux-${{ runner.os }}-${{ hashFiles('scripts/build-linux.sh', 'scripts/build-rootfs.sh', 'guest/**', 'crates/rvpod-agent/**', 'crates/rvpod-agent-protocol/**', '.cargo/config.toml') }}
+      - name: Build the kernel, initramfs and root disk (cache miss)
+        if: steps.guest.outputs.cache-hit != 'true'
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          sudo apt-get update -q
+          sudo apt-get install -y -q gcc-riscv64-linux-gnu bc flex bison libelf-dev cpio e2fsprogs fakeroot
+          bash scripts/build-linux.sh
+          bash scripts/build-rootfs.sh
+
+      # The wasm module, bundle and chunked disk the `web` job made.
+      - uses: actions/download-artifact@v5
+        with:
+          name: web-build
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install the web package
+        working-directory: web
+        run: npm ci
       - name: Install ${{ matrix.browser }}
         working-directory: web
         run: npx playwright install --with-deps ${{ matrix.browser }}

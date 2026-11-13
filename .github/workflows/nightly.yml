@@ -155,7 +155,10 @@ jobs:
 
   report:
     name: Report a failure
-    needs: [plan, testfloat, guest, bench]
+    # Not `bench`: it records figures, so a failure there (a browser download
+    # gone, a hosted runner timing out) is for the run's own page and must
+    # not open the "Nightly CI is failing" issue.
+    needs: [plan, testfloat, guest]
     if: failure() && github.event_name == 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
