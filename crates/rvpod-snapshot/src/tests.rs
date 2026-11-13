@@ -259,6 +259,146 @@ fn compressed_ram_that_passes_its_checksum_but_will_not_decode_is_an_error() {
     drop(disk);
 }
 
+/// Every way of checking RAM restores the same machine, reports the same
+/// steps in the same order, and a skipped check still refuses a snapshot of
+/// the wrong size before touching anything.
+#[test]
+fn every_ram_check_restores_the_same_machine_and_reports_its_phases() {
+    let (mut a, disk_a) = machine(ID);
+    a.run(1000, |_| {});
+    disk_a.clone().write(5000, &[1, 2, 3]).unwrap();
+    let bytes = snapshot_of(&a, &disk_a);
+    for ram in [
+        RamCheck::TwoPass,
+        RamCheck::Retain(0),
+        RamCheck::Retain(4096),
+        RamCheck::Retain(1 << 30),
+        RamCheck::Skip,
+    ] {
+        let (mut b, disk_b) = machine(ID);
+        b.load_raw(RAM_BASE + 0x8000, &[0xee; 100]).unwrap();
+        let mut phases = Vec::new();
+        Snapshot::parse(&bytes)
+            .unwrap()
+            .restore_with(
+                &mut b,
+                &mut [DiskSlot {
+                    slot: 0,
+                    disk: &mut disk_b.clone(),
+                }],
+                RestoreOptions {
+                    ram,
+                    ram_is_zero: false,
+                },
+                &mut |phase| phases.push(phase),
+            )
+            .unwrap();
+        assert_eq!(
+            phases,
+            [
+                Phase::Checked,
+                Phase::RamChecked,
+                Phase::OverlaysImported,
+                Phase::StateApplied,
+                Phase::RamWritten
+            ],
+            "{ram:?}"
+        );
+        assert_eq!(
+            fingerprint(&a, &disk_a),
+            fingerprint(&b, &disk_b),
+            "{ram:?}"
+        );
+    }
+}
+
+/// With the check skipped, a frame that will not decode is found while RAM
+/// is written, which is after the machine has changed: the error says so, and
+/// the other checks (the layout, the section's shape) still come first.
+#[test]
+fn a_skipped_check_finds_a_bad_frame_late_but_still_finds_it() {
+    let (a, _disk_a) = machine(ID);
+    let state = a.save_state().unwrap();
+    let mut damaged = ram::encode(a.ram(), &PureRust);
+    let n = damaged.len();
+    damaged[n - 6..].fill(0xee);
+    let forged = encode_container(
+        EMULATOR_VERSION,
+        &[
+            (META, state.layout),
+            (HART, state.hart),
+            (PLAT, state.platform),
+            (VIRT, state.devices),
+            (RAM, damaged),
+            (
+                DISK,
+                disks::encode(
+                    &[disks::Disk {
+                        slot: 0,
+                        base_id: ID,
+                        image_size: base_image().len() as u64,
+                        delta: &OverlayDelta::default(),
+                    }],
+                    &PureRust,
+                ),
+            ),
+        ],
+    );
+    let (mut b, disk_b) = machine(ID);
+    let mut phases = Vec::new();
+    let result = Snapshot::parse(&forged).unwrap().restore_with(
+        &mut b,
+        &mut [DiskSlot {
+            slot: 0,
+            disk: &mut disk_b.clone(),
+        }],
+        RestoreOptions {
+            ram: RamCheck::Skip,
+            ram_is_zero: false,
+        },
+        &mut |phase| phases.push(phase),
+    );
+    assert!(
+        matches!(result, Err(Error::Decompress { what: "RAM", .. })),
+        "{result:?}"
+    );
+    assert_eq!(
+        phases.last(),
+        Some(&Phase::StateApplied),
+        "found after the state was applied"
+    );
+}
+
+/// A host that knows RAM is all zero need not clear it: the restore leaves
+/// out-of-snapshot pages alone. (And one that is wrong sees stale bytes,
+/// which is why the option is the caller's to claim.)
+#[test]
+fn a_machine_known_to_have_zero_ram_is_not_cleared_page_by_page() {
+    let (a, disk_a) = machine(ID);
+    let bytes = snapshot_of(&a, &disk_a);
+    let stale = RAM_BASE + 0x20_0000 - 4096;
+    for (ram_is_zero, cleared) in [(false, true), (true, false)] {
+        let (mut b, disk_b) = machine(ID);
+        b.load_raw(stale, &[0xcc; 4096]).unwrap();
+        Snapshot::parse(&bytes)
+            .unwrap()
+            .restore_with(
+                &mut b,
+                &mut [DiskSlot {
+                    slot: 0,
+                    disk: &mut disk_b.clone(),
+                }],
+                RestoreOptions {
+                    ram: RamCheck::TwoPass,
+                    ram_is_zero,
+                },
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(b.ram() == a.ram(), cleared, "ram_is_zero {ram_is_zero}");
+    }
+}
+
 #[test]
 fn restoring_fills_the_machines_own_ram_without_reallocating_it() {
     let (a, disk_a) = machine(ID);

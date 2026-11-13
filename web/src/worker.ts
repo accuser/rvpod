@@ -11,20 +11,38 @@
  * the numbering in `schedule.ts` must match it (a Rust test checks).
  */
 
-import init, { lastPanic, WebVm } from "../pkg/rvpod_web.js";
+import init, { lastPanic, stateIdentity, WebVm } from "../pkg/rvpod_web.js";
 import { ChunkFetcher } from "./disk.ts";
-import { closeFiles, installFiles, openDiskFiles } from "./opfs.ts";
+import { cachedSnapshot, cacheSnapshot, closeFiles, installFiles, openDiskFiles } from "./opfs.ts";
+import type { DiskFileIds } from "./opfs.ts";
 import type {
+  BootReport,
+  ColdReason,
   DiskInfo,
+  DiskSpec,
   ExitReason,
   FromWorker,
   Opening,
+  RamCheck,
+  RestoreTimings,
+  Reseed,
+  SnapshotSpec,
   StartMessage,
   Stats,
   ToWorker,
 } from "./protocol.ts";
 import { probeTimedWaits, Ring, setProbeResult, timedWaitsMode } from "./ring.ts";
 import { afterSlice, OutputWindow, Status } from "./schedule.ts";
+import {
+  coldNote,
+  type Descriptor,
+  hex,
+  type Machine,
+  parseDescriptor,
+  ramCheckCode,
+  reasonOfKind,
+  refusal,
+} from "./snapshot.ts";
 
 /** How long one slice should take, in milliseconds of wall time. */
 const TARGET_SLICE_MS = 4;
@@ -53,6 +71,9 @@ let pendingOutput: Uint8Array | undefined;
 /** Flow control for output sent by message. */
 const outputWindow = new OutputWindow(OUTPUT_WINDOW_BYTES);
 let crashForTesting = false;
+let stopAfterRestore = false;
+let trapDuringRestore = false;
+let failReseed = false;
 let exitPosted = false;
 /** Fetches the root disk's chunks, if the machine has a disk. */
 let fetcher: ChunkFetcher | undefined;
@@ -63,16 +84,18 @@ let diskFailure: string | undefined;
 /** The machine, for a flush request that arrives between slices. */
 let liveVm: WebVm | undefined;
 let currentStats: (() => Stats) | undefined;
+/** A cold-booted guest's agent has not said `Ready` yet: keep its channel read until it does. */
+let watchAgent = false;
 
 function post(message: FromWorker, transfer: Transferable[] = []): void {
   scope.postMessage(message, transfer);
 }
 
 /** Tells the page the machine is finished. Only the first call counts. */
-function postExit(reason: ExitReason, message?: string, stats?: Stats): void {
+function postExit(reason: ExitReason, message?: string, stats?: Stats, restoreTrap?: boolean): void {
   if (exitPosted) return;
   exitPosted = true;
-  post({ type: "exit", reason, message, stats });
+  post({ type: "exit", reason, message, stats, restoreTrap });
 }
 
 // Backstops: whatever escapes, the page must hear about it instead of
@@ -191,7 +214,16 @@ function deliverInput(vm: WebVm): boolean {
  * ring is full, or (without a ring) too much is unacknowledged.
  */
 function deliverOutput(vm: WebVm): void {
-  const fresh = vm.takeOutput();
+  let fresh = vm.takeOutput();
+  if (hostNotes.length > 0) {
+    // The worker's own notes (how the machine came up) go first, in the
+    // same stream as the guest's output, so the two cannot arrive out of order.
+    const joined = new Uint8Array(hostNotes.length + fresh.length);
+    joined.set(hostNotes);
+    joined.set(fresh, hostNotes.length);
+    fresh = joined;
+    hostNotes = new Uint8Array(0);
+  }
   let bytes = fresh;
   if (pendingOutput) {
     bytes = new Uint8Array(pendingOutput.length + fresh.length);
@@ -219,20 +251,112 @@ async function drainPendingOutput(vm: WebVm): Promise<void> {
   }
 }
 
+/** The overlay states `WebVm.overlayState` returns. */
+const OVERLAY_STATES = ["empty", "imported", "used"] as const;
+
+/** Why a start could not go on and the page must be told (not a reason to cold boot). */
+class StartFailure extends Error {}
+
 /**
- * Loads the module and boots the guest. Kept apart from the run loop so the
- * start message, and with it the kernel and initramfs buffers (tens of MB),
- * is out of scope once the guest has them. Returns `undefined` after
- * reporting a failure.
+ * The wasm trapped (or JavaScript threw) while a snapshot was being restored
+ * or the guest reseeded. Unlike an `Err` from Rust, this leaves the module's
+ * state unknown, so the worker is abandoned and the page starts another.
+ */
+class RestoreTrap extends Error {}
+
+/** A reason to boot cold, found while trying to restore. */
+class ColdBoot extends Error {
+  constructor(
+    readonly reason: ColdReason,
+    readonly detail: string,
+    /**
+     * The restore began, so the machine and the overlay may be half done:
+     * the machine is discarded and a fresh one booted. False for a reason
+     * found before anything was touched.
+     */
+    readonly discard = false,
+  ) {
+    super(detail);
+  }
+}
+
+/** Fetches `url` with a short patience, for the small things a start waits for. */
+async function fetchBytes(url: string, what: string): Promise<Uint8Array> {
+  const response = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+  if (!response.ok) throw new Error(`${what}: HTTP ${response.status}`);
+  return new Uint8Array(await response.arrayBuffer());
+}
+
+async function sourceBytes(source: string | ArrayBuffer): Promise<Uint8Array> {
+  return typeof source === "string" ? fetchBytes(source, source) : new Uint8Array(source);
+}
+
+/** Text the worker puts in the terminal's stream, in order with the guest's own output. */
+let hostNotes = new Uint8Array(0);
+function hostNote(text: string): void {
+  const bytes = new TextEncoder().encode(`\x1b[2mrvpod: ${text}\x1b[0m\r\n`);
+  const joined = new Uint8Array(hostNotes.length + bytes.length);
+  joined.set(hostNotes);
+  joined.set(bytes, hostNotes.length);
+  hostNotes = joined;
+}
+
+/** Everything a machine needs that is fetched or opened before it can exist. */
+interface Prepared {
+  files?: DiskFileIds;
+  manifest?: Uint8Array;
+  /** The descriptor's text, or why there is none. */
+  descriptor?: { value?: Descriptor; why?: string; ms: number };
+}
+
+/**
+ * Starts everything that can go in parallel: the module (already awaited by
+ * the caller), the root disk's files and manifest, and the snapshot's
+ * descriptor. Opening the disk's files is what a reset deletes, so it must
+ * not wait on anything that could fail.
+ */
+async function prepare(message: StartMessage): Promise<Prepared> {
+  const spec = message.disk;
+  if (!spec) return {};
+  installFiles();
+  const wantsSnapshot = message.snapshot?.enabled === true;
+  const descriptor = wantsSnapshot ? loadDescriptor(message.snapshot as SnapshotSpec) : undefined;
+  const [files, manifest, loaded] = await Promise.all([
+    openDiskFiles(spec.machine, spec.name, spec.reset === true),
+    fetchBytes(spec.manifestUrl, "the disk's manifest"),
+    descriptor,
+  ]);
+  return { files, manifest, descriptor: loaded };
+}
+
+async function loadDescriptor(spec: SnapshotSpec): Promise<NonNullable<Prepared["descriptor"]>> {
+  const begun = performance.now();
+  try {
+    const text = new TextDecoder().decode(await fetchBytes(spec.descriptorUrl, "the snapshot's descriptor"));
+    return { value: parseDescriptor(text), ms: performance.now() - begun };
+  } catch (error) {
+    return { why: String(error instanceof Error ? error.message : error), ms: performance.now() - begun };
+  }
+}
+
+/**
+ * Loads the module and starts the guest, from a snapshot if one fits and
+ * from the kernel if not. Kept apart from the run loop so the start message
+ * (and with it any kernel and initramfs buffers, tens of MB) is out of scope
+ * once the guest has them. Returns `undefined` after reporting a failure.
  */
 async function boot(message: StartMessage): Promise<WebVm | undefined> {
   const begun = performance.now();
-  let vm: WebVm;
+  let vm: WebVm | undefined;
   let diskInfo: DiskInfo | undefined;
+  let report: BootReport;
   try {
     if (message.withoutWaitAsync) Reflect.deleteProperty(Atomics, "waitAsync");
     crashForTesting = message.crashForTesting === true;
-    await init({ module_or_path: message.wasmUrl });
+    stopAfterRestore = message.stopAfterRestoreForTesting === true;
+    trapDuringRestore = message.trapDuringRestoreForTesting === true;
+    failReseed = message.failReseedForTesting === true;
+    const wasm = await init({ module_or_path: message.wasmUrl });
     if (message.rings) {
       inputRing = new Ring(message.rings.input);
       outputRing = new Ring(message.rings.output);
@@ -240,54 +364,305 @@ async function boot(message: StartMessage): Promise<WebVm | undefined> {
     // Every file the disk needs is opened now, before the machine exists:
     // opening is asynchronous, and the machine's disk is synchronous.
     const spec = message.disk;
-    const files = spec
-      ? (installFiles(), await openDiskFiles(spec.machine, spec.name, spec.reset === true))
-      : undefined;
-    vm = new WebVm(message.ramMiB);
-    if (spec && files) {
-      const flags = vm.attachDisk(
-        new Uint8Array(spec.manifest),
-        files.cacheData,
-        files.cacheMap,
-        files.overlayData,
-        files.overlayMap,
-      );
-      diskInfo = {
-        overlay: OPENINGS[flags & 3] ?? "damaged",
-        cache: OPENINGS[(flags >> 2) & 3] ?? "damaged",
-        cleared: spec.reset === true,
-      };
-      fetcher = new ChunkFetcher(vm, spec.chunkBaseUrl, {
-        progress: () => {
-          kicked = true;
-          wake?.();
-          // The page's counters follow the fetches, a few times a second.
-          if (fetcher?.due(250) && currentStats) post({ type: "stats", stats: currentStats() });
-        },
-        fatal: (message) => {
-          diskFailure ??= message;
-          stopping = true;
-          wake?.();
-        },
-      }, spec.fetchTimeoutMs);
+    const prepared = await prepare(message);
+    const make = (): WebVm => {
+      const fresh = new WebVm(message.ramMiB);
+      if (spec && prepared.files && prepared.manifest) {
+        const f = prepared.files;
+        const flags = fresh.attachDisk(prepared.manifest, f.cacheData, f.cacheMap, f.overlayData, f.overlayMap, f.overlayState);
+        diskInfo ??= {
+          overlay: OPENINGS[flags & 3] ?? "damaged",
+          cache: OPENINGS[(flags >> 2) & 3] ?? "damaged",
+          cleared: spec.reset === true,
+        };
+      }
+      return fresh;
+    };
+    vm = make();
+    if (spec && prepared.manifest) startFetcher(vm, message);
+    const found = spec ? OVERLAY_STATES[vm.overlayState()] : undefined;
+    const memory = () => (wasm as { memory: WebAssembly.Memory }).memory.buffer.byteLength;
+    const ram = message.ramMiB * 1024 * 1024;
+
+    let cold: ColdBoot | undefined;
+    let discardedBytes: number | undefined;
+    let restored: { timings: RestoreTimings; reseed: Reseed; memory: BootReport["memory"] } | undefined;
+    const snapshot = message.snapshot;
+    // A boot that will not try a snapshot starts fetching its kernel now.
+    const early = !spec || !snapshot?.enabled || snapshot.failedBefore ? sourceBytes(message.kernel) : undefined;
+    if (!spec) cold = new ColdBoot("no-disk", "no root disk, so no snapshot");
+    else if (snapshot?.failedBefore) {
+      cold = new ColdBoot("restore-failed", snapshot.failedBefore);
+    } else if (!snapshot || !snapshot.enabled) cold = new ColdBoot("disabled", "snapshots are turned off");
+    else {
+      try {
+        restored = await restoreSnapshot(vm, snapshot, prepared, message.ramMiB, memory, ram);
+      } catch (error) {
+        if (!(error instanceof ColdBoot)) throw error;
+        cold = error;
+        if (error.discard) {
+          // The overlay and the machine may be half restored: discard both.
+          // The overlay is the host's (a restore only starts over one that
+          // is), so the fresh machine empties it below and boots from the
+          // base image. Never a half restore.
+          fetcher?.close();
+          fetcher = undefined;
+          vm.free();
+          vm = make();
+          startFetcher(vm, message);
+        }
+      }
     }
-    vm.boot(
-      new Uint8Array(message.kernel),
-      message.initrd ? new Uint8Array(message.initrd) : new Uint8Array(0),
-      message.cmdline,
-    );
+
+    if (restored) {
+      report = {
+        mode: "restored",
+        restore: restored.timings,
+        reseed: restored.reseed,
+        memory: restored.memory,
+        totalMs: 0,
+      };
+      hostNote("restored from a snapshot; no cold boot");
+    } else if (cold) {
+      // A cold boot starts from the base image: an overlay that holds only
+      // what a restore put there (the page died after importing, or the
+      // restore failed) is emptied first. The guest's own is never touched.
+      if (spec && vm.overlayState() === 1) {
+        discardedBytes = currentOverlayBytes(vm);
+        vm.discardImportedOverlay();
+      }
+      const kernel = await (early ?? sourceBytes(message.kernel));
+      const initrd = message.initrd ? await sourceBytes(message.initrd) : new Uint8Array(0);
+      vm.boot(kernel, initrd, message.cmdline);
+      watchAgent = true;
+      report = { mode: "cold", reason: cold.reason, detail: cold.detail, discardedBytes, totalMs: 0 };
+      if (cold.reason !== "disabled" && cold.reason !== "no-disk") hostNote(coldNote(cold.reason, cold.detail));
+    } else {
+      throw new Error("no way to start the machine");
+    }
+    report.overlay = found;
+    report.totalMs = performance.now() - begun;
   } catch (error) {
     closeFiles();
     // These two have messages written for the person at the page.
     const plain =
       error instanceof Error && (error.name === "DiskInUseError" || error.name === "StorageUnavailableError");
     const why = plain ? (error as Error).message : String(error);
-    postExit("error", `could not start: ${why}`);
+    postExit("error", `could not start: ${why}`, undefined, error instanceof RestoreTrap);
     return undefined;
   }
   liveVm = vm;
-  post({ type: "started", bootMs: performance.now() - begun, disk: diskInfo });
+  post({ type: "started", bootMs: performance.now() - begun, disk: diskInfo, boot: report });
   return vm;
+}
+
+/** Starts fetching the root disk's chunks for `vm`. */
+function startFetcher(vm: WebVm, message: StartMessage): void {
+  const spec = message.disk as DiskSpec;
+  fetcher = new ChunkFetcher(
+    vm,
+    spec.chunkBaseUrl,
+    {
+      progress: () => {
+        kicked = true;
+        wake?.();
+        // The page's counters follow the fetches, a few times a second.
+        if (fetcher?.due(250) && currentStats) post({ type: "stats", stats: currentStats() });
+      },
+      fatal: (message) => {
+        diskFailure ??= message;
+        stopping = true;
+        wake?.();
+      },
+    },
+    spec.fetchTimeoutMs,
+  );
+}
+
+/** The default way to check RAM, chosen by measurement (see the README). */
+const DEFAULT_RAM_CHECK: RamCheck = "skip";
+const DEFAULT_RETAIN_MIB = 32;
+/** How long the guest has to answer a reseed, in wall time. */
+const RESEED_TIMEOUT_MS = 20_000;
+
+/**
+ * Restores the snapshot into `vm`, reseeds the guest, and runs it until its
+ * agent has answered; the guest has had nothing else said to it. Throws
+ * [`ColdBoot`] with the reason if the snapshot cannot or could not be used.
+ */
+async function restoreSnapshot(
+  vm: WebVm,
+  spec: SnapshotSpec,
+  prepared: Prepared,
+  ramMiB: number,
+  memory: () => number,
+  ram: number,
+): Promise<{ timings: RestoreTimings; reseed: Reseed; memory: BootReport["memory"] }> {
+  const loaded = prepared.descriptor;
+  if (!loaded?.value) throw new ColdBoot("unavailable", loaded?.why ?? "no descriptor");
+  const descriptor = loaded.value;
+  const state = vm.overlayState();
+  const machine: Machine = {
+    identity: stateIdentity(),
+    diskId: vm.diskIdentity() ?? "",
+    ramMiB,
+    overlay: OVERLAY_STATES[state] ?? "used",
+  };
+  const refused = refusal(descriptor, machine);
+  if (refused) throw new ColdBoot(refused.reason, refused.detail);
+
+  // The snapshot itself: OPFS if it is there (and still hashes right), else
+  // the network, kept for next time.
+  const fetchBegun = performance.now();
+  let bytes: Uint8Array | undefined;
+  let source: RestoreTimings["source"] = "cache";
+  let verifyMs = 0;
+  const verify = async (candidate: Uint8Array): Promise<boolean> => {
+    const t = performance.now();
+    const ok =
+      candidate.length === descriptor.bytes &&
+      hex(await crypto.subtle.digest("SHA-256", candidate as BufferSource)) === descriptor.sha256;
+    verifyMs += performance.now() - t;
+    return ok;
+  };
+  const cached = await cachedSnapshot(descriptor.sha256);
+  if (cached && (await verify(cached))) bytes = cached;
+  if (!bytes) {
+    source = "network";
+    const url = new URL(descriptor.file, spec.descriptorUrl).href;
+    let fetched: Uint8Array;
+    try {
+      fetched = await fetchBytes(url, "the snapshot");
+    } catch (error) {
+      throw new ColdBoot("unavailable", String(error instanceof Error ? error.message : error));
+    }
+    if (!(await verify(fetched))) {
+      throw new ColdBoot(
+        "damaged",
+        `the snapshot's size or SHA-256 does not match its descriptor (${fetched.length} bytes, expected ${descriptor.bytes})`,
+      );
+    }
+    bytes = fetched;
+    // Kept for the next load, off the critical path of this one.
+    void cacheSnapshot(descriptor.sha256, fetched);
+  }
+  const fetchMs = performance.now() - fetchBegun - verifyMs;
+
+  const check = spec.check ?? DEFAULT_RAM_CHECK;
+  const before = memory();
+  const callBegun = performance.now();
+  let marks: number[];
+  // From here the machine and the overlay change; if this worker dies the
+  // page starts another that does not try again.
+  post({ type: "stage", stage: "restoring" });
+  try {
+    marks = Array.from(vm.restore(bytes, ramCheckCode(check), spec.retainMiB ?? DEFAULT_RETAIN_MIB, check === "two-pass"));
+    if (trapDuringRestore) vm.panicForTesting();
+  } catch (error) {
+    // Rust's errors arrive as strings. An `Error` is a trap (the build aborts
+    // on panic) or a bug: the module cannot be trusted with another machine.
+    if (error instanceof Error) throw new RestoreTrap(error.message);
+    const [kind, ...rest] = String(error instanceof Error ? error.message : error).split("|");
+    // Whatever the reason, the restore had begun: the machine and the
+    // overlay are discarded and a fresh machine boots.
+    throw new ColdBoot(reasonOfKind(kind ?? ""), rest.join("|") || String(kind), true);
+  }
+  const restoreMs = performance.now() - callBegun;
+  if (stopAfterRestore) throw new StartFailure("stopped after the restore, as the test asked");
+  const [layout = 0, checked = 0, imported = 0, applied = 0, written = 0] = marks;
+
+  // Reseed before anything else talks to the guest: the saved kernel
+  // randomness is the same for every restore of this snapshot.
+  const reseedBegun = performance.now();
+  const entropy = crypto.getRandomValues(new Uint8Array(64));
+  let reseed: Reseed | undefined;
+  try {
+    vm.beginReseed(entropy);
+    reseed = await runUntilReseeded(vm);
+  } catch (error) {
+    if (error instanceof Error && error.name === "RuntimeError") throw new RestoreTrap(error.message);
+    throw new ColdBoot("reseed-failed", String(error instanceof Error ? error.message : error), true);
+  }
+  const reseedMs = performance.now() - reseedBegun;
+  // The prompt the shell printed was in the console when the snapshot was
+  // taken, and is not in this terminal. A newline makes the shell print a
+  // fresh one, itself, so the page shows what the guest says and nothing is
+  // invented.
+  messageInput.unshift(new Uint8Array([13]));
+
+  return {
+    timings: {
+      descriptorMs: loaded.ms,
+      fetchMs,
+      source,
+      verifyMs,
+      layoutMs: layout,
+      checkMs: checked - layout,
+      overlayMs: imported - checked,
+      stateMs: applied - imported,
+      writeMs: written - applied,
+      restoreMs,
+      reseedMs,
+      bytes: bytes.length,
+      check,
+    },
+    reseed,
+    memory: { before, after: memory(), ram },
+  };
+}
+
+/** Bytes the overlay holds now. */
+function currentOverlayBytes(vm: WebVm): number {
+  return vm.diskStats()[3] ?? 0;
+}
+
+/**
+ * Runs the restored guest until its agent has answered the reseed, serving
+ * its disk meanwhile. Nothing is delivered to the guest's console, and no
+ * input is read, until this returns: the page cannot type into a guest that
+ * has not been reseeded.
+ */
+async function runUntilReseeded(vm: WebVm): Promise<Reseed> {
+  const deadline = performance.now() + RESEED_TIMEOUT_MS;
+  let steps = 200_000;
+  let typed = false;
+  while (performance.now() < deadline) {
+    const status = vm.run(steps);
+    fetcher?.pump();
+    const storageError = fetcher ? vm.diskError() : undefined;
+    if (storageError) throw new Error(`the disk's storage failed: ${storageError}`);
+    if (diskFailure) throw new Error(diskFailure);
+    if (status === Status.Error || status === Status.Shutdown || status === Status.Reboot) {
+      throw new Error(`the guest stopped (${vm.error() || status})`);
+    }
+    for (;;) {
+      const event = vm.pollAgent();
+      if (event === 0) break;
+      if ((event & 15) === 3 && !failReseed) return { credited: (event & 16) !== 0, reseeded: (event & 32) !== 0 };
+      if (event === 4) throw new Error(`the guest's agent refused the reseed: ${vm.agentError()}`);
+      // A `Ready` or a `Pong` here would be the agent talking out of turn;
+      // ignored, and the wait goes on.
+    }
+    if (failReseed) {
+      // The test's guest writes to its disk while it is being reseeded (a
+      // journal commit would), and then the reseed fails.
+      if (!typed) {
+        vm.consoleInput(new TextEncoder().encode("echo host-phase > /host-phase; sync\r"));
+        typed = true;
+      }
+      if ((vm.diskStats()[3] ?? 0) > 0) throw new Error("the reseed failed, as the test asked");
+    }
+    if (status === Status.Waiting) {
+      const waitStart = performance.now();
+      await new Promise((resolve) => setTimeout(resolve, Math.min(vm.waitMs(), 50)));
+      vm.advanceTime(performance.now() - waitStart);
+    } else if (status === Status.Idle) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    } else {
+      await yieldNow();
+    }
+  }
+  throw new Error(`the guest's agent did not answer within ${RESEED_TIMEOUT_MS / 1000} s`);
 }
 
 /** The outcome of a run. */
@@ -391,6 +766,14 @@ async function runLoop(
       break;
     }
     progress.busyMs += took;
+    if (watchAgent) {
+      for (let event = vm.pollAgent(); event !== 0; event = vm.pollAgent()) {
+        if (event === 1) {
+          watchAgent = false;
+          post({ type: "agent", event: "ready" });
+        }
+      }
+    }
     if (status === Status.Slice) {
       // Aim for TARGET_SLICE_MS, changing by at most a factor of two a time
       // so one slow slice (a page fault, a GC) does not swing the size.

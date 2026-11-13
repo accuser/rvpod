@@ -85,7 +85,7 @@ test("benchmark: boot to the prompt, cold and warm, and a fixed workload", async
 
   // Cold: nothing in this context's OPFS.
   const cold = {
-    promptSeconds: await secondsToPrompt(page, () => page.goto("/")),
+    promptSeconds: await secondsToPrompt(page, () => page.goto("/?snapshot=off")),
     kernelLoadedSeconds: NaN,
     chunksFetched: 0,
     bytesFetched: 0,

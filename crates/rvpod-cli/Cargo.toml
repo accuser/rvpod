@@ -31,5 +31,9 @@ rvpod-agent-protocol.workspace = true
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 zstd = "0.13"
 
+[dev-dependencies]
+# The browser's machine, to check it against the snapshot builder natively.
+rvpod-web.workspace = true
+
 [lints]
 workspace = true

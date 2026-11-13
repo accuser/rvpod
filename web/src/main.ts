@@ -10,8 +10,10 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 
-import type { DiskInfo, Stats } from "./protocol.ts";
+import type { BootReport, DiskInfo, Stats } from "./protocol.ts";
+import { resolveParams } from "./params.ts";
 import { probeTimedWaits } from "./ring.ts";
+import { coldNote } from "./snapshot.ts";
 import { RvpodVm } from "./vm.ts";
 
 declare global {
@@ -51,8 +53,49 @@ function showStats(stats: Stats): void {
   data.wallMs = stats.wallMs.toFixed(2);
 }
 
+/**
+ * What the address may say depends on where the page is served from: see
+ * `params.ts`. On a deployment only `?snapshot=off` is read; the assets come
+ * from `<meta name="rvpod-base">`.
+ */
+const params = resolveParams({
+  search: location.search,
+  hostname: location.hostname,
+  origin: location.origin,
+  href: location.href,
+  meta: (name) => document.querySelector<HTMLMetaElement>(`meta[name="${name}"]`)?.content,
+});
+document.body.dataset.params = params.mode;
+document.body.dataset.paramsIgnored = params.ignored.join(",");
+if (params.ignored.length > 0) {
+  console.warn(`rvpod: ignored the address's ${params.ignored.join(", ")} (see params.ts for what a page honours)`);
+}
+
+/**
+ * Where the boot assets are. By default the dev server's own paths; with a
+ * base (`<meta name="rvpod-base">` in the page, which the deploy sets, or
+ * `?base=` on a development page) the same files are looked for under it:
+ * `Image`, `initramfs.cpio`, `rootfs/manifest.json` and `snapshot/snapshot.json`.
+ * Each can still be set on its own (`?kernel=`, `?disk=`, `?snapshot=`) on a
+ * development page, to an allowed origin. A base on
+ * another origin must send CORS headers, and `Cross-Origin-Resource-Policy:
+ * cross-origin` for a page that is cross-origin isolated.
+ */
+const base = (
+  params.get("base") ??
+  document.querySelector<HTMLMetaElement>('meta[name="rvpod-base"]')?.content ??
+  ""
+).replace(/\/+$/, "");
+const under = (path: string, dev: string) => (base ? `${base}/${path}` : dev);
+const KERNEL_URL = params.get("kernel") ?? under("Image", "/assets/Image");
+const INITRD_URL = under("initramfs.cpio", "/assets/initramfs.cpio");
 /** The manifest `scripts/chunk-rootfs.sh` makes and the dev server serves. */
-const MANIFEST_URL = "/disk/manifest.json";
+const MANIFEST_URL = params.get("disk") ?? under("rootfs/manifest.json", "/disk/manifest.json");
+/** The descriptor `scripts/build-snapshot.sh` makes beside the snapshot. */
+const snapshotParam = params.get("snapshot");
+const SNAPSHOT_ENABLED = snapshotParam !== "off";
+const SNAPSHOT_URL =
+  snapshotParam && snapshotParam !== "off" ? snapshotParam : under("snapshot/snapshot.json", "/snapshot/snapshot.json");
 const DISK_CMDLINE = "console=ttyS0 earlycon=sbi root=/dev/vda rw init=/sbin/rvpod-init";
 
 function showDisk(stats: Stats): void {
@@ -77,6 +120,51 @@ function showDisk(stats: Stats): void {
   data.writeMs = disk.storage.writeMs.toFixed(2);
 }
 
+/** The seconds a figure of milliseconds is, for the header. */
+function seconds(ms: number): string {
+  return (ms / 1000).toFixed(2);
+}
+
+/** Says how this machine came up: restored from a snapshot, or cold booted and why. */
+function describeStart(report: BootReport | undefined): void {
+  if (!report) return;
+  const data = document.body.dataset;
+  data.start = report.mode;
+  data.reason = report.reason ?? "";
+  data.timings = JSON.stringify(report);
+  data.overlayState = report.overlay ?? "";
+  if (report.mode === "restored" && report.restore) {
+    const r = report.restore;
+    element("start").textContent =
+      `restored from snapshot in ${seconds(report.totalMs)} s ` +
+      `(${(r.bytes / 1e6).toFixed(1)} MB from ${r.source === "cache" ? "OPFS" : "the network"}, ` +
+      `restore ${seconds(r.restoreMs)} s, reseed ${seconds(r.reseedMs)} s)`;
+    data.reseed = report.reseed ? `${report.reseed.credited ? "credited" : "mixed"},${report.reseed.reseeded ? "reseeded" : "queued"}` : "";
+    if (report.memory) {
+      data.wasmMemoryBefore = String(report.memory.before);
+      data.wasmMemoryAfter = String(report.memory.after);
+    }
+  } else {
+    element("start").textContent = coldNote(report.reason ?? "disabled", report.detail);
+  }
+}
+
+/** The prompt, as the guest prints it, for the time-to-prompt figure. */
+const PROMPT = "rvpod# ";
+let promptSeen = false;
+let promptTail = "";
+/** Watches guest output for the first prompt and records when it appeared. */
+function watchForPrompt(bytes: Uint8Array): void {
+  if (promptSeen) return;
+  promptTail = (promptTail + new TextDecoder("latin1").decode(bytes)).slice(-4096);
+  if (!promptTail.includes(PROMPT)) return;
+  promptSeen = true;
+  // Milliseconds since the navigation began: what a visitor waited.
+  const ms = performance.now();
+  document.body.dataset.promptMs = ms.toFixed(0);
+  element("start").textContent += ` \u2013 prompt after ${seconds(ms)} s`;
+}
+
 function showNotice(text: string): void {
   element("notice").textContent = text;
 }
@@ -99,7 +187,6 @@ function describeDisk(info: DiskInfo | undefined): void {
   document.body.dataset.cache = info.cache;
 }
 
-const params = new URLSearchParams(location.search);
 // Boot from the root disk when the dev server has its manifest, unless asked
 // for the initramfs.
 const wantDisk = params.get("boot") !== "initramfs";
@@ -121,13 +208,24 @@ addEventListener("resize", () => fit.fit());
 
 const vm = new RvpodVm(
   {
-    kernel: "/assets/Image",
-    initrd: fromDisk ? undefined : "/assets/initramfs.cpio",
+    kernel: KERNEL_URL,
+    initrd: fromDisk ? undefined : INITRD_URL,
     disk: fromDisk
       ? {
           manifestUrl: MANIFEST_URL,
           machine: params.get("machine") ?? "default",
           fetchTimeoutMs: params.has("fetchtimeout") ? Number(params.get("fetchtimeout")) : undefined,
+        }
+      : undefined,
+    snapshot: fromDisk
+      ? {
+          descriptorUrl: SNAPSHOT_URL,
+          enabled: SNAPSHOT_ENABLED,
+          check: ["two-pass", "retain", "skip"].find((c) => c === params.get("snapshotcheck")) as
+            | "two-pass"
+            | "retain"
+            | "skip"
+            | undefined,
         }
       : undefined,
     cmdline: fromDisk ? DISK_CMDLINE : undefined,
@@ -138,13 +236,23 @@ const vm = new RvpodVm(
     wasmUrl: "/dist/rvpod_web_bg.wasm",
     withoutWaitAsync: params.get("waitasync") === "off",
     crashForTesting: params.get("crash") === "1",
+    stopAfterRestoreForTesting: params.get("stopafterrestore") === "1",
+    trapDuringRestoreForTesting: params.get("traprestore") === "1",
+    failReseedForTesting: params.get("reseedfail") === "1",
     transport: params.get("transport") === "messages" ? "messages" : "auto",
   },
   {
-    onStarted: (bootMs, disk) => {
+    onStarted: (bootMs, disk, report) => {
       setState("running");
-      element("boot").textContent = `kernel loaded in ${(bootMs / 1000).toFixed(2)} s`;
+      element("boot").textContent =
+        report?.mode === "restored"
+          ? `restored in ${(bootMs / 1000).toFixed(2)} s`
+          : `kernel loaded in ${(bootMs / 1000).toFixed(2)} s`;
       describeDisk(disk);
+      describeStart(report);
+    },
+    onAgent: (event) => {
+      document.body.dataset.agent = event;
     },
     onWaits: (mode) => {
       document.body.dataset.timedWaits = mode;
@@ -153,14 +261,26 @@ const vm = new RvpodVm(
       showStats(stats);
       showDisk(stats);
     },
-    onReset: () => term.reset(),
+    onReset: () => {
+      term.reset();
+      // The next machine's prompt is the one that counts.
+      promptSeen = false;
+      promptTail = "";
+      delete document.body.dataset.promptMs;
+    },
     onExit: (reason, message) => {
       setState(reason === "error" ? "error" : "stopped");
       term.write(`\r\n\x1b[33mrvpod: ${reason}${message ? `: ${message}` : ""}\x1b[0m\r\n`);
     },
   },
 );
-vm.attach(term);
+vm.attach({
+  write: (data, callback) => {
+    watchForPrompt(data);
+    term.write(data, callback);
+  },
+  onData: (listener) => term.onData(listener),
+});
 window.rvpodDemo = { term, vm, probeTimedWaits };
 
 const resetButton = element("reset") as HTMLButtonElement;

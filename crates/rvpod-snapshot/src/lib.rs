@@ -117,6 +117,64 @@ pub fn identity_of(version: &str) -> &str {
     version.split(' ').next().unwrap_or(version)
 }
 
+/// How a restore treats RAM's zstd frames.
+///
+/// A restore proves RAM good before it changes anything, so that a damaged
+/// snapshot leaves the machine as it was. Decoding a frame is most of what a
+/// restore costs, so how it is proved is a choice with a price in time or in
+/// memory (measured in the browser; see the README's "Snapshots").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RamCheck {
+    /// Decode every frame into a scratch buffer to prove it, then decode it
+    /// again into RAM. Twice the decoding, and no memory beyond one stretch.
+    #[default]
+    TwoPass,
+    /// As [`RamCheck::TwoPass`], but keep the decoded stretches of the first
+    /// pass, up to this many bytes, and copy them in rather than decoding
+    /// them again. Only the stretches past the budget are decoded twice. The
+    /// kept bytes are freed when the restore ends, though in WebAssembly the
+    /// memory they occupied stays with the instance.
+    Retain(usize),
+    /// Do not decode before changing anything: only check that the section is
+    /// well formed and the right size. For a host that has already proved the
+    /// whole file intact (the browser checks its SHA-256 against a manifest).
+    /// A frame that then fails to decode is an error after the machine has
+    /// been changed, which [`Snapshot::restore_with`] documents: the machine
+    /// must be discarded.
+    Skip,
+}
+
+/// What [`Snapshot::restore_with`] is doing, reported as each step finishes
+/// so a host can time them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// The machine's layout and the disks' identities and sizes have been
+    /// checked.
+    Checked,
+    /// RAM's frames have been decoded once to prove them (immediately after
+    /// [`Phase::Checked`] when the check is skipped).
+    RamChecked,
+    /// The disks' overlays have been replaced.
+    OverlaysImported,
+    /// The machine's own state has been applied.
+    StateApplied,
+    /// RAM has been written.
+    RamWritten,
+}
+
+/// How a restore proceeds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RestoreOptions {
+    pub ram: RamCheck,
+    /// The machine's RAM has never been written, so it is all zero. Pages
+    /// the snapshot leaves out then need no clearing, and are not even read:
+    /// reading a 256 MiB RAM to find that it is zero costs more than writing
+    /// the 12 MiB that is not, and in WebAssembly it makes the engine commit
+    /// the memory. The caller must be sure: if RAM is not zero, the restored
+    /// guest has stale bytes in the pages the snapshot says are zero.
+    pub ram_is_zero: bool,
+}
+
 /// The virtio device ID of a disk.
 const VIRTIO_BLOCK: u32 = 2;
 
@@ -567,6 +625,27 @@ impl<'a> Snapshot<'a> {
     /// not; [`Error::Corrupt`] or [`Error::Decompress`] if a section does
     /// not decode; [`Error::Storage`] if a disk's storage fails.
     pub fn restore(&self, machine: &mut Machine, disks: &mut [DiskSlot<'_>]) -> Result<(), Error> {
+        self.restore_with(machine, disks, RestoreOptions::default(), &mut |_| {})
+    }
+
+    /// [`Snapshot::restore`], choosing how RAM is checked and reporting each
+    /// step to `on_phase`.
+    ///
+    /// With [`RamCheck::Skip`] a frame that will not decode is found only
+    /// while RAM is being written, after the overlays and the machine's state
+    /// have been replaced: the error is then [`Error::Decompress`], and the
+    /// machine is half restored. Discard it. (The same is true of any error
+    /// [`Error::Storage`] from a restore that reached the RAM write.)
+    ///
+    /// # Errors
+    /// As [`Snapshot::restore`].
+    pub fn restore_with(
+        &self,
+        machine: &mut Machine,
+        disks: &mut [DiskSlot<'_>],
+        options: RestoreOptions,
+        on_phase: &mut dyn FnMut(Phase),
+    ) -> Result<(), Error> {
         machine.check_layout(self.meta).map_err(Error::Machine)?;
         let entries = disks::parse(self.disk).map_err(|error| Error::Corrupt {
             section: "DISK",
@@ -601,10 +680,13 @@ impl<'a> Snapshot<'a> {
             }
         }
 
+        on_phase(Phase::Checked);
         // Check everything before changing anything. RAM is decoded once into
-        // a scratch buffer to prove every frame good; it is then written into
-        // the machine's own buffer, which is never reallocated.
-        let ram = ram::check(self.ram, machine.ram().len())?;
+        // a scratch buffer to prove every frame good (unless the host asked
+        // not to); it is then written into the machine's own buffer, which is
+        // never reallocated.
+        let ram = ram::check(self.ram, machine.ram().len(), options.ram)?;
+        on_phase(Phase::RamChecked);
         let deltas = entries
             .iter()
             .map(disks::Entry::delta)
@@ -633,15 +715,19 @@ impl<'a> Snapshot<'a> {
                 return Err(Error::Storage(e));
             }
         }
+        on_phase(Phase::OverlaysImported);
         if let Err(e) = machine.restore_state(&state) {
             let all = targets.len();
             rollback(&mut targets, all, &before);
             return Err(Error::Machine(e));
         }
-        // The frames all decoded in the check above, so this fails only if
-        // the host is out of memory; the machine is then not usable, and the
-        // caller must discard it (as for `Error::Storage`).
-        ram.write(machine.ram_mut())?;
+        on_phase(Phase::StateApplied);
+        // The frames all decoded in the check above (unless it was skipped),
+        // so this fails only if the host is out of memory; the machine is
+        // then not usable, and the caller must discard it (as for
+        // `Error::Storage`).
+        ram.write(machine.ram_mut(), options.ram_is_zero)?;
+        on_phase(Phase::RamWritten);
         Ok(())
     }
 }

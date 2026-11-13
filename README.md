@@ -370,7 +370,7 @@ container:
   `/dev/urandom` instead (mixed in, not credited) and the `Reseeded` response
   says which happened. `rvpod linux --restore` and `snapshot::restore` do this;
   `snapshot::restore_unseeded` does not, for tests that need the state as saved,
-  and the browser host (phase 6b) must do the same. The test restores one
+  and the browser host does the same (see "Restoring in the browser"). The test restores one
   snapshot twice and shows `head -c 32 /dev/urandom` differs between the two,
   and that without the reseed it is identical. What this covers: everything the
   guest draws from the kernel after the reseed. What it does not: processes that
@@ -430,7 +430,9 @@ the directories.
 The page boots Alpine from the root disk, with 256 MiB of RAM, when the
 manifest is there. `?boot=initramfs` boots the initramfs instead (512 MiB,
 unpacked into RAM), as does a missing manifest. `?ram=N` sets the RAM in MiB,
-`?machine=NAME` picks another machine's overlay. A cold boot to a prompt takes
+`?machine=NAME` picks another machine's overlay. (These parameters, like the
+other developer knobs, are read only on a development page: see "What the address
+may say".) A cold boot to a prompt takes
 about 4 to 5 s in each engine and fetches 13 chunks, 3.4 MB; the page's header
 shows the speed in MIPS (see "Speed" below), the chunks fetched and cached, and
 the size of the overlay.
@@ -453,6 +455,157 @@ How it works:
   `postMessage`; the page header says which is in use. `?transport=messages`
   forces the fallback.
 - **Entropy.** virtio-rng is fed from `crypto.getRandomValues`.
+
+#### Restoring in the browser
+
+`bash scripts/build-snapshot.sh` (after `chunk-rootfs.sh`) boots the guest
+natively over the *chunked* disk, with the devices the browser attaches (the
+disk in slot 0 with serial `rvpod-disk0`, virtio-rng, and the agent channel,
+which the browser attaches on cold boots too), waits for the shell's prompt,
+runs `sync`, and writes `target/web/snapshot/snapshot.bin` plus
+`snapshot.json`, a descriptor (`rvpod snapshot --json`) with the emulator's
+identity, the disk's manifest id, the RAM size, and the file's size and SHA-256.
+The dev server serves them under `/snapshot/`. `?snapshot=off` skips them.
+The base URL, `<meta name="rvpod-base" content="https://host/path/">` (set by
+the deploy), takes every boot asset, including `snapshot/snapshot.json` and the
+file beside it, from elsewhere, so a CDN can host them.
+
+**What the address may say.** A link is written by someone else, so a deployed
+page is configured only by its own `<meta>` tags (`web/src/params.ts`). The only
+public URL parameter is `?snapshot=off` (it turns an optimisation off for the
+visitor who follows the link, names no asset and changes nothing they have
+kept). Every other parameter (`base`, `kernel`, `disk`, `snapshot=URL`, `boot`,
+`ram`, `machine`, `snapshotcheck`, `transport`, `waitasync`, and the test hooks
+`crash`, `stopafterrestore`, `traprestore`, `reseedfail`, `fetchtimeout`) is read
+only when the page is served from `localhost`, `127.0.0.1` or `[::1]`, or its
+own `<meta name="rvpod-dev" content="1">` says it is a development page; and even
+then an asset URL must be on the page's own origin or one listed in
+`<meta name="rvpod-base-allow" content="https://a.example https://b.example">`.
+Parameters that are ignored are logged, and listed in `data-params-ignored`. A native test
+(`cargo test --release -p rvpod-cli --test browser_machine`) checks that the
+browser's machine has the builder's layout, and that a builder snapshot restores
+in it.
+
+The worker's flow:
+
+1. Make the machine and attach the disk; fetch the disk manifest and
+   `snapshot.json` in parallel. The kernel is fetched only for a cold boot.
+2. Compare the descriptor with the machine, in this order, and cold boot at the
+   first mismatch with a note saying which: the emulator's identity, the root
+   disk's identity, RAM size, then the overlay (below). A snapshot that cannot
+   be used is not downloaded.
+3. Fetch the snapshot (from the OPFS cache, keyed by its hash, else the network),
+   check its SHA-256 against the descriptor's with `crypto.subtle`, and let the
+   Rust decoder check its header, layout and disk record again. The descriptor
+   is only a hint; the file is what is trusted.
+4. Restore: check the sections, import the disk delta, apply the state, write
+   RAM in place (`WebAssembly.Memory` does not grow by a second copy).
+5. Reseed: 64 bytes from `crypto.getRandomValues` go to the agent before
+   anything else talks to the guest, and the worker waits for `Reseeded`.
+   The page exposes what the agent did in a `data-reseed` attribute (`credited,reseeded`).
+6. Run. The worker sends one Enter, so the guest's own shell prints its own
+   prompt over the restored screen, and the user sees a usable prompt without
+   typing. This is the guest speaking, not the host drawing a prompt: the shell
+   is at its prompt in the snapshot, and a newline asks it to print another.
+
+Any failure after the restore began (a bad checksum found late, a failed reseed,
+a storage error) discards the machine and its overlay changes, makes a fresh
+machine, and cold boots, with a note. There is no half-restored machine.
+
+**The overlay policy.** A snapshot holds the disk changes the guest had made by
+then, so restoring it replaces the disk's. The page therefore restores only over
+a *pristine* overlay: one just created, reset or empty. A one-byte marker in
+OPFS says `P` (pristine, written durably before the snapshot's delta is
+imported) or `U` (used, written durably before the guest's first write
+reaches the disk). An empty overlay is always pristine; a non-empty overlay with
+no marker, from before this existed, counts as used. A used overlay always cold
+boots, keeping the user's changes, with the note "the disk holds changes from an
+earlier session"; Reset deletes the overlay and the next load restores again.
+Details that matter:
+
+- Nothing about the marker is cached. Every guest write looks at the record as
+  it is now (a cached "already marked" flag went stale when a restore wrote `P`
+  over a leftover `U`, and the restored guest's writes then went unrecorded and
+  were wiped by the next load). A leftover `U` on an overlay with no blocks (a
+  new root disk emptied it, or the page died between the record and the first
+  block) is cleared when the disk is attached.
+- The *host phase*: between the restore and the answer to the reseed the guest
+  is not yet the user's, and what it writes (a journal commit) is the host's.
+  Writes then leave the record at `P`; the first write after `Reseeded` records
+  `U`. A reseed that fails after the guest wrote therefore leaves an overlay the
+  cold boot may empty (the page says how many bytes it threw away), and the next
+  load can restore.
+- If the page dies between the import and the first run, the overlay holds the
+  delta marked `P`: the next load either restores the same snapshot again, or,
+  if it cannot, empties the imported overlay before cold booting, so it is never
+  mistaken for the user's work.
+- If the worker traps in the wasm while restoring (a bug, or a forged snapshot),
+  that wasm instance is never used again: the page starts a fresh worker with the
+  snapshot disabled and says why.
+
+**Return visits.** Once the guest has written to the disk in a session, later
+loads cold boot (about 4 s) until Reset: the snapshot serves the first visit and
+a clean start. To make an *idle* session stay pristine the guest does not write
+on its own account: `guest/init` remounts the root `noatime` (the first exec of
+a binary otherwise dirties its inode) and sets `HISTFILE=/dev/null` (busybox's
+shell appends every command line to `~/.ash_history`, a disk write per command,
+so merely typing made the overlay used). Nothing else runs in the guest (no
+syslog, no cron), and the agent writes nothing. A load, 30 s idle, typing `ls`
+and `echo`, and a reload still takes the snapshot path (the Playwright test
+"an idle session stays pristine"). Anything the user saves is a write, and
+makes the overlay theirs. The proper fix for return visits is *per-user
+snapshots* (a snapshot taken from the user's own session, restored with their
+own overlay): a later phase, and a known gap below.
+
+**Measurements** (`web/bench/restore.spec.ts`; Playwright's engines on Linux;
+median of 7 warm loads, the snapshot already cached in OPFS; ms):
+
+| Engine | Cold boot to prompt | First visit (fetch) | Warm, prompt | of which worker | RAM check | RAM write | reseed |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Chromium | 3751 | 666 | 439 | 294 | 0 | 69 | 11 |
+| Firefox | 4673 | 1365 | 610 | 361 | 0 | 90 | 7 |
+| WebKit | 4159 | 1062 | 454 | 306 | 0 | 80 | 8 |
+
+Those are with the default RAM check, `skip`. "Prompt" is from navigation to the
+prompt on screen, so it includes loading the page and the wasm module; the
+phase 6 criterion (a shell within 2 s of load with a warm cache) is met with a
+large margin in all three, and is measured, not gated.
+
+**Checking RAM, and the double decode.** RAM is compressed in 4 KiB-page runs
+and decoding it takes time. Rather than a restore that fails half-way, the
+decoder can decode twice: once to check the whole section, once to write it.
+Three ways were measured (Chromium / Firefox / WebKit, warm prompt in ms, memory
+growth of `WebAssembly.Memory` over the restore):
+
+| Mode | Chromium | Firefox | WebKit | Memory growth |
+| --- | --- | --- | --- | --- |
+| `two-pass` (decode twice) | 530 | 689 | 512 | 7.9 MiB |
+| `retain` (keep the first pass's pages, to 32 MiB) | 470 | 615 | 489 | 19.3 MiB |
+| `skip` (default) | 439 | 610 | 454 | 7.4 MiB |
+
+`skip` is chosen: the file's SHA-256 and every section's CRC32 are verified
+before any byte is applied, and any failure while writing discards the machine
+and cold boots (tested with bytes damaged behind an honest hash), so the extra
+pass buys nothing the discard does not already give. It saves 50 to 90 ms and
+no memory. `?snapshotcheck=two-pass|retain|skip` selects the others. Separately,
+a fresh machine's RAM is known to be zero, so writing a snapshot skips scanning
+256 MiB of zero pages (that scan alone was 216 ms of the write phase). Memory
+is asserted, not assumed: the Playwright test checks that `WebAssembly.Memory`
+grows by far less than the 256 MiB of RAM.
+
+**Known gaps.**
+
+- *Per-user snapshots* are the proper fix for return visits. Today the one
+  published snapshot is only restored over a pristine overlay, so a user who has
+  saved anything cold boots (about 4 s) on every later visit until Reset.
+  Snapshotting the user's own session, with their overlay, would restore it
+  whole. It needs somewhere to put it (the browser's OPFS is the obvious
+  place) and a way to take it safely; it is not part of 6b.
+- The reseed covers what the guest draws from the kernel afterwards; processes
+  that derived randomness before the snapshot keep it. The snapshot guest runs
+  almost nothing.
+- There is no RTC, so the guest's calendar date is that of snapshot time.
+- The guest keeps no shell history (`HISTFILE=/dev/null`; see "Return visits").
 
 #### The root disk
 
