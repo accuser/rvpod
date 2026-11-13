@@ -43,6 +43,13 @@ async function bootAndRunUname(
     .toBe(true);
   const bootSeconds = (Date.now() - loaded) / 1000;
 
+  // The early boot log (SBI earlycon) ends lines with a bare "\n". Without
+  // the terminal's `convertEol` it staircases across the screen, so a line
+  // would start with spaces instead of at column 0.
+  const earlyLine = (await screenLines(page)).find((line) => line.includes("Unpacking initramfs"));
+  expect(earlyLine, "the early boot log").toBeDefined();
+  expect(earlyLine).toMatch(/^\[/);
+
   // Which path the console took is part of what is being tested.
   await expect(page.locator("body")).toHaveAttribute(
     "data-transport",

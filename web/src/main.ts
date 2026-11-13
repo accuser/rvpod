@@ -45,7 +45,10 @@ function showStats(stats: Stats): void {
 }
 
 const params = new URLSearchParams(location.search);
-const term = new Terminal({ convertEol: false, cursorBlink: true, fontSize: 14 });
+// `convertEol`: the early boot log (SBI earlycon) ends lines with a bare
+// "\n", which the guest's tty has not yet translated, so without it the
+// log staircases across the terminal.
+const term = new Terminal({ convertEol: true, cursorBlink: true, fontSize: 14 });
 const fit = new FitAddon();
 term.loadAddon(fit);
 term.open(element("terminal"));

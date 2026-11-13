@@ -21,7 +21,14 @@
 import type { ExitReason, FromWorker, Stats, ToWorker } from "./protocol.ts";
 import { hasWaitAsync, INPUT_RING_BYTES, OUTPUT_RING_BYTES, Ring } from "./ring.ts";
 
-/** The part of an xterm.js `Terminal` that rvpod uses. */
+/**
+ * The part of an xterm.js `Terminal` that rvpod uses.
+ *
+ * Embedders should create the terminal with `convertEol: true`: the guest's
+ * early boot log (SBI earlycon) ends lines with a bare `\n`, before the
+ * guest's tty driver translates them, and without it the log staircases
+ * across the terminal.
+ */
 export interface TerminalLike {
   /**
    * Writes guest output. `callback` must be called once the terminal has
