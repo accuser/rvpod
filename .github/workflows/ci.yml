@@ -30,6 +30,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets
       - run: cargo clippy --workspace --all-targets --target wasm32-wasip1
       - run: cargo clippy -p rvpod-agent --target riscv64gc-unknown-linux-musl
+      - run: cargo clippy -p rvpod-web --target wasm32-unknown-unknown
 
   test:
     name: Test (native and wasm32-wasip1)
@@ -114,3 +115,72 @@ jobs:
         env:
           RVPOD_REQUIRE_LINUX: 1
         run: cargo test --release -p rvpod-machine --test linux_boot -- --nocapture --test-threads 1
+
+  browser:
+    name: Browser (Chromium)
+    runs-on: ubuntu-24.04
+    needs: linux
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+
+      # The same key as the `linux` job's, so the guest is built once. This
+      # job only restores: if it saved too, a miss here would cache a guest
+      # without the root disk under the key `linux` uses.
+      - name: Restore the guest kernel and initramfs
+        id: guest
+        uses: actions/cache/restore@v4
+        with:
+          path: target/linux
+          key: linux-${{ runner.os }}-${{ hashFiles('scripts/build-linux.sh', 'scripts/build-rootfs.sh', 'guest/**', 'crates/rvpod-agent/**', 'crates/rvpod-agent-protocol/**', '.cargo/config.toml') }}
+      - name: Build the kernel and initramfs (cache miss)
+        if: steps.guest.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q gcc-riscv64-linux-gnu bc flex bison libelf-dev cpio e2fsprogs fakeroot
+          bash scripts/build-linux.sh
+
+      # wasm-bindgen's CLI must match the crate's pin exactly; build-web.sh
+      # installs it if it is missing or the wrong version.
+      - name: Cache wasm-bindgen-cli
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/wasm-bindgen
+            ~/.cargo/bin/wasm-bindgen-test-runner
+            ~/.cargo/bin/wasm2es6js
+          key: wasm-bindgen-cli-${{ runner.os }}-${{ hashFiles('crates/rvpod-web/Cargo.toml') }}
+      - name: Build the wasm module
+        run: bash scripts/build-web.sh
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install the web package
+        working-directory: web
+        run: npm ci
+      - name: Type-check and bundle
+        working-directory: web
+        run: |
+          npx tsc --noEmit
+          npm run build
+      - name: Install Chromium
+        working-directory: web
+        run: npx playwright install --with-deps chromium
+      - name: Boot to a shell in Chromium (cross-origin isolated, and not)
+        working-directory: web
+        run: npx playwright test
+      - name: Upload traces and screenshots
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-results
+          path: |
+            web/test-results/
+            web/playwright-report/
+          if-no-files-found: ignore

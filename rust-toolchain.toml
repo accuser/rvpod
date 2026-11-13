@@ -1,5 +1,5 @@
 [toolchain]
 channel = "1.97.0"
 components = ["rustfmt", "clippy"]
-targets = ["wasm32-wasip1", "riscv64gc-unknown-linux-musl"]
+targets = ["wasm32-wasip1", "wasm32-unknown-unknown", "riscv64gc-unknown-linux-musl"]
 profile = "minimal"

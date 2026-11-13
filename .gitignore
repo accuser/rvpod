@@ -3,3 +3,8 @@
 .DS_Store
 /.guest-build
 __pycache__/
+/web/node_modules/
+/web/pkg/
+/web/dist/
+/web/test-results/
+/web/playwright-report/
