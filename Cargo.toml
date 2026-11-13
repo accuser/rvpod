@@ -16,6 +16,7 @@ rvpod-devices = { path = "crates/rvpod-devices" }
 rvpod-storage = { path = "crates/rvpod-storage" }
 rvpod-sbi = { path = "crates/rvpod-sbi" }
 rvpod-state = { path = "crates/rvpod-state" }
+rvpod-snapshot = { path = "crates/rvpod-snapshot" }
 rvpod-machine = { path = "crates/rvpod-machine" }
 rvpod-agent-protocol = { path = "crates/rvpod-agent-protocol" }
 

@@ -1,0 +1,513 @@
+//! Building and restoring snapshots natively: the host side of
+//! `rvpod snapshot` and `rvpod linux --restore`.
+//!
+//! The builder boots the guest until its agent says `Ready`, has it `sync`
+//! the disks, and writes the snapshot. For that to be sound the guest's disk
+//! must not be the image file itself: Alpine mounts its root read-write, so
+//! booting changes the superblock and the journal, and the guest's RAM
+//! describes the disk *with* those changes. So every disk goes through a
+//! copy-on-write layer ([`CowDisk`] over the image, or a [`ChunkedDisk`] over
+//! in-memory stores seeded from a chunk directory); the image on the host is
+//! never written, and the snapshot carries the blocks the guest wrote. A
+//! restore recreates that overlay over the same image, which it checks by
+//! identity (the chunk manifest's id; for a plain image, the id of its
+//! chunking at the default chunk size, so the same image has the same
+//! identity either way).
+//!
+//! After a restore the guest's agent does not send `Ready` again: a host
+//! sends `Ping` and waits for `Pong` ([`Agent`]).
+
+use std::fs::File;
+use std::io::BufReader;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use rvpod_agent_protocol::{Deframer, Request, Response, frame};
+use rvpod_devices::virtio::Rng;
+use rvpod_devices::virtio::Block;
+use rvpod_machine::{LinuxImage, Machine, Outcome};
+use rvpod_snapshot::{Compressor, DiskSlot, Snapshot};
+use rvpod_storage::manifest::to_hex;
+use rvpod_storage::{
+    ChunkedDisk, CowDisk, DEFAULT_CHUNK_KIB, DiskFiles, Manifest, MemoryStore, OverlayDisk, Shared,
+    chunk_image,
+};
+
+use crate::host::{FileDisk, OsEntropy};
+
+/// Steps between the host's looks at the machine while it waits.
+const SLICE: u64 = 500_000;
+
+/// Where a disk's base image comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiskSource {
+    /// A raw image file, read-only underneath a copy-on-write layer.
+    Image(String),
+    /// A directory made by `rvpod chunk-image`: `manifest.json` and
+    /// `chunks/<sha256>`.
+    Chunked(String),
+}
+
+/// One disk to attach.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiskSpec {
+    pub source: DiskSource,
+    /// The device is read-only: the guest's writes are refused.
+    pub read_only: bool,
+}
+
+/// A disk as the host holds it while the machine owns the device.
+#[derive(Debug)]
+pub enum HostDisk {
+    Cow(Shared<CowDisk>),
+    Chunked {
+        disk: Shared<ChunkedDisk>,
+        chunks: PathBuf,
+    },
+}
+
+impl HostDisk {
+    /// Opens the disk for `spec`, and makes the virtio-blk device for it.
+    fn open(spec: &DiskSpec, index: usize) -> Result<(Self, Block), String> {
+        let id = format!("rvpod-disk{index}");
+        match &spec.source {
+            DiskSource::Image(path) => {
+                let base = FileDisk::open(path, true)?;
+                let identity = image_identity(path)?;
+                let disk = Shared::new(CowDisk::new(Box::new(base), identity));
+                let block = Block::new(Box::new(disk.clone()), spec.read_only, &id);
+                Ok((Self::Cow(disk), block))
+            }
+            DiskSource::Chunked(dir) => {
+                let manifest = Path::new(dir).join("manifest.json");
+                let bytes = std::fs::read(&manifest)
+                    .map_err(|e| format!("{}: {e}", manifest.display()))?;
+                let manifest = Manifest::parse(&bytes).map_err(|e| format!("{dir}: {e}"))?;
+                let (disk, _) = ChunkedDisk::open(
+                    manifest,
+                    DiskFiles {
+                        cache_data: Box::new(MemoryStore::new()),
+                        cache_map: Box::new(MemoryStore::new()),
+                        overlay_data: Box::new(MemoryStore::new()),
+                        overlay_map: Box::new(MemoryStore::new()),
+                    },
+                )
+                .map_err(|e| format!("{dir}: {e}"))?;
+                let disk = Shared::new(disk);
+                let block = Block::new(Box::new(disk.clone()), spec.read_only, &id);
+                Ok((
+                    Self::Chunked {
+                        disk,
+                        chunks: Path::new(dir).join("chunks"),
+                    },
+                    block,
+                ))
+            }
+        }
+    }
+
+    /// A handle for the snapshot code to export or replace the overlay.
+    fn overlay(&self) -> Box<dyn OverlayDisk> {
+        match self {
+            Self::Cow(disk) => Box::new(disk.clone()),
+            Self::Chunked { disk, .. } => Box::new(disk.clone()),
+        }
+    }
+
+    /// Fetches the chunks the disk is waiting for and kicks the guest's
+    /// request, as the browser's worker does. Nothing to do for a disk
+    /// whose data is all at hand.
+    fn serve(&self, machine: &mut Machine, slot: usize) -> Result<(), String> {
+        let Self::Chunked { disk, chunks } = self else {
+            return Ok(());
+        };
+        let wanted = disk.lock().take_wanted();
+        for index in wanted {
+            let Some(name) = disk.lock().chunk_name(index) else {
+                continue;
+            };
+            let path = chunks.join(&name);
+            let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            disk.lock()
+                .supply(index, &bytes)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            machine.kick_virtio(slot, 0);
+        }
+        Ok(())
+    }
+}
+
+/// The identity of a plain image: its chunk manifest's id at the default
+/// chunk size. Reads the whole file, so it takes a moment for a large one.
+///
+/// # Errors
+/// The path and the reason it could not be read or is not a whole number of
+/// 4 KiB blocks.
+pub fn image_identity(path: &str) -> Result<[u8; 32], String> {
+    let file = File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    let size = file.metadata().map_err(|e| format!("{path}: {e}"))?.len();
+    let made = chunk_image(BufReader::new(file), size, DEFAULT_CHUNK_KIB, |_, _| Ok(()))
+        .map_err(|e| format!("{path}: {e}"))?;
+    Ok(*made.manifest.id())
+}
+
+/// A machine and the host's handles on its disks (slot `n` is
+/// `disks[n]`).
+#[derive(Debug)]
+pub struct Board {
+    pub machine: Machine,
+    pub disks: Vec<HostDisk>,
+}
+
+impl Board {
+    /// A machine with `ram_mib` MiB, the disks of `specs` in the first
+    /// slots, then an entropy source, then the agent channel: the layout a
+    /// snapshot taken here is restored into.
+    ///
+    /// # Errors
+    /// A disk that cannot be opened.
+    pub fn new(ram_mib: usize, specs: &[DiskSpec]) -> Result<Self, String> {
+        let mut machine = Machine::new(ram_mib << 20);
+        let mut disks = Vec::new();
+        for (index, spec) in specs.iter().enumerate() {
+            let (disk, block) = HostDisk::open(spec, index)?;
+            machine
+                .add_virtio(Box::new(block))
+                .map_err(|e| e.to_string())?;
+            disks.push(disk);
+        }
+        match OsEntropy::open() {
+            Ok(source) => {
+                machine
+                    .add_virtio(Box::new(Rng::new(Box::new(source))))
+                    .map_err(|e| e.to_string())?;
+            }
+            Err(e) => eprintln!("rvpod: no virtio-rng device: /dev/urandom: {e}"),
+        }
+        machine.add_agent_channel().map_err(|e| e.to_string())?;
+        Ok(Self { machine, disks })
+    }
+
+    /// Runs the machine for one slice and serves what its disks wait for.
+    ///
+    /// # Errors
+    /// A chunk that cannot be read or does not verify.
+    pub fn pump(&mut self) -> Result<Outcome, String> {
+        let outcome = self.machine.run(SLICE, |_| {});
+        serve_all(&self.disks, &mut self.machine)?;
+        Ok(outcome)
+    }
+
+    /// Handles the snapshot code uses to export or replace each disk's
+    /// overlay.
+    fn overlays(&self) -> Vec<Box<dyn OverlayDisk>> {
+        self.disks.iter().map(HostDisk::overlay).collect()
+    }
+
+    /// Writes a snapshot of the machine and its disks.
+    ///
+    /// # Errors
+    /// The snapshot crate's reason.
+    pub fn save(&self, compressor: &dyn Compressor) -> Result<Vec<u8>, rvpod_snapshot::Error> {
+        let mut overlays = self.overlays();
+        let mut slots = disk_slots(&mut overlays);
+        rvpod_snapshot::save(&self.machine, &mut slots, compressor)
+    }
+
+    /// Restores `snapshot` into the machine and its disks.
+    ///
+    /// # Errors
+    /// The snapshot crate's reason; the machine and disks are then as they
+    /// were.
+    pub fn restore(&mut self, snapshot: &Snapshot<'_>) -> Result<(), rvpod_snapshot::Error> {
+        let mut overlays = self.overlays();
+        let mut slots = disk_slots(&mut overlays);
+        snapshot.restore(&mut self.machine, &mut slots)
+    }
+}
+
+/// Each overlay with its slot (slot `n` holds disk `n`).
+fn disk_slots(overlays: &mut [Box<dyn OverlayDisk>]) -> Vec<DiskSlot<'_>> {
+    overlays
+        .iter_mut()
+        .enumerate()
+        .map(|(slot, disk)| DiskSlot {
+            slot,
+            disk: &mut **disk,
+        })
+        .collect()
+}
+
+/// Serves every chunked disk's waiting requests.
+///
+/// # Errors
+/// A chunk that cannot be read or does not verify.
+pub fn serve_all(disks: &[HostDisk], machine: &mut Machine) -> Result<(), String> {
+    for (slot, disk) in disks.iter().enumerate() {
+        disk.serve(machine, slot)?;
+    }
+    Ok(())
+}
+
+/// The host's end of the agent channel.
+#[derive(Debug, Default)]
+pub struct Agent(Deframer);
+
+impl Agent {
+    /// Takes whatever the agent has sent and returns the next message, if a
+    /// whole one has arrived.
+    pub fn poll(&mut self, machine: &mut Machine) -> Option<Response> {
+        self.0.push(&machine.agent_receive());
+        self.0
+            .next_payload()
+            .and_then(|payload| Response::decode(&payload).ok())
+    }
+
+    /// Sends `request`.
+    ///
+    /// # Panics
+    /// If the channel's buffer cannot take it (requests are small).
+    pub fn send(machine: &mut Machine, request: &Request) {
+        let bytes = frame(&request.encode());
+        assert_eq!(machine.agent_send(&bytes), bytes.len(), "the agent channel is full");
+    }
+}
+
+/// What a wait may cost before it is given up on.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub steps: u64,
+    pub deadline: Instant,
+}
+
+impl Limits {
+    #[must_use]
+    pub fn new(steps: u64, wall: Duration) -> Self {
+        Self {
+            steps,
+            deadline: Instant::now() + wall,
+        }
+    }
+}
+
+/// Runs the board until the agent sends a message, forwarding the guest's
+/// console to `console`.
+///
+/// # Errors
+/// If the guest stops, or the limits run out first.
+pub fn wait_for_agent(
+    board: &mut Board,
+    agent: &mut Agent,
+    limits: Limits,
+    waiting_for: &str,
+    console: &mut dyn FnMut(&[u8]),
+) -> Result<Response, String> {
+    let start = board.machine.hart.instret;
+    loop {
+        if let Some(response) = agent.poll(&mut board.machine) {
+            return Ok(response);
+        }
+        if board.machine.hart.instret - start >= limits.steps || Instant::now() >= limits.deadline
+        {
+            return Err(format!("nothing from the agent while waiting for {waiting_for}"));
+        }
+        match board.pump()? {
+            Outcome::StepLimit | Outcome::Idle => {}
+            other => {
+                return Err(format!(
+                    "the guest stopped ({other:?}) while waiting for {waiting_for}"
+                ));
+            }
+        }
+        let output = board.machine.console_output();
+        if !output.is_empty() {
+            console(&output);
+        }
+    }
+}
+
+/// What to build a snapshot from.
+#[derive(Clone, Copy, Debug)]
+pub struct Build<'a> {
+    pub kernel: &'a [u8],
+    pub initrd: Option<&'a [u8]>,
+    pub cmdline: &'a str,
+    pub ram_mib: usize,
+    pub disks: &'a [DiskSpec],
+    /// Ask the guest to `sync` its disks before the snapshot, so its own
+    /// state is as clean as practical: dirty pages written back, the journal
+    /// committed.
+    pub sync: bool,
+    pub limits_wall: Duration,
+    pub max_steps: u64,
+}
+
+/// A snapshot and what making it cost.
+#[derive(Debug)]
+pub struct Built {
+    pub bytes: Vec<u8>,
+    /// Instructions the guest retired.
+    pub instret: u64,
+    /// Guest time at the snapshot, in `mtime` ticks.
+    pub guest_ticks: u64,
+    /// Wall time to boot to `Ready` (and `sync`).
+    pub boot: Duration,
+    /// Wall time to write the snapshot, compressing included.
+    pub save: Duration,
+}
+
+/// Boots the guest until its agent reports ready, optionally has it `sync`,
+/// and writes the snapshot.
+///
+/// # Errors
+/// If a disk cannot be opened, the guest does not become ready within the
+/// limits, or the snapshot cannot be written.
+pub fn build(
+    spec: &Build<'_>,
+    compressor: &dyn Compressor,
+    console: &mut dyn FnMut(&[u8]),
+) -> Result<Built, String> {
+    let mut board = Board::new(spec.ram_mib, spec.disks)?;
+    board
+        .machine
+        .boot_linux(&LinuxImage {
+            kernel: spec.kernel,
+            initrd: spec.initrd,
+            cmdline: spec.cmdline,
+        })
+        .map_err(|e| format!("the kernel: {e}"))?;
+
+    let started = Instant::now();
+    let limits = Limits::new(spec.max_steps, spec.limits_wall);
+    let mut agent = Agent::default();
+    match wait_for_agent(&mut board, &mut agent, limits, "Ready", console)? {
+        Response::Ready { .. } => {}
+        other => return Err(format!("the agent's first message was {other:?}, not Ready")),
+    }
+    if spec.sync {
+        Agent::send(
+            &mut board.machine,
+            &Request::Run {
+                id: 1,
+                argv: vec!["sync".to_owned()],
+                timeout_ms: 60_000,
+            },
+        );
+        match wait_for_agent(&mut board, &mut agent, limits, "sync", console)? {
+            Response::Exited { status: 0, .. } => {}
+            other => return Err(format!("sync did not succeed: {other:?}")),
+        }
+    }
+    // Leave nothing for the host to read in the snapshot: its console and
+    // agent buffers hold bytes the host would otherwise see twice.
+    console(&board.machine.console_output());
+    drop(board.machine.agent_receive());
+    // And nothing in flight: a disk read waiting for a chunk finishes first.
+    for _ in 0..1000 {
+        if board.machine.check_quiescent().is_ok() {
+            break;
+        }
+        board.pump()?;
+    }
+    let boot = started.elapsed();
+
+    let saving = Instant::now();
+    let bytes = board
+        .save(compressor)
+        .map_err(|e| format!("saving the snapshot: {e}"))?;
+    Ok(Built {
+        bytes,
+        instret: board.machine.hart.instret,
+        guest_ticks: board.machine.time(),
+        boot,
+        save: saving.elapsed(),
+    })
+}
+
+/// How a restore failed.
+#[derive(Debug)]
+pub enum RestoreFailure {
+    /// The snapshot is from another build of the emulator, another format,
+    /// or not a snapshot at all: nothing is wrong with the host's setup, and
+    /// a cold boot is the right fallback.
+    Stale(String),
+    /// Anything else: the host attached something different, or the file is
+    /// damaged.
+    Failed(String),
+}
+
+impl std::fmt::Display for RestoreFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Stale(why) | Self::Failed(why)) = self;
+        f.write_str(why)
+    }
+}
+
+/// The RAM size a snapshot was taken with, in MiB.
+///
+/// # Errors
+/// If the bytes are not a valid snapshot for this build.
+pub fn snapshot_ram_mib(bytes: &[u8]) -> Result<usize, RestoreFailure> {
+    let snapshot = Snapshot::parse(bytes).map_err(classify)?;
+    let info = snapshot.info().map_err(classify)?;
+    Ok(usize::try_from(info.ram.pages * 4096 >> 20).unwrap_or(usize::MAX))
+}
+
+fn classify(error: rvpod_snapshot::Error) -> RestoreFailure {
+    use rvpod_snapshot::Error;
+    let why = error.to_string();
+    match error {
+        Error::BadMagic | Error::UnsupportedFormat { .. } | Error::EmulatorMismatch { .. } => {
+            RestoreFailure::Stale(why)
+        }
+        _ => RestoreFailure::Failed(why),
+    }
+}
+
+/// Builds a board for `disks` and restores `bytes` into it. `ram_mib`
+/// defaults to the snapshot's.
+///
+/// # Errors
+/// [`RestoreFailure::Stale`] for a snapshot this build cannot use;
+/// [`RestoreFailure::Failed`] for anything else.
+pub fn restore(
+    bytes: &[u8],
+    ram_mib: Option<usize>,
+    disks: &[DiskSpec],
+) -> Result<Board, RestoreFailure> {
+    let snapshot = Snapshot::parse(bytes).map_err(classify)?;
+    let ram_mib = match ram_mib {
+        Some(n) => n,
+        None => snapshot_ram_mib(bytes)?,
+    };
+    let mut board = Board::new(ram_mib, disks).map_err(RestoreFailure::Failed)?;
+    board.restore(&snapshot).map_err(classify)?;
+    Ok(board)
+}
+
+/// The compressor `rvpod snapshot` uses: the C zstd library at `level`
+/// where it is built, the pure-Rust encoder elsewhere.
+#[must_use]
+pub fn compressor(level: i32) -> Box<dyn Compressor> {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        struct Native(i32);
+        impl Compressor for Native {
+            fn compress(&self, data: &[u8]) -> Vec<u8> {
+                zstd::bulk::compress(data, self.0).expect("zstd compresses into memory")
+            }
+        }
+        Box::new(Native(level))
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = level;
+        Box::new(rvpod_snapshot::PureRust)
+    }
+}
+
+/// `chunk_name`'s hex form, for messages.
+#[must_use]
+pub fn hex(id: &[u8; 32]) -> String {
+    to_hex(id)
+}

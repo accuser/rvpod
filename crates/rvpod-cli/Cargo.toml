@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[lib]
+name = "rvpod_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "rvpod"
 path = "src/main.rs"
@@ -17,6 +21,15 @@ rvpod-core.workspace = true
 rvpod-devices.workspace = true
 rvpod-machine.workspace = true
 rvpod-storage.workspace = true
+rvpod-snapshot.workspace = true
+rvpod-agent-protocol.workspace = true
+
+# The C zstd library compresses snapshots about a third smaller than the
+# pure-Rust encoder does (see rvpod-snapshot's `compress`). It is for the
+# native tool only: the C code is not built for WebAssembly targets, where
+# this crate only has to compile.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+zstd = "0.13"
 
 [lints]
 workspace = true
