@@ -1,0 +1,326 @@
+/**
+ * The page's side of rvpod: start a machine in a worker and connect a
+ * terminal to its console.
+ *
+ * ```ts
+ * const vm = new RvpodVm({ kernel: "/assets/Image", initrd: "/assets/initramfs.cpio" });
+ * vm.attach(terminal);          // an xterm.js Terminal, or anything TerminalLike
+ * await vm.start();
+ * ```
+ *
+ * The main thread only moves bytes and draws; the machine lives in the
+ * worker (`worker.ts`).
+ *
+ * Known limitation: where `Atomics.waitAsync` is missing (Firefox), the page
+ * drains the output ring on a 10 ms `setInterval`. Browsers throttle timers
+ * in background tabs to about once a second, so a chatty guest can fill the
+ * 256 KiB ring there, and the worker then pauses it until the tab is visible
+ * again. A guest that is quiet in the background is unaffected.
+ */
+
+import type { ExitReason, FromWorker, Stats, ToWorker } from "./protocol.ts";
+import { hasWaitAsync, INPUT_RING_BYTES, OUTPUT_RING_BYTES, Ring } from "./ring.ts";
+
+/**
+ * The part of an xterm.js `Terminal` that rvpod uses.
+ *
+ * Embedders should create the terminal with `convertEol: true`: the guest's
+ * early boot log (SBI earlycon) ends lines with a bare `\n`, before the
+ * guest's tty driver translates them, and without it the log staircases
+ * across the terminal.
+ */
+export interface TerminalLike {
+  /**
+   * Writes guest output. `callback` must be called once the terminal has
+   * taken the data (xterm.js does): it is how the page paces a guest that
+   * writes faster than the terminal can draw, when there are no rings.
+   */
+  write(data: Uint8Array, callback?: () => void): void;
+  onData(listener: (data: string) => void): { dispose(): void };
+}
+
+/** How console bytes travel between the page and the worker. */
+export type Transport = "rings" | "messages";
+
+export interface VmOptions {
+  /** The kernel `Image`: a URL, or the bytes. */
+  kernel: string | ArrayBuffer;
+  /** The initramfs: a URL, or the bytes. */
+  initrd?: string | ArrayBuffer;
+  /** Kernel command line. */
+  cmdline?: string;
+  /** Guest RAM in MiB. The Alpine initramfs is unpacked into RAM, so it needs room. */
+  ramMiB?: number;
+  /** URL of the worker script. */
+  workerUrl?: string | URL;
+  /** URL of the wasm module. */
+  wasmUrl?: string | URL;
+  /**
+   * `"auto"` uses shared-memory rings when the page is cross-origin isolated
+   * and messages otherwise. `"messages"` forces the fallback.
+   */
+  transport?: "auto" | Transport;
+  /**
+   * For tests: make the page and the worker behave as if `Atomics.waitAsync`
+   * did not exist, as in Firefox.
+   */
+  withoutWaitAsync?: boolean;
+  /** For tests: panic the machine after a few slices, to check the crash is reported. */
+  crashForTesting?: boolean;
+}
+
+export interface VmEvents {
+  /** The machine has booted its kernel and is running. */
+  onStarted?: (bootMs: number) => void;
+  onStats?: (stats: Stats) => void;
+  onExit?: (reason: ExitReason, message?: string) => void;
+}
+
+export const DEFAULT_CMDLINE = "console=ttyS0 earlycon=sbi";
+
+async function bytesOf(source: string | ArrayBuffer): Promise<ArrayBuffer> {
+  if (typeof source !== "string") return source;
+  const response = await fetch(source);
+  if (!response.ok) throw new Error(`${source}: HTTP ${response.status}`);
+  return response.arrayBuffer();
+}
+
+export class RvpodVm {
+  private worker?: Worker;
+  private inputRing?: Ring;
+  private outputRing?: Ring;
+  private terminal?: TerminalLike;
+  private subscription?: { dispose(): void };
+  private reader?: ReturnType<typeof setInterval>;
+  private readonly encoder = new TextEncoder();
+  /** Keystrokes the input ring had no room for yet. */
+  private backlog: Uint8Array = new Uint8Array(0);
+  private retry?: ReturnType<typeof setTimeout>;
+  private exited?: (reason: ExitReason) => void;
+  /** Set from the first moment of `start()`, before any `await`, so a second call is refused. */
+  private starting = false;
+  /** Set if `stop()` came while `start()` was still fetching. */
+  private cancelled = false;
+  /** Concurrent `stop()` calls share this. */
+  private stopping?: Promise<void>;
+  /** The transport in use, once started. */
+  transport?: Transport;
+
+  constructor(
+    private readonly options: VmOptions,
+    private readonly events: VmEvents = {},
+  ) {}
+
+  /** Connects a terminal: guest output is written to it, and its keystrokes go to the guest. */
+  attach(terminal: TerminalLike): void {
+    this.subscription?.dispose();
+    this.terminal = terminal;
+    this.subscription = terminal.onData((text) => this.send(this.encoder.encode(text)));
+  }
+
+  /** Fetches the boot assets, starts the worker and boots the guest. */
+  async start(): Promise<void> {
+    if (this.starting || this.worker) throw new Error("the machine is already started");
+    this.starting = true;
+    this.cancelled = false;
+    try {
+      await this.launch();
+    } catch (error) {
+      this.starting = false;
+      throw error;
+    }
+  }
+
+  private async launch(): Promise<void> {
+    const { options } = this;
+    const wanted = options.transport ?? "auto";
+    const isolated = typeof crossOriginIsolated !== "undefined" && crossOriginIsolated;
+    if (wanted === "rings" || (wanted === "auto" && isolated)) {
+      if (!isolated || typeof SharedArrayBuffer === "undefined") {
+        throw new Error("shared-memory rings need a cross-origin isolated page");
+      }
+      this.transport = "rings";
+    } else {
+      this.transport = "messages";
+      if (wanted === "auto") {
+        console.warn(
+          "rvpod: this page is not cross-origin isolated (it needs Cross-Origin-Opener-Policy: " +
+            "same-origin and Cross-Origin-Embedder-Policy: require-corp); the console falls " +
+            "back to postMessage, which is slower",
+        );
+      }
+    }
+
+    if (options.withoutWaitAsync) Reflect.deleteProperty(Atomics, "waitAsync");
+
+    const [kernel, initrd] = await Promise.all([
+      bytesOf(options.kernel),
+      options.initrd === undefined ? undefined : bytesOf(options.initrd),
+    ]);
+
+    if (this.cancelled) {
+      this.starting = false;
+      return;
+    }
+    const worker = new Worker(options.workerUrl ?? new URL("worker.js", import.meta.url), {
+      type: "module",
+      name: "rvpod",
+    });
+    this.worker = worker;
+    worker.onmessage = (event: MessageEvent<FromWorker>) => this.handle(event.data);
+    worker.onerror = (event) => {
+      this.finish("error", `the worker failed: ${event.message}`);
+    };
+
+    let rings: { input: SharedArrayBuffer; output: SharedArrayBuffer } | undefined;
+    if (this.transport === "rings") {
+      this.inputRing = Ring.create(INPUT_RING_BYTES);
+      this.outputRing = Ring.create(OUTPUT_RING_BYTES);
+      rings = { input: this.inputRing.buffer, output: this.outputRing.buffer };
+      this.startReading();
+    }
+
+    const transfer: Transferable[] = [kernel];
+    if (initrd) transfer.push(initrd);
+    this.post(
+      {
+        type: "start",
+        kernel,
+        initrd,
+        cmdline: options.cmdline ?? DEFAULT_CMDLINE,
+        ramMiB: options.ramMiB ?? 512,
+        wasmUrl: String(options.wasmUrl ?? new URL("rvpod_web_bg.wasm", import.meta.url)),
+        rings,
+        withoutWaitAsync: options.withoutWaitAsync,
+        crashForTesting: options.crashForTesting,
+      },
+      transfer,
+    );
+  }
+
+  /** Asks the machine to stop and resolves when the worker has exited. */
+  stop(): Promise<void> {
+    if (this.starting && !this.worker) this.cancelled = true;
+    if (!this.worker) return Promise.resolve();
+    this.stopping ??= this.doStop();
+    return this.stopping;
+  }
+
+  private async doStop(): Promise<void> {
+    const stopped = new Promise<void>((resolve) => {
+      this.exited = () => resolve();
+    });
+    this.post({ type: "stop" });
+    // A worker stuck in a long slice cannot hear `stop`; do not wait for ever.
+    await Promise.race([stopped, new Promise((resolve) => setTimeout(resolve, 3000))]);
+    this.teardown();
+  }
+
+  private post(message: ToWorker, transfer: Transferable[] = []): void {
+    this.worker?.postMessage(message, transfer);
+  }
+
+  /** Sends keystrokes to the guest. */
+  send(bytes: Uint8Array): void {
+    if (!this.worker) return;
+    if (!this.inputRing) {
+      this.post({ type: "input", data: bytes }, [bytes.buffer]);
+      return;
+    }
+    this.backlog = concat(this.backlog, bytes);
+    this.flushInput();
+  }
+
+  private flushInput(): void {
+    const ring = this.inputRing;
+    if (!ring || this.backlog.length === 0) return;
+    const written = ring.write(this.backlog);
+    this.backlog = this.backlog.subarray(written);
+    // Firefox's worker cannot park in `waitAsync`: if it is asleep, say so.
+    if (written > 0 && !hasWaitAsync() && ring.isSleeping()) this.post({ type: "wake" });
+    if (this.backlog.length > 0 && this.retry === undefined) {
+      // The ring is full (a big paste). Try again shortly.
+      this.retry = setTimeout(() => {
+        this.retry = undefined;
+        this.flushInput();
+      }, 5);
+    }
+  }
+
+  /** Moves guest output from the output ring to the terminal. */
+  private startReading(): void {
+    const ring = this.outputRing;
+    if (!ring) return;
+    const drain = () => {
+      const bytes = ring.read();
+      if (bytes.length > 0) this.terminal?.write(bytes);
+    };
+    if (hasWaitAsync()) {
+      // Park on the ring (without blocking the page) and drain when woken.
+      const loop = () => {
+        drain();
+        const waiting = ring.waitForData(Infinity);
+        if (waiting && this.outputRing === ring) void waiting.then(loop);
+      };
+      loop();
+    } else {
+      this.reader = setInterval(drain, 10);
+    }
+  }
+
+  private handle(message: FromWorker): void {
+    switch (message.type) {
+      case "started":
+        this.events.onStarted?.(message.bootMs);
+        break;
+      case "stats":
+        this.events.onStats?.(message.stats);
+        break;
+      case "output": {
+        const bytes = message.data.length;
+        const ack = () => this.post({ type: "ack", bytes });
+        if (this.terminal) this.terminal.write(message.data, ack);
+        else ack();
+        break;
+      }
+      case "exit":
+        if (message.stats) this.events.onStats?.(message.stats);
+        this.finish(message.reason, message.message);
+        break;
+    }
+  }
+
+  private finish(reason: ExitReason, message?: string): void {
+    // Take whatever the guest wrote last before reporting the exit.
+    const ring = this.outputRing;
+    if (ring) {
+      const bytes = ring.read();
+      if (bytes.length > 0) this.terminal?.write(bytes);
+    }
+    this.exited?.(reason);
+    this.events.onExit?.(reason, message);
+    this.teardown();
+  }
+
+  private teardown(): void {
+    this.worker?.terminate();
+    this.worker = undefined;
+    this.starting = false;
+    this.stopping = undefined;
+    this.outputRing = undefined;
+    this.inputRing = undefined;
+    if (this.reader !== undefined) clearInterval(this.reader);
+    if (this.retry !== undefined) clearTimeout(this.retry);
+    this.reader = undefined;
+    this.retry = undefined;
+    this.backlog = new Uint8Array(0);
+  }
+}
+
+function concat(a: Uint8Array, b: Uint8Array): Uint8Array {
+  if (a.length === 0) return b;
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a);
+  out.set(b, a.length);
+  return out;
+}

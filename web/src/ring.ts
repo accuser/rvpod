@@ -1,0 +1,147 @@
+/**
+ * Single-producer, single-consumer byte rings over a `SharedArrayBuffer`.
+ *
+ * This file is the one place that defines the ring protocol. The console uses
+ * two of them when the page is cross-origin isolated: one carries keystrokes
+ * from the page to the worker, the other carries guest output back. That
+ * avoids a `postMessage` for every keystroke and every burst of output.
+ *
+ * ## Layout
+ *
+ * ```
+ * byte 0   int32  WRITE     bytes ever written, modulo 2^32 (producer only)
+ * byte 4   int32  READ      bytes ever read, modulo 2^32 (consumer only)
+ * byte 8   int32  SLEEPING  1 while the consumer waits without Atomics.waitAsync
+ * byte 12  int32  reserved
+ * byte 16  ...    DATA      `capacity` bytes, a power of two
+ * ```
+ *
+ * The indices count bytes for ever instead of wrapping at the capacity, so
+ * "empty" (`WRITE == READ`) and "full" (`WRITE - READ == capacity`) cannot be
+ * confused. A byte lives at `DATA[index & (capacity - 1)]`. Each index is
+ * written by one side only, with `Atomics.store` after the data it covers,
+ * and read by the other with `Atomics.load`, which orders the two.
+ *
+ * ## Waking the consumer
+ *
+ * The producer calls `Atomics.notify` on WRITE after every write, which wakes
+ * a consumer parked in `Atomics.waitAsync`. Firefox has no `waitAsync`, so a
+ * consumer there raises SLEEPING before it sleeps (and checks the ring once
+ * more, to close the race); a producer that sees SLEEPING set sends a
+ * `postMessage` wake-up. The flag keeps those messages rare: one per sleep,
+ * not one per byte.
+ */
+
+const WRITE = 0;
+const READ = 1;
+const SLEEPING = 2;
+/** Bytes of header before the data. */
+export const HEADER_BYTES = 16;
+
+/** The two rings and their sizes, as agreed between the page and the worker. */
+export const INPUT_RING_BYTES = 16 * 1024;
+export const OUTPUT_RING_BYTES = 256 * 1024;
+
+/**
+ * Whether `Atomics.waitAsync` exists (it does not in Firefox). Looked up on
+ * each call, so a test can remove it to exercise the Firefox path.
+ */
+export function hasWaitAsync(): boolean {
+  return typeof Atomics.waitAsync === "function";
+}
+
+export class Ring {
+  readonly buffer: SharedArrayBuffer;
+  readonly capacity: number;
+  private readonly header: Int32Array;
+  private readonly data: Uint8Array;
+
+  /** Makes a new ring. `capacity` must be a power of two. */
+  static create(capacity: number): Ring {
+    if (capacity < 2 || (capacity & (capacity - 1)) !== 0 || capacity > 2 ** 30) {
+      throw new RangeError(`ring capacity must be a power of two, got ${capacity}`);
+    }
+    return new Ring(new SharedArrayBuffer(HEADER_BYTES + capacity));
+  }
+
+  /** Wraps a buffer made by {@link Ring.create}, typically in another thread. */
+  constructor(buffer: SharedArrayBuffer) {
+    this.buffer = buffer;
+    this.capacity = buffer.byteLength - HEADER_BYTES;
+    this.header = new Int32Array(buffer, 0, HEADER_BYTES / 4);
+    this.data = new Uint8Array(buffer, HEADER_BYTES, this.capacity);
+  }
+
+  /** Bytes waiting to be read. */
+  available(): number {
+    return (Atomics.load(this.header, WRITE) - Atomics.load(this.header, READ)) >>> 0;
+  }
+
+  /** Bytes that can be written without overwriting unread data. */
+  free(): number {
+    return this.capacity - this.available();
+  }
+
+  /** Producer: copies in as much of `bytes` as fits and returns how much that was. */
+  write(bytes: Uint8Array): number {
+    const write = Atomics.load(this.header, WRITE);
+    const used = (write - Atomics.load(this.header, READ)) >>> 0;
+    const count = Math.min(bytes.length, this.capacity - used);
+    if (count === 0) return 0;
+    const start = write & (this.capacity - 1);
+    const firstPart = Math.min(count, this.capacity - start);
+    this.data.set(bytes.subarray(0, firstPart), start);
+    this.data.set(bytes.subarray(firstPart, count), 0);
+    Atomics.store(this.header, WRITE, (write + count) | 0);
+    Atomics.notify(this.header, WRITE);
+    return count;
+  }
+
+  /** Consumer: takes up to `max` waiting bytes. Returns an empty array if there are none. */
+  read(max = this.capacity): Uint8Array {
+    const read = Atomics.load(this.header, READ);
+    const used = (Atomics.load(this.header, WRITE) - read) >>> 0;
+    const count = Math.min(used, max);
+    const out = new Uint8Array(count);
+    if (count === 0) return out;
+    const start = read & (this.capacity - 1);
+    const firstPart = Math.min(count, this.capacity - start);
+    out.set(this.data.subarray(start, start + firstPart), 0);
+    out.set(this.data.subarray(0, count - firstPart), firstPart);
+    Atomics.store(this.header, READ, (read + count) | 0);
+    Atomics.notify(this.header, READ);
+    return out;
+  }
+
+  /**
+   * Consumer: a promise that settles when data may be waiting, or after
+   * `timeoutMs`. Returns `null` where `Atomics.waitAsync` does not exist; the
+   * caller then sleeps by other means and uses {@link Ring.setSleeping}.
+   */
+  waitForData(timeoutMs: number): Promise<void> | null {
+    if (!hasWaitAsync()) return null;
+    const write = Atomics.load(this.header, WRITE);
+    if (write !== Atomics.load(this.header, READ)) return Promise.resolve();
+    const result = Atomics.waitAsync(this.header, WRITE, write, timeoutMs);
+    return result.async ? result.value.then(() => undefined) : Promise.resolve();
+  }
+
+  /** Producer: like {@link Ring.waitForData}, but for room to write. */
+  waitForSpace(timeoutMs: number): Promise<void> | null {
+    if (!hasWaitAsync()) return null;
+    const read = Atomics.load(this.header, READ);
+    if (this.free() > 0) return Promise.resolve();
+    const result = Atomics.waitAsync(this.header, READ, read, timeoutMs);
+    return result.async ? result.value.then(() => undefined) : Promise.resolve();
+  }
+
+  /** Consumer without `waitAsync`: says it is asleep, so the producer sends a wake-up. */
+  setSleeping(sleeping: boolean): void {
+    Atomics.store(this.header, SLEEPING, sleeping ? 1 : 0);
+  }
+
+  /** Producer: whether the consumer asked for a wake-up message. */
+  isSleeping(): boolean {
+    return Atomics.load(this.header, SLEEPING) === 1;
+  }
+}

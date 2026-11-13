@@ -1,0 +1,25 @@
+{
+  "name": "rvpod-web",
+  "version": "0.0.1",
+  "private": true,
+  "description": "rvpod in the browser: a terminal on a riscv64 Linux guest",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc --noEmit",
+    "serve": "node serve.mjs",
+    "test": "playwright test",
+    "test:unit": "node --test tests/schedule.unit.ts"
+  },
+  "dependencies": {
+    "@xterm/addon-fit": "0.11.0",
+    "@xterm/xterm": "6.0.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.63.0",
+    "@types/node": "22.20.5",
+    "esbuild": "0.28.2",
+    "typescript": "7.0.2"
+  }
+}

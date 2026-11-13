@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en-GB">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>rvpod</title>
+    <link rel="stylesheet" href="/dist/main.css" />
+    <style>
+      html, body { height: 100%; margin: 0; background: #14161a; color: #d7dae0; font: 14px system-ui, sans-serif; }
+      body { display: flex; flex-direction: column; }
+      header { display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; align-items: baseline; padding: 0.5rem 1rem; border-bottom: 1px solid #2a2e36; }
+      header h1 { margin: 0; font-size: 1rem; }
+      header span { font-variant-numeric: tabular-nums; }
+      #terminal { flex: 1; min-height: 0; padding: 0.5rem 0 0 1rem; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>rvpod</h1>
+      <span>State: <b id="state">loading</b></span>
+      <span>Console: <b id="transport">-</b></span>
+      <span>Boot: <b id="boot">-</b></span>
+      <span>Speed: <b id="mips">-</b></span>
+    </header>
+    <div id="terminal"></div>
+    <script type="module" src="/dist/main.js"></script>
+  </body>
+</html>

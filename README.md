@@ -4,13 +4,15 @@ A riscv64 system emulator in Rust that compiles to WebAssembly, boots a
 minimal Linux kernel in a browser tab, and runs unmodified riscv64 OCI
 containers with `crun` — entirely client-side.
 
-> **Status: phase 4 (storage) complete.** The hart runs RV64IMAFDC in M,
+> **Status: phase 5 (browser) under way; 5a boots the initramfs in a tab.
+> Phase 4 (storage) is complete.** The hart runs RV64IMAFDC in M,
 > S and U mode with interrupts and Sv39, on a board with a CLINT, PLIC,
 > 16550 UART and virtio-mmio block and entropy devices; the SBI is served
 > from Rust. F and D are computed in software and pass Berkeley TestFloat. A
 > Linux 6.18 kernel boots Alpine 3.24 natively from an ext4 root disk, with
 > `python3` and a working `apk` database, and the host can run commands in
-> the guest through the guest agent. Next is phase 5: the browser.
+> the guest through the guest agent. The browser build runs the same machine in a Web Worker behind an xterm.js
+> terminal; its disk (phase 5b) and cross-browser tests (5c) come next.
 
 ## Roadmap
 
@@ -36,6 +38,7 @@ containers with `crun` — entirely client-side.
 | `rvpod-sbi` | The SBI 2.0 calls a Linux guest needs, served in Rust instead of M-mode firmware. |
 | `rvpod-machine` | The board: RAM, memory map, timer and interrupt wiring, ELF loading, Linux boot and the device tree. |
 | `rvpod-cli` | The native `rvpod` runner: bare-metal programs with tracing, and Linux with a console. |
+| `rvpod-web` | The wasm-bindgen interface the browser's worker calls: build, boot and run the machine in slices. Plain Rust on native targets. |
 | `rvpod-agent` | The guest agent: a static riscv64 musl binary that runs commands for the host. |
 | `rvpod-agent-protocol` | The framed request/response protocol the host and the agent share. `no_std`. |
 
@@ -168,6 +171,65 @@ pinning it. The boot test drives the same guest:
 
 ```sh
 cargo test --release -p rvpod-machine --test linux_boot -- --nocapture --test-threads 1
+```
+
+### Running in the browser
+
+The machine runs in a dedicated Web Worker that owns guest RAM; the page
+only draws an [xterm.js](https://xtermjs.org) terminal and relays keystrokes.
+`web/` is the TypeScript package, `crates/rvpod-web` the Rust side.
+
+```sh
+# Once: the kernel and initramfs (see "Booting Linux"), Node 22, and the wasm
+# target, which rust-toolchain.toml installs.
+bash scripts/build-linux.sh
+
+bash scripts/build-web.sh        # release wasm + wasm-bindgen into web/pkg/
+cd web
+npm ci
+npm run build                    # esbuild: web/dist/
+npm run serve                    # http://127.0.0.1:4173/
+```
+
+`build-web.sh` needs `wasm-bindgen-cli` at exactly the version `rvpod-web`
+pins (a mismatch fails when the module loads); it installs that version if
+yours differs. The dev server serves the page, the bundles, and `Image` and
+`initramfs.cpio` from `target/linux/`, and sends
+`Cross-Origin-Opener-Policy: same-origin` and
+`Cross-Origin-Embedder-Policy: require-corp`. Those headers make the page
+cross-origin isolated, which `SharedArrayBuffer` needs. `--no-isolation`
+leaves them off, `--port N` and `--assets DIR` change the port and the boot
+assets. The first boot to a prompt takes about 15 s in Chromium; the page's
+header shows the speed in MIPS.
+
+How it works:
+
+- **Slices.** The worker runs the interpreter in slices of about 4 ms of wall
+  time. The instruction count is adjusted to the measured speed. Between
+  slices it yields to its event loop, so `stop` and input are always heard.
+- **Waiting.** With `pace_idle` on, a guest in `WFI` returns `Waiting` or
+  `Idle`. The worker sleeps to the timer deadline or until input arrives
+  (`Atomics.waitAsync` on the input ring, or `setTimeout` plus a wake-up
+  message where that is missing, as in Firefox), then advances the guest
+  clock by the time really waited. It never blocks with `Atomics.wait`.
+- **Console.** On a cross-origin isolated page, keystrokes and output travel
+  through two single-producer, single-consumer ring buffers over
+  `SharedArrayBuffer` (layout in `web/src/ring.ts`), with no `postMessage`
+  per key. Otherwise the page logs a warning and the console uses
+  `postMessage`; the page header says which is in use. `?transport=messages`
+  forces the fallback.
+- **Entropy.** virtio-rng is fed from `crypto.getRandomValues`.
+
+The smoke test boots the initramfs in Chromium, types `uname -m`, expects
+`riscv64`, then powers off. It runs against two dev servers, one isolated and
+one not, and once more with `Atomics.waitAsync` removed. Playwright's Chromium
+is installed with `npx playwright install chromium`:
+
+```sh
+cd web
+npx tsc --noEmit                 # type-check
+npx playwright install chromium  # once
+npx playwright test
 ```
 
 ### Comparing against Spike

@@ -1,0 +1,93 @@
+// A small dev server: the page, the bundles, the wasm and the boot assets,
+// with the headers that make the page cross-origin isolated.
+//
+//   node serve.mjs [--port 4173] [--no-isolation] [--assets DIR]
+//
+// `--no-isolation` leaves out Cross-Origin-Opener-Policy and
+// Cross-Origin-Embedder-Policy, so the page cannot use SharedArrayBuffer and
+// falls back to postMessage. The tests use it to cover that path.
+
+import { createReadStream, statSync } from "node:fs";
+import { createServer } from "node:http";
+import { dirname, extname, join, normalize, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const here = dirname(fileURLToPath(import.meta.url));
+
+const TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".map": "application/json",
+  ".wasm": "application/wasm",
+};
+
+/** Starts the server and resolves with it once it is listening. */
+export function startServer({ port = 4173, isolated = true, assets = join(here, "..", "target", "linux"), host = "127.0.0.1" } = {}) {
+  const routes = [
+    { prefix: "/dist/", root: join(here, "dist") },
+    { prefix: "/assets/", root: resolve(assets), only: ["Image", "initramfs.cpio"] },
+  ];
+  const server = createServer((request, response) => {
+    const headers = { "Cache-Control": "no-store" };
+    if (isolated) {
+      headers["Cross-Origin-Opener-Policy"] = "same-origin";
+      headers["Cross-Origin-Embedder-Policy"] = "require-corp";
+    }
+    const url = new URL(request.url ?? "/", "http://localhost");
+    let file;
+    if (url.pathname === "/" || url.pathname === "/index.html") {
+      file = join(here, "index.html");
+    } else {
+      for (const { prefix, root, only } of routes) {
+        if (!url.pathname.startsWith(prefix)) continue;
+        let name;
+        try {
+          name = normalize(decodeURIComponent(url.pathname.slice(prefix.length)));
+        } catch {
+          // A malformed escape such as "%" is the client's mistake, not a crash.
+          response.writeHead(400, headers).end("bad request\n");
+          return;
+        }
+        const target = join(root, name);
+        // Stay inside the root, and serve only the listed assets from it.
+        if (target.startsWith(root + sep) && (!only || only.includes(name))) file = target;
+      }
+    }
+    let size;
+    try {
+      const stats = file && statSync(file);
+      if (!stats?.isFile()) throw new Error("not a file");
+      size = stats.size;
+    } catch {
+      response.writeHead(404, headers).end("not found\n");
+      return;
+    }
+    response.writeHead(200, {
+      ...headers,
+      "Content-Type": TYPES[extname(file)] ?? "application/octet-stream",
+      "Content-Length": size,
+    });
+    if (request.method === "HEAD") response.end();
+    else createReadStream(file).pipe(response);
+  });
+  return new Promise((resolveListening, reject) => {
+    server.once("error", reject);
+    server.listen(port, host, () => resolveListening(server));
+  });
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const args = process.argv.slice(2);
+  const option = (name) => {
+    const at = args.indexOf(name);
+    return at >= 0 ? args[at + 1] : undefined;
+  };
+  const isolated = !args.includes("--no-isolation");
+  const port = Number(option("--port") ?? 4173);
+  const server = await startServer({ port, isolated, assets: option("--assets") });
+  console.log(
+    `rvpod: http://127.0.0.1:${port}/ (${isolated ? "cross-origin isolated" : "NOT cross-origin isolated"})`,
+  );
+  process.on("SIGTERM", () => server.close());
+}
