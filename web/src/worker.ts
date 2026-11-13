@@ -23,7 +23,7 @@ import type {
   Stats,
   ToWorker,
 } from "./protocol.ts";
-import { Ring } from "./ring.ts";
+import { probeTimedWaits, Ring, setProbeResult, timedWaitsMode } from "./ring.ts";
 import { afterSlice, OutputWindow, Status } from "./schedule.ts";
 
 /** How long one slice should take, in milliseconds of wall time. */
@@ -90,6 +90,15 @@ scope.onmessage = (event: MessageEvent<ToWorker>) => {
     case "start":
       void boot(message).then((vm) => vm && supervise(vm));
       break;
+    case "probe":
+      // This worker exists only to run the probe on an idle event loop.
+      if (message.withoutWaitAsync) Reflect.deleteProperty(Atomics, "waitAsync");
+      void probeTimedWaits().then(() => post({ type: "waits", mode: timedWaitsMode() }));
+      break;
+    case "probed":
+      // Until this arrives, timed sleeps use the fallback.
+      setProbeResult(message.ok);
+      break;
     case "ack":
       outputWindow.acked(message.bytes);
       break;
@@ -152,7 +161,7 @@ function sleep(ms: number | null): Promise<void> {
     }
     if (ms !== null) timer = setTimeout(done, ms);
     if (inputRing) {
-      // No `waitAsync` here (Firefox): ask the page for a wake-up message,
+      // No timed `waitAsync` here (older Firefox, or WebKit): ask the page for a wake-up message,
       // then look once more in case input landed before the flag was set.
       inputRing.setSleeping(true);
       if (inputRing.available() > 0) done();
@@ -269,7 +278,10 @@ async function boot(message: StartMessage): Promise<WebVm | undefined> {
     );
   } catch (error) {
     closeFiles();
-    const why = error instanceof Error && error.name === "DiskInUseError" ? error.message : String(error);
+    // These two have messages written for the person at the page.
+    const plain =
+      error instanceof Error && (error.name === "DiskInUseError" || error.name === "StorageUnavailableError");
+    const why = plain ? (error as Error).message : String(error);
     postExit("error", `could not start: ${why}`);
     return undefined;
   }

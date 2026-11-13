@@ -31,7 +31,8 @@ pub const FORMAT_VERSION: u32 = 1;
 /// The unit of the copy-on-write overlay, in bytes. It matches ext4's block
 /// size and the guest's page size, so the guest's own writes are almost
 /// always whole blocks and need no read of the base. It also keeps the
-/// overlay's bitmap tiny: 8 KiB for a 256 MiB disk.
+/// overlay's map small: 8 bytes per block written, 512 KiB at most for a
+/// 256 MiB disk.
 pub const BLOCK: u64 = 4096;
 
 /// The chunk size [`chunk_image`] uses unless told otherwise, in KiB.

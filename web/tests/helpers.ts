@@ -2,10 +2,16 @@ import { expect, type Page } from "@playwright/test";
 
 import type { Terminal } from "@xterm/xterm";
 
-/** The text of the terminal's buffer, one string per line. */
+/**
+ * The text of the terminal's buffer, one string per line. Empty until the
+ * page's script has made the terminal: `goto` returns at the load event,
+ * which WebKit fires before a module that awaits at its top level (as
+ * `main.ts` does, for the disk's manifest) has finished.
+ */
 export async function screenLines(page: Page): Promise<string[]> {
   return page.evaluate(() => {
-    const term = (window as unknown as { rvpodDemo: { term: Terminal } }).rvpodDemo.term;
+    const term = (window as unknown as { rvpodDemo?: { term: Terminal } }).rvpodDemo?.term;
+    if (!term) return [];
     const buffer = term.buffer.active;
     const lines: string[] = [];
     for (let row = 0; row < buffer.length; row++) {

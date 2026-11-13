@@ -4,6 +4,14 @@ import { defineConfig } from "@playwright/test";
 const ISOLATED_PORT = 4173;
 const PLAIN_PORT = 4174;
 
+const ENGINES = ["chromium", "firefox", "webkit"] as const;
+
+/** Chromium refuses to run as root (as in a container) without `--no-sandbox`. */
+function launch(engine: (typeof ENGINES)[number]) {
+  const args = engine === "chromium" && process.getuid?.() === 0 ? ["--no-sandbox"] : [];
+  return { launchOptions: { args } };
+}
+
 export default defineConfig({
   testDir: "tests",
   // Booting Linux in an interpreter takes a while, and two machines at once
@@ -15,21 +23,20 @@ export default defineConfig({
   use: {
     trace: "retain-on-failure",
     screenshot: "only-on-failure",
-    launchOptions: {
-      // Chromium refuses to run as root without this (as in a container).
-      args: process.getuid?.() === 0 ? ["--no-sandbox"] : [],
-    },
   },
-  projects: [
+  // Each engine runs against both servers: `<engine>-isolated` is the one
+  // that sends COOP/COEP (so the page can use shared memory), and
+  // `<engine>-not-isolated` is the one that does not (the postMessage path).
+  projects: ENGINES.flatMap((engine) => [
     {
-      name: "chromium-isolated",
-      use: { browserName: "chromium", baseURL: `http://127.0.0.1:${ISOLATED_PORT}` },
+      name: `${engine}-isolated`,
+      use: { browserName: engine, baseURL: `http://127.0.0.1:${ISOLATED_PORT}`, ...launch(engine) },
     },
     {
-      name: "chromium-not-isolated",
-      use: { browserName: "chromium", baseURL: `http://127.0.0.1:${PLAIN_PORT}` },
+      name: `${engine}-not-isolated`,
+      use: { browserName: engine, baseURL: `http://127.0.0.1:${PLAIN_PORT}`, ...launch(engine) },
     },
-  ],
+  ]),
   webServer: [
     {
       command: `node serve.mjs --port ${ISOLATED_PORT}`,

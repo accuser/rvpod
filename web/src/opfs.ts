@@ -25,12 +25,37 @@
 
 /** Another tab (or a worker not yet dead) holds the disk's files. */
 export class DiskInUseError extends Error {
-  constructor(machine: string) {
+  constructor(machine: string, cause?: unknown) {
+    // The browser's own words stay in the message and as the cause, so a
+    // refusal that was not a lock after all is still diagnosable.
+    const detail = cause instanceof Error ? ` (the browser said ${cause.name}: ${cause.message})` : "";
     super(
       `the disk of machine "${machine}" is open in another tab or window: only one tab can run ` +
-        "a machine at a time. Close the other tab and reload this one",
+        `a machine at a time. Close the other tab and reload this one${detail}`,
+      { cause },
     );
     this.name = "DiskInUseError";
+  }
+}
+
+/**
+ * The browser would not hand out its private file system. WebKit does this
+ * in Private Browsing, where `getDirectory()` fails with an "unknown
+ * transient reason" that tells a user nothing, and a browser with site data
+ * blocked may do the same. A machine on a disk cannot run without it, so the
+ * page says what to do instead.
+ */
+export class StorageUnavailableError extends Error {
+  constructor(cause?: unknown) {
+    super(
+      "this browser would not open its private file system, which a machine with a disk needs " +
+        "(Private Browsing and blocked site data both do this). Use a normal window, or add " +
+        `?boot=initramfs to the address to run without a disk, keeping nothing${
+          cause instanceof Error ? ` (${cause.name}: ${cause.message})` : ""
+        }`,
+      { cause },
+    );
+    this.name = "StorageUnavailableError";
   }
 }
 
@@ -92,16 +117,34 @@ export function installFiles(): void {
 }
 
 async function directory(path: string[]): Promise<FileSystemDirectoryHandle> {
-  let dir = await navigator.storage.getDirectory();
+  let dir: FileSystemDirectoryHandle;
+  try {
+    dir = await navigator.storage.getDirectory();
+  } catch (error) {
+    throw new StorageUnavailableError(error);
+  }
   for (const name of path) dir = await dir.getDirectoryHandle(name, { create: true });
   return dir;
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** Whether `error` is the browser refusing because another handle is open. */
+/**
+ * Whether `error` is the browser refusing because another handle is open:
+ * `NoModificationAllowedError`, in Chromium and Firefox.
+ */
 function isLocked(error: unknown): boolean {
   return error instanceof DOMException && error.name === "NoModificationAllowedError";
+}
+
+/**
+ * WebKit reports the same refusal as `InvalidStateError` (Playwright's
+ * WebKit 26), a name that can mean other things too. It is retried like a
+ * lock, because a lock that is about to be released does clear, but it is
+ * never taken for one on the name alone: see {@link whileLocked}.
+ */
+function isMaybeLocked(error: unknown): boolean {
+  return error instanceof DOMException && error.name === "InvalidStateError";
 }
 
 /** A deadline shared by every wait of one call. */
@@ -109,7 +152,13 @@ interface Patience {
   deadline: number;
 }
 
-/** Retries `action` while its files are locked, until `patience` runs out. */
+/**
+ * Retries `action` while its files are locked, until `patience` runs out.
+ * `NoModificationAllowedError` is a lock. `InvalidStateError` is retried
+ * too, and if it is still there at the deadline it is reported as a disk in
+ * use (the usual cause, and what WebKit says for a second tab), with the
+ * browser's own error kept as the cause and quoted in the message.
+ */
 async function whileLocked<T>(
   machine: string,
   patience: Patience,
@@ -120,8 +169,8 @@ async function whileLocked<T>(
     try {
       return await action();
     } catch (error) {
-      if (!isLocked(error)) throw error;
-      if (performance.now() >= deadline) throw new DiskInUseError(machine);
+      if (!isLocked(error) && !isMaybeLocked(error)) throw error;
+      if (performance.now() >= deadline) throw new DiskInUseError(machine, error);
       await sleep(100);
     }
   }
@@ -162,8 +211,12 @@ export async function openDiskFiles(
   disk: string,
   reset: boolean,
 ): Promise<DiskFileIds> {
-  if (!navigator.storage?.getDirectory) {
-    throw new Error("this browser has no Origin Private File System");
+  if (
+    !navigator.storage?.getDirectory ||
+    typeof FileSystemFileHandle === "undefined" ||
+    typeof FileSystemFileHandle.prototype.createSyncAccessHandle !== "function"
+  ) {
+    throw new StorageUnavailableError();
   }
   const patience = { deadline: performance.now() + LOCK_PATIENCE_MS };
   try {

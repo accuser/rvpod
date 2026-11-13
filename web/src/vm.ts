@@ -11,7 +11,7 @@
  * The main thread only moves bytes and draws; the machine lives in the
  * worker (`worker.ts`).
  *
- * Known limitation: where `Atomics.waitAsync` is missing (Firefox), the page
+ * Known limitation: where `Atomics.waitAsync` is missing (older Firefox), the page
  * drains the output ring on a 10 ms `setInterval`. Browsers throttle timers
  * in background tabs to about once a second, so a chatty guest can fill the
  * 256 KiB ring there, and the worker then pauses it until the tab is visible
@@ -24,6 +24,7 @@ import type {
   FromWorker,
   StartMessage,
   Stats,
+  TimedWaits,
   ToWorker,
 } from "./protocol.ts";
 import { hasWaitAsync, INPUT_RING_BYTES, OUTPUT_RING_BYTES, Ring } from "./ring.ts";
@@ -85,7 +86,7 @@ export interface VmOptions {
   transport?: "auto" | Transport;
   /**
    * For tests: make the page and the worker behave as if `Atomics.waitAsync`
-   * did not exist, as in Firefox.
+   * did not exist, as in older Firefox.
    */
   withoutWaitAsync?: boolean;
   /** For tests: panic the machine after a few slices, to check the crash is reported. */
@@ -96,6 +97,8 @@ export interface VmEvents {
   /** The machine has booted its kernel and is running. */
   onStarted?: (bootMs: number, disk?: DiskInfo) => void;
   onStats?: (stats: Stats) => void;
+  /** The worker's start-up probe of `Atomics.waitAsync` timeouts has finished. */
+  onWaits?: (mode: TimedWaits) => void;
   onExit?: (reason: ExitReason, message?: string) => void;
   /** `reset()` has stopped the machine and is about to delete the overlay and start again. */
   onReset?: () => void;
@@ -135,6 +138,9 @@ export class RvpodVm {
   };
   /** The transport in use, once started. */
   transport?: Transport;
+  /** How the worker sleeps to timers, once its probe has finished (rings only). */
+  timedWaits?: TimedWaits;
+  private probe?: Promise<TimedWaits>;
 
   constructor(
     private readonly options: VmOptions,
@@ -226,6 +232,7 @@ export class RvpodVm {
       };
     }
     this.resetNext = false;
+    if (rings) this.watchProbe(worker, options);
     // The tab may be closed once it is hidden: ask the worker to make the
     // disk durable. Best effort; the guest's own flushes are what count.
     document.addEventListener("visibilitychange", this.onHide);
@@ -245,6 +252,34 @@ export class RvpodVm {
       },
       transfer,
     );
+  }
+
+  /**
+   * Runs the `Atomics.waitAsync` probe in a worker of its own (once per page)
+   * and gives the machine's worker the verdict when it arrives. Until then the
+   * machine sleeps without timed waits, so a slow probe costs nothing.
+   */
+  private watchProbe(worker: Worker, options: VmOptions): void {
+    this.probe ??= new Promise<TimedWaits>((resolve) => {
+      const probe = new Worker(options.workerUrl ?? new URL("worker.js", import.meta.url), {
+        type: "module",
+        name: "rvpod-probe",
+      });
+      const done = (mode: TimedWaits) => {
+        probe.terminate();
+        resolve(mode);
+      };
+      probe.onmessage = (event: MessageEvent<FromWorker>) => {
+        if (event.data.type === "waits") done(event.data.mode);
+      };
+      probe.onerror = () => done("fallback");
+      probe.postMessage({ type: "probe", withoutWaitAsync: options.withoutWaitAsync } satisfies ToWorker);
+    });
+    void this.probe.then((mode) => {
+      this.timedWaits = mode;
+      if (this.worker === worker) worker.postMessage({ type: "probed", ok: mode === "waitasync" } satisfies ToWorker);
+      this.events.onWaits?.(mode);
+    });
   }
 
   /**
@@ -297,8 +332,8 @@ export class RvpodVm {
     if (!ring || this.backlog.length === 0) return;
     const written = ring.write(this.backlog);
     this.backlog = this.backlog.subarray(written);
-    // Firefox's worker cannot park in `waitAsync`: if it is asleep, say so.
-    if (written > 0 && !hasWaitAsync() && ring.isSleeping()) this.post({ type: "wake" });
+    // A worker that sleeps without `waitAsync` has raised the flag: wake it.
+    if (written > 0 && ring.isSleeping()) this.post({ type: "wake" });
     if (this.backlog.length > 0 && this.retry === undefined) {
       // The ring is full (a big paste). Try again shortly.
       this.retry = setTimeout(() => {

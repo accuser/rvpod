@@ -25,12 +25,16 @@
  * ## Waking the consumer
  *
  * The producer calls `Atomics.notify` on WRITE after every write, which wakes
- * a consumer parked in `Atomics.waitAsync`. Firefox has no `waitAsync`, so a
- * consumer there raises SLEEPING before it sleeps (and checks the ring once
- * more, to close the race); a producer that sees SLEEPING set sends a
- * `postMessage` wake-up. The flag keeps those messages rare: one per sleep,
- * not one per byte.
+ * a consumer parked in `Atomics.waitAsync`. A consumer that cannot use
+ * `waitAsync` for a timed sleep raises SLEEPING before it sleeps (and checks
+ * the ring once more, to close the race); a producer that sees SLEEPING set
+ * sends a `postMessage` wake-up. The flag keeps those messages rare: one per
+ * sleep, not one per byte.
+ *
+ * Which engines need that: older Firefox has no `waitAsync` at all, and * WebKit has it but does not honour its timeout (see {@link probeTimedWaits}).
  */
+
+import type { TimedWaits } from "./protocol.ts";
 
 const WRITE = 0;
 const READ = 1;
@@ -43,11 +47,83 @@ export const INPUT_RING_BYTES = 16 * 1024;
 export const OUTPUT_RING_BYTES = 256 * 1024;
 
 /**
- * Whether `Atomics.waitAsync` exists (it does not in Firefox). Looked up on
- * each call, so a test can remove it to exercise the Firefox path.
+ * Whether `Atomics.waitAsync` exists (older Firefox has none). Looked up on
+ * each call, so a test can remove it to exercise the fallback.
  */
 export function hasWaitAsync(): boolean {
   return typeof Atomics.waitAsync === "function";
+}
+
+/** The probe's verdict; `undefined` until it has finished. */
+let probed: boolean | undefined;
+
+/**
+ * Whether `Atomics.waitAsync` may be used for a wait with a timeout. It may
+ * only once {@link probeTimedWaits} has seen it keep time: until then, and
+ * wherever the probe fails, a timed sleep uses `setTimeout` and a wake-up
+ * message instead. An early timed wait is therefore never at risk.
+ */
+export function timedWaitsWork(): boolean {
+  return hasWaitAsync() && probed === true;
+}
+
+/** What {@link timedWaitsWork} says, as the page shows it. */
+export function timedWaitsMode(): TimedWaits {
+  return timedWaitsWork() ? "waitasync" : "fallback";
+}
+
+/**
+ * Checks that `Atomics.waitAsync` times out when it should. WebKit's does
+ * not reliably: a wait with a finite timeout sometimes never settles, or
+ * settles seconds late, though `Atomics.notify` always wakes it (Playwright's
+ * WebKit 26: a 200 ms wait stayed pending for over a second, and 3 of 20
+ * 20 ms waits took 5 s between them). A guest sleeping to its next timer
+ * would sleep through it. The failure is intermittent, so one wait proves
+ * little. The probe starts 24 waits of 10 ms together, then 8 more one after
+ * another; every one must settle within 250 ms and the whole probe within
+ * 500 ms. Any miss means the fallback.
+ *
+ * It must run on an idle event loop: the machine's worker spends its first
+ * moments in long synchronous steps (loading the kernel and initramfs), which
+ * delay a healthy engine's timers just as much as a broken one's. So the page
+ * runs it in a worker of its own, concurrently with the boot (a healthy
+ * engine finishes in about 100 ms), and tells the machine's worker the verdict
+ * with {@link setProbeResult}.
+ */
+export async function probeTimedWaits(): Promise<boolean> {
+  if (!hasWaitAsync()) return (probed = false);
+  const cell = new Int32Array(new SharedArrayBuffer(8));
+  const begun = performance.now();
+  const bounded = async (): Promise<boolean> => {
+    const result = Atomics.waitAsync(cell, 0, 0, 10);
+    if (!result.async) return false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<string>((resolve) => {
+      timer = setTimeout(() => resolve("late"), 250);
+    });
+    const outcome = await Promise.race([result.value, late]);
+    clearTimeout(timer);
+    return outcome === "timed-out";
+  };
+  try {
+    const together = await Promise.all(Array.from({ length: 24 }, bounded));
+    let ok = together.every(Boolean);
+    for (let i = 0; ok && i < 8; i++) ok = await bounded();
+    probed = ok && performance.now() - begun <= 500;
+  } catch {
+    probed = false;
+  }
+  return probed;
+}
+
+/** Records a verdict reached elsewhere (the probe runs in a worker of its own). */
+export function setProbeResult(ok: boolean): void {
+  probed = ok;
+}
+
+/** For tests: forget the verdict. */
+export function resetProbe(): void {
+  probed = undefined;
 }
 
 export class Ring {
@@ -115,11 +191,12 @@ export class Ring {
 
   /**
    * Consumer: a promise that settles when data may be waiting, or after
-   * `timeoutMs`. Returns `null` where `Atomics.waitAsync` does not exist; the
-   * caller then sleeps by other means and uses {@link Ring.setSleeping}.
+   * `timeoutMs`. Returns `null` where that cannot be done with
+   * `Atomics.waitAsync` (see {@link probeTimedWaits}); the caller then sleeps
+   * by other means and uses {@link Ring.setSleeping}.
    */
   waitForData(timeoutMs: number): Promise<void> | null {
-    if (!hasWaitAsync()) return null;
+    if (!(timeoutMs === Infinity ? hasWaitAsync() : timedWaitsWork())) return null;
     const write = Atomics.load(this.header, WRITE);
     if (write !== Atomics.load(this.header, READ)) return Promise.resolve();
     const result = Atomics.waitAsync(this.header, WRITE, write, timeoutMs);
@@ -128,7 +205,7 @@ export class Ring {
 
   /** Producer: like {@link Ring.waitForData}, but for room to write. */
   waitForSpace(timeoutMs: number): Promise<void> | null {
-    if (!hasWaitAsync()) return null;
+    if (!(timeoutMs === Infinity ? hasWaitAsync() : timedWaitsWork())) return null;
     const read = Atomics.load(this.header, READ);
     if (this.free() > 0) return Promise.resolve();
     const result = Atomics.waitAsync(this.header, READ, read, timeoutMs);
