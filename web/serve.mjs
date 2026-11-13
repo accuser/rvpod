@@ -41,7 +41,14 @@ export function startServer({ port = 4173, isolated = true, assets = join(here, 
     } else {
       for (const { prefix, root, only } of routes) {
         if (!url.pathname.startsWith(prefix)) continue;
-        const name = normalize(decodeURIComponent(url.pathname.slice(prefix.length)));
+        let name;
+        try {
+          name = normalize(decodeURIComponent(url.pathname.slice(prefix.length)));
+        } catch {
+          // A malformed escape such as "%" is the client's mistake, not a crash.
+          response.writeHead(400, headers).end("bad request\n");
+          return;
+        }
         const target = join(root, name);
         // Stay inside the root, and serve only the listed assets from it.
         if (target.startsWith(root + sep) && (!only || only.includes(name))) file = target;

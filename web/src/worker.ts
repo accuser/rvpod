@@ -8,19 +8,23 @@
  * not `Atomics.wait`, because a blocked worker cannot hear `stop`.
  *
  * What each slice's outcome means lives in Rust (`rvpod-web`'s `Status`);
- * the numbering here must match it.
+ * the numbering in `schedule.ts` must match it (a Rust test checks).
  */
 
-import init, { WebVm } from "../pkg/rvpod_web.js";
+import init, { lastPanic, WebVm } from "../pkg/rvpod_web.js";
 import type { ExitReason, FromWorker, StartMessage, Stats, ToWorker } from "./protocol.ts";
 import { Ring } from "./ring.ts";
-import { afterSlice, Status } from "./schedule.ts";
+import { afterSlice, OutputWindow, Status } from "./schedule.ts";
 
 /** How long one slice should take, in milliseconds of wall time. */
 const TARGET_SLICE_MS = 4;
 const MIN_SLICE_STEPS = 20_000;
 const MAX_SLICE_STEPS = 4_000_000;
 const STATS_INTERVAL_MS = 500;
+/** Output sent by message and not yet taken by the page, at most (the ring's size). */
+const OUTPUT_WINDOW_BYTES = 256 * 1024;
+/** Slices to run before the crash test hook panics. */
+const CRASH_AFTER_SLICES = 3;
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
 
@@ -33,16 +37,39 @@ let inputRing: Ring | undefined;
 let outputRing: Ring | undefined;
 /** Guest output not yet delivered: the ring was full. */
 let pendingOutput: Uint8Array | undefined;
+/** Flow control for output sent by message. */
+const outputWindow = new OutputWindow(OUTPUT_WINDOW_BYTES);
+let crashForTesting = false;
+let exitPosted = false;
 
 function post(message: FromWorker, transfer: Transferable[] = []): void {
   scope.postMessage(message, transfer);
 }
 
+/** Tells the page the machine is finished. Only the first call counts. */
+function postExit(reason: ExitReason, message?: string, stats?: Stats): void {
+  if (exitPosted) return;
+  exitPosted = true;
+  post({ type: "exit", reason, message, stats });
+}
+
+// Backstops: whatever escapes, the page must hear about it instead of
+// waiting on a worker that has silently died.
+scope.onerror = (event) => {
+  postExit("error", `the worker failed: ${typeof event === "string" ? event : event.message}`);
+};
+scope.onunhandledrejection = (event) => {
+  postExit("error", `the worker failed: ${String(event.reason)}`);
+};
+
 scope.onmessage = (event: MessageEvent<ToWorker>) => {
   const message = event.data;
   switch (message.type) {
     case "start":
-      void start(message);
+      void boot(message).then((vm) => vm && supervise(vm));
+      break;
+    case "ack":
+      outputWindow.acked(message.bytes);
       break;
     case "stop":
       stopping = true;
@@ -120,21 +147,29 @@ function deliverInput(vm: WebVm): boolean {
   return delivered;
 }
 
-/** Sends guest output to the page, keeping what does not fit for later. */
+/**
+ * Sends guest output to the page, keeping what the page cannot take yet: the
+ * ring is full, or (without a ring) too much is unacknowledged.
+ */
 function deliverOutput(vm: WebVm): void {
   const fresh = vm.takeOutput();
-  if (!outputRing) {
-    if (fresh.length > 0) post({ type: "output", data: fresh }, [fresh.buffer]);
-    return;
-  }
   let bytes = fresh;
   if (pendingOutput) {
     bytes = new Uint8Array(pendingOutput.length + fresh.length);
     bytes.set(pendingOutput);
     bytes.set(fresh, pendingOutput.length);
   }
-  const written = bytes.length > 0 ? outputRing.write(bytes) : 0;
-  pendingOutput = written < bytes.length ? bytes.subarray(written) : undefined;
+  if (bytes.length === 0) return;
+  if (outputRing) {
+    const written = outputRing.write(bytes);
+    pendingOutput = written < bytes.length ? bytes.subarray(written) : undefined;
+  } else if (outputWindow.canSend()) {
+    outputWindow.sent(bytes.length);
+    pendingOutput = undefined;
+    post({ type: "output", data: bytes }, [bytes.buffer]);
+  } else {
+    pendingOutput = bytes;
+  }
 }
 
 /** Waits until the page has drained enough output, so a chatty guest cannot outrun it. */
@@ -145,11 +180,18 @@ async function drainPendingOutput(vm: WebVm): Promise<void> {
   }
 }
 
-async function start(message: StartMessage): Promise<void> {
+/**
+ * Loads the module and boots the guest. Kept apart from the run loop so the
+ * start message, and with it the kernel and initramfs buffers (tens of MB),
+ * is out of scope once the guest has them. Returns `undefined` after
+ * reporting a failure.
+ */
+async function boot(message: StartMessage): Promise<WebVm | undefined> {
   const begun = performance.now();
-  let vm: WebVm | undefined;
+  let vm: WebVm;
   try {
     if (message.withoutWaitAsync) Reflect.deleteProperty(Atomics, "waitAsync");
+    crashForTesting = message.crashForTesting === true;
     await init({ module_or_path: message.wasmUrl });
     if (message.rings) {
       inputRing = new Ring(message.rings.input);
@@ -162,33 +204,90 @@ async function start(message: StartMessage): Promise<void> {
       message.cmdline,
     );
   } catch (error) {
-    post({ type: "exit", reason: "error", message: `could not start: ${String(error)}` });
-    return;
+    postExit("error", `could not start: ${String(error)}`);
+    return undefined;
   }
   post({ type: "started", bootMs: performance.now() - begun });
-  await runLoop(vm);
+  return vm;
 }
 
-async function runLoop(vm: WebVm): Promise<void> {
-  const startedAt = performance.now();
-  let busyMs = 0;
-  let steps = 100_000;
-  let nextStats = startedAt + STATS_INTERVAL_MS;
-  let reason: ExitReason = "stopped";
-  let message: string | undefined;
+/** The outcome of a run. */
+interface Finish {
+  reason: ExitReason;
+  message?: string;
+}
 
+/**
+ * Runs the machine and always ends by telling the page. A panic in the wasm
+ * (the build aborts on panic, so it arrives as a `RuntimeError`) is caught
+ * here and reported as a crash, with whatever output the guest had produced
+ * and the last stats.
+ */
+async function supervise(vm: WebVm): Promise<void> {
+  const startedAt = performance.now();
+  const progress = { busyMs: 0 };
   const stats = (): Stats => ({
     instret: vm.instret(),
     wallMs: performance.now() - startedAt,
-    busyMs,
+    busyMs: progress.busyMs,
     guestSeconds: vm.guestSeconds(),
   });
+  let finish: Finish;
+  try {
+    finish = await runLoop(vm, progress, stats);
+  } catch (error) {
+    let detail = String(error);
+    try {
+      const panic = lastPanic();
+      if (panic) detail = `${panic} (${detail})`;
+    } catch {
+      // The instance is unusable; the original error will have to do.
+    }
+    finish = { reason: "error", message: `the machine crashed: ${detail}` };
+  }
+
+  // The last output (the shutdown messages, or what came before a crash)
+  // matters most: give the page a moment to take it.
+  try {
+    deliverOutput(vm);
+    const deadline = performance.now() + 1000;
+    while (pendingOutput && performance.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      deliverOutput(vm);
+    }
+  } catch {
+    // After a crash there may be nothing left to take.
+  }
+  let last: Stats | undefined;
+  try {
+    last = stats();
+  } catch {
+    // As above.
+  }
+  postExit(finish.reason, finish.message, last);
+  try {
+    vm.free();
+  } catch {
+    // As above.
+  }
+}
+
+async function runLoop(
+  vm: WebVm,
+  progress: { busyMs: number },
+  stats: () => Stats,
+): Promise<Finish> {
+  let steps = 100_000;
+  let slices = 0;
+  let nextStats = performance.now() + STATS_INTERVAL_MS;
+  let finish: Finish = { reason: "stopped" };
 
   while (!stopping) {
+    if (crashForTesting && ++slices === CRASH_AFTER_SLICES) vm.panicForTesting();
     const before = performance.now();
     const status = vm.run(steps);
     const took = performance.now() - before;
-    busyMs += took;
+    progress.busyMs += took;
     if (status === Status.Slice) {
       // Aim for TARGET_SLICE_MS, changing by at most a factor of two a time
       // so one slow slice (a page fault, a GC) does not swing the size.
@@ -202,8 +301,7 @@ async function runLoop(vm: WebVm): Promise<void> {
     const waitMs = status === Status.Waiting ? vm.waitMs() : 0;
     const action = afterSlice(status, delivered, waitMs);
     if (action.kind === "stop") {
-      reason = action.reason;
-      if (reason === "error") message = vm.error();
+      finish = { reason: action.reason, message: action.reason === "error" ? vm.error() : undefined };
       break;
     }
     await drainPendingOutput(vm);
@@ -226,15 +324,5 @@ async function runLoop(vm: WebVm): Promise<void> {
       post({ type: "stats", stats: stats() });
     }
   }
-
-  // The last output (the shutdown messages) matters most: give the page a
-  // moment to take it.
-  deliverOutput(vm);
-  const deadline = performance.now() + 1000;
-  while (pendingOutput && performance.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    deliverOutput(vm);
-  }
-  post({ type: "exit", reason, message, stats: stats() });
-  vm.free();
+  return finish;
 }

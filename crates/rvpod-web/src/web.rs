@@ -4,6 +4,8 @@
 //! as `f64`: JavaScript numbers are exact up to 2^53, which is some years of
 //! guest time at the interpreter's speed, and it avoids `BigInt`.
 
+use std::cell::RefCell;
+
 use rvpod_devices::virtio::Entropy;
 use wasm_bindgen::prelude::*;
 
@@ -17,6 +19,29 @@ extern "C" {
     /// copies the guest-side slice in and the result back out.
     #[wasm_bindgen(js_namespace = crypto, js_name = getRandomValues, catch)]
     fn get_random_values(buf: &mut [u8]) -> Result<JsValue, JsValue>;
+}
+
+#[wasm_bindgen]
+extern "C" {
+    /// `console.error`, for panic messages: the default hook has nowhere to
+    /// write on `wasm32-unknown-unknown`, so a panic would be a bare
+    /// `unreachable` trap.
+    #[wasm_bindgen(js_namespace = console, js_name = error)]
+    fn console_error(message: &str);
+}
+
+thread_local! {
+    /// The message of the last panic, for the worker to put in its report.
+    static LAST_PANIC: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// The last panic's message, if the machine has panicked. After a panic the
+/// wasm instance is unusable (the build aborts on panic), but this still
+/// answers, so the page can say what happened.
+#[wasm_bindgen(js_name = lastPanic)]
+#[must_use]
+pub fn last_panic() -> Option<String> {
+    LAST_PANIC.with(|slot| slot.borrow().clone())
 }
 
 /// Entropy from the browser's CSPRNG.
@@ -46,6 +71,11 @@ impl WebVm {
     /// Returns a message if the device cannot be attached.
     #[wasm_bindgen(constructor)]
     pub fn new(ram_mib: u32) -> Result<WebVm, String> {
+        std::panic::set_hook(Box::new(|info| {
+            let message = info.to_string();
+            console_error(&format!("rvpod: panic: {message}"));
+            LAST_PANIC.with(|slot| *slot.borrow_mut() = Some(message));
+        }));
         Ok(Self {
             vm: Vm::new(ram_mib, Some(Box::new(WebEntropy)))?,
         })
@@ -95,6 +125,18 @@ impl WebVm {
     #[wasm_bindgen(js_name = consoleInput)]
     pub fn console_input(&mut self, bytes: &[u8]) {
         self.vm.console_input(bytes);
+    }
+
+    /// Panics on purpose, so the tests can check that the page reports a
+    /// crashed machine. It is the real failure path (a panic aborts the wasm
+    /// instance with a trap), not a simulation of it.
+    ///
+    /// # Panics
+    /// Always.
+    #[wasm_bindgen(js_name = panicForTesting)]
+    #[allow(clippy::unused_self)] // a method so the worker can call it on the instance
+    pub fn panic_for_testing(&self) {
+        panic!("panic requested by the test hook");
     }
 
     /// Why a slice returned the error status.

@@ -26,9 +26,8 @@ async function bootAndRunUname(
   page.on("console", (message) => {
     if (message.type() === "warning") warnings.push(message.text());
   });
-  page.on("pageerror", (error) => {
-    throw error;
-  });
+  const pageErrors: string[] = [];
+  page.on("pageerror", (error) => pageErrors.push(String(error)));
 
   const loaded = Date.now();
   await page.goto(url ?? "/");
@@ -88,9 +87,22 @@ async function bootAndRunUname(
     .toBeGreaterThan(0);
   const mips = await page.locator("#mips").textContent();
 
+  // A burst of output, well over the 256 KiB the ring and the message window
+  // hold, must get through (the guest is paused while the page catches up)
+  // and leave the shell responsive.
+  await page.keyboard.type("head -c 400000 /dev/zero | base64; echo done-$((6*7))\n");
+  await expect
+    .poll(async () => (await screenLines(page)).includes("done-42"), {
+      message: "the burst finishing",
+      timeout: 90_000,
+    })
+    .toBe(true);
+
   // A guest shutdown reaches the page as a stopped machine.
   await page.keyboard.type("poweroff -f\n");
   await expect(page.locator("body")).toHaveAttribute("data-state", "stopped", { timeout: 30_000 });
+
+  expect(pageErrors).toEqual([]);
 
   console.log(`[${label}] shell after ${bootSeconds.toFixed(1)} s; ${mips}`);
 }
@@ -104,4 +116,19 @@ test("boots the initramfs to a busybox shell and runs uname -m", async ({ page, 
 test("boots and takes input without Atomics.waitAsync", async ({ page, baseURL }, info) => {
   test.skip(info.project.name !== "chromium-isolated", "needs the rings");
   await bootAndRunUname(page, `${baseURL}/?waitasync=off`, "no waitAsync", true);
+});
+
+// A panic in the machine is a wasm trap. The page must say so and stop,
+// rather than hang on a frozen terminal.
+test("reports a crashed machine instead of hanging", async ({ page, baseURL }, info) => {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (error) => pageErrors.push(String(error)));
+  await page.goto(`${baseURL}/?crash=1`);
+  await expect(page.locator("body")).toHaveAttribute("data-state", "error", { timeout: 60_000 });
+  await expect
+    .poll(async () => (await screenLines(page)).join("\n"), { timeout: 5_000 })
+    .toContain("the machine crashed");
+  // Rust's panic message comes through, not a bare "unreachable".
+  expect(await page.locator("#terminal").innerText()).toContain("panic requested by the test hook");
+  expect(pageErrors, `[${info.project.name}]`).toEqual([]);
 });

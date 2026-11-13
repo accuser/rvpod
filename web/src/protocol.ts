@@ -21,6 +21,8 @@ export interface StartMessage {
   rings?: { input: SharedArrayBuffer; output: SharedArrayBuffer };
   /** For tests: remove `Atomics.waitAsync` in the worker, as in Firefox. */
   withoutWaitAsync?: boolean;
+  /** For tests: panic the machine after a few slices, to check the crash is reported. */
+  crashForTesting?: boolean;
 }
 
 /** Page to worker. */
@@ -29,6 +31,8 @@ export type ToWorker =
   | { type: "stop" }
   /** Keystrokes, when there are no rings. */
   | { type: "input"; data: Uint8Array }
+  /** The page has written `bytes` of `output` messages to its terminal. */
+  | { type: "ack"; bytes: number }
   /** Wake the worker: input has landed in the ring while it was asleep. */
   | { type: "wake" };
 

@@ -21,8 +21,8 @@ use rvpod_machine::{LinuxImage, Machine, Outcome, Reset, TIMEBASE_HZ};
 
 /// How a slice of the machine ended, as a small code the worker can switch on.
 ///
-/// The discriminants are part of the interface with `web/src/vm.ts`: keep the
-/// two in step.
+/// The discriminants are part of the interface with `web/src/schedule.ts`
+/// (`Status` there). A test below checks that the two agree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Status {
@@ -221,6 +221,36 @@ mod tests {
     fn refuses_something_that_is_not_a_kernel() {
         let mut vm = Vm::new(1, None).unwrap();
         assert!(vm.boot(&[0; 16], None, "").is_err());
+    }
+
+    /// The TypeScript copy of the status codes must match these.
+    #[test]
+    fn status_codes_match_the_typescript_table() {
+        let source = include_str!("../../../web/src/schedule.ts");
+        // Exhaustive, so adding a variant forces this table to grow.
+        let name = |status: Status| match status {
+            Status::Slice => "Slice",
+            Status::Waiting => "Waiting",
+            Status::Idle => "Idle",
+            Status::Shutdown => "Shutdown",
+            Status::Reboot => "Reboot",
+            Status::Error => "Error",
+        };
+        for status in [
+            Status::Slice,
+            Status::Waiting,
+            Status::Idle,
+            Status::Shutdown,
+            Status::Reboot,
+            Status::Error,
+        ] {
+            let entry = format!("  {}: {},", name(status), status as u8);
+            assert!(
+                source.contains(&entry),
+                "web/src/schedule.ts lacks `{}`",
+                entry.trim()
+            );
+        }
     }
 
     #[test]

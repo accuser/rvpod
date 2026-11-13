@@ -33,12 +33,15 @@ function showStats(stats: Stats): void {
   // Two figures: instructions per second spent inside the interpreter (its
   // speed), and per second of wall time since boot (what the guest got, which
   // is lower while it sleeps).
-  const busy = stats.instret / (stats.busyMs / 1000) / 1e6;
-  const wall = stats.instret / (stats.wallMs / 1000) / 1e6;
+  // Nothing to divide by before the first slice has run.
+  const mips = (ms: number) =>
+    ms > 0 && Number.isFinite(stats.instret) ? stats.instret / (ms / 1000) / 1e6 : undefined;
+  const show = (value: number | undefined) => (value === undefined ? "\u2013" : value.toFixed(1));
+  const busy = mips(stats.busyMs);
   element("mips").textContent =
-    `${busy.toFixed(1)} MIPS running, ${wall.toFixed(1)} MIPS overall, ` +
+    `${show(busy)} MIPS running, ${show(mips(stats.wallMs))} MIPS overall, ` +
     `guest clock ${stats.guestSeconds.toFixed(1)} s`;
-  document.body.dataset.mips = busy.toFixed(2);
+  if (busy !== undefined) document.body.dataset.mips = busy.toFixed(2);
 }
 
 const params = new URLSearchParams(location.search);
@@ -57,6 +60,7 @@ const vm = new RvpodVm(
     workerUrl: "/dist/worker.js",
     wasmUrl: "/dist/rvpod_web_bg.wasm",
     withoutWaitAsync: params.get("waitasync") === "off",
+    crashForTesting: params.get("crash") === "1",
     transport: params.get("transport") === "messages" ? "messages" : "auto",
   },
   {

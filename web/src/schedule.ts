@@ -48,3 +48,34 @@ export function afterSlice(status: number, inputDelivered: boolean, waitMs: numb
       return { kind: "run" };
   }
 }
+
+/**
+ * Flow control for guest output sent by `postMessage` (the page is not
+ * cross-origin isolated, so there is no ring to fill up). The worker counts
+ * bytes sent and not yet acknowledged; the page acknowledges each chunk once
+ * its terminal has taken it. Above `limit` the worker holds output back and
+ * pauses the guest, as it does when the output ring is full.
+ */
+export class OutputWindow {
+  unacked = 0;
+  readonly limit: number;
+
+  // Not a parameter property: Node's type stripping (used by the unit tests)
+  // cannot erase those.
+  constructor(limit: number) {
+    this.limit = limit;
+  }
+
+  /** Whether another chunk may be sent. */
+  canSend(): boolean {
+    return this.unacked < this.limit;
+  }
+
+  sent(bytes: number): void {
+    this.unacked += bytes;
+  }
+
+  acked(bytes: number): void {
+    this.unacked = Math.max(0, this.unacked - bytes);
+  }
+}

@@ -23,7 +23,12 @@ import { hasWaitAsync, INPUT_RING_BYTES, OUTPUT_RING_BYTES, Ring } from "./ring.
 
 /** The part of an xterm.js `Terminal` that rvpod uses. */
 export interface TerminalLike {
-  write(data: Uint8Array): void;
+  /**
+   * Writes guest output. `callback` must be called once the terminal has
+   * taken the data (xterm.js does): it is how the page paces a guest that
+   * writes faster than the terminal can draw, when there are no rings.
+   */
+  write(data: Uint8Array, callback?: () => void): void;
   onData(listener: (data: string) => void): { dispose(): void };
 }
 
@@ -53,6 +58,8 @@ export interface VmOptions {
    * did not exist, as in Firefox.
    */
   withoutWaitAsync?: boolean;
+  /** For tests: panic the machine after a few slices, to check the crash is reported. */
+  crashForTesting?: boolean;
 }
 
 export interface VmEvents {
@@ -83,6 +90,12 @@ export class RvpodVm {
   private backlog: Uint8Array = new Uint8Array(0);
   private retry?: ReturnType<typeof setTimeout>;
   private exited?: (reason: ExitReason) => void;
+  /** Set from the first moment of `start()`, before any `await`, so a second call is refused. */
+  private starting = false;
+  /** Set if `stop()` came while `start()` was still fetching. */
+  private cancelled = false;
+  /** Concurrent `stop()` calls share this. */
+  private stopping?: Promise<void>;
   /** The transport in use, once started. */
   transport?: Transport;
 
@@ -100,7 +113,18 @@ export class RvpodVm {
 
   /** Fetches the boot assets, starts the worker and boots the guest. */
   async start(): Promise<void> {
-    if (this.worker) throw new Error("the machine is already started");
+    if (this.starting || this.worker) throw new Error("the machine is already started");
+    this.starting = true;
+    this.cancelled = false;
+    try {
+      await this.launch();
+    } catch (error) {
+      this.starting = false;
+      throw error;
+    }
+  }
+
+  private async launch(): Promise<void> {
     const { options } = this;
     const wanted = options.transport ?? "auto";
     const isolated = typeof crossOriginIsolated !== "undefined" && crossOriginIsolated;
@@ -127,6 +151,10 @@ export class RvpodVm {
       options.initrd === undefined ? undefined : bytesOf(options.initrd),
     ]);
 
+    if (this.cancelled) {
+      this.starting = false;
+      return;
+    }
     const worker = new Worker(options.workerUrl ?? new URL("worker.js", import.meta.url), {
       type: "module",
       name: "rvpod",
@@ -157,14 +185,21 @@ export class RvpodVm {
         wasmUrl: String(options.wasmUrl ?? new URL("rvpod_web_bg.wasm", import.meta.url)),
         rings,
         withoutWaitAsync: options.withoutWaitAsync,
+        crashForTesting: options.crashForTesting,
       },
       transfer,
     );
   }
 
   /** Asks the machine to stop and resolves when the worker has exited. */
-  async stop(): Promise<void> {
-    if (!this.worker) return;
+  stop(): Promise<void> {
+    if (this.starting && !this.worker) this.cancelled = true;
+    if (!this.worker) return Promise.resolve();
+    this.stopping ??= this.doStop();
+    return this.stopping;
+  }
+
+  private async doStop(): Promise<void> {
     const stopped = new Promise<void>((resolve) => {
       this.exited = () => resolve();
     });
@@ -234,9 +269,13 @@ export class RvpodVm {
       case "stats":
         this.events.onStats?.(message.stats);
         break;
-      case "output":
-        this.terminal?.write(message.data);
+      case "output": {
+        const bytes = message.data.length;
+        const ack = () => this.post({ type: "ack", bytes });
+        if (this.terminal) this.terminal.write(message.data, ack);
+        else ack();
         break;
+      }
       case "exit":
         if (message.stats) this.events.onStats?.(message.stats);
         this.finish(message.reason, message.message);
@@ -259,6 +298,8 @@ export class RvpodVm {
   private teardown(): void {
     this.worker?.terminate();
     this.worker = undefined;
+    this.starting = false;
+    this.stopping = undefined;
     this.outputRing = undefined;
     this.inputRing = undefined;
     if (this.reader !== undefined) clearInterval(this.reader);
