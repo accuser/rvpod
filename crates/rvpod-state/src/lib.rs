@@ -332,6 +332,6 @@ mod tests {
         let bytes = vec![0xff, 0xff, 0xff, 0xff, 1, 2, 3];
         assert_eq!(Reader::new(&bytes).count(8), Err(StateError::Truncated));
         let ok = [2, 0, 0, 0, 1, 2, 3, 4];
-        assert_eq!(Reader::new(&ok).count(4), Ok(2));
+        assert_eq!(Reader::new(&ok).count(2), Ok(2));
     }
 }

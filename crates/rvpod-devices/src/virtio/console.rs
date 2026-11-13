@@ -166,6 +166,25 @@ mod tests {
     }
 
     #[test]
+    fn state_round_trips_and_an_overfull_buffer_is_refused() {
+        let mut a = Console::default();
+        a.push_input(b"to the guest");
+        a.output.extend_from_slice(b"from the guest");
+        let mut w = Writer::new();
+        a.save_state(&mut w);
+        let mut b = Console::default();
+        b.load_state(&mut Reader::new(w.as_bytes())).unwrap();
+        assert_eq!(b.input, a.input);
+        assert_eq!(b.take_output(), b"from the guest");
+
+        let mut huge = Writer::new();
+        huge.bytes(&vec![0; BUFFER_LIMIT + 1]);
+        huge.bytes(b"");
+        assert!(b.load_state(&mut Reader::new(huge.as_bytes())).is_err());
+        assert_eq!(b.input, a.input, "a refused state changes nothing");
+    }
+
+    #[test]
     fn receive_buffers_wait_for_input() {
         let mut mmio = Mmio::new(Box::new(Console::default()));
         let mut ram = Ram(vec![0; 0x10000]);

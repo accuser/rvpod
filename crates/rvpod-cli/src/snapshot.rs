@@ -23,8 +23,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rvpod_agent_protocol::{Deframer, Request, Response, frame};
-use rvpod_devices::virtio::Rng;
 use rvpod_devices::virtio::Block;
+use rvpod_devices::virtio::Rng;
 use rvpod_machine::{LinuxImage, Machine, Outcome};
 use rvpod_snapshot::{Compressor, DiskSlot, Snapshot};
 use rvpod_storage::manifest::to_hex;
@@ -80,8 +80,8 @@ impl HostDisk {
             }
             DiskSource::Chunked(dir) => {
                 let manifest = Path::new(dir).join("manifest.json");
-                let bytes = std::fs::read(&manifest)
-                    .map_err(|e| format!("{}: {e}", manifest.display()))?;
+                let bytes =
+                    std::fs::read(&manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
                 let manifest = Manifest::parse(&bytes).map_err(|e| format!("{dir}: {e}"))?;
                 let (disk, _) = ChunkedDisk::open(
                     manifest,
@@ -269,7 +269,11 @@ impl Agent {
     /// If the channel's buffer cannot take it (requests are small).
     pub fn send(machine: &mut Machine, request: &Request) {
         let bytes = frame(&request.encode());
-        assert_eq!(machine.agent_send(&bytes), bytes.len(), "the agent channel is full");
+        assert_eq!(
+            machine.agent_send(&bytes),
+            bytes.len(),
+            "the agent channel is full"
+        );
     }
 }
 
@@ -307,9 +311,10 @@ pub fn wait_for_agent(
         if let Some(response) = agent.poll(&mut board.machine) {
             return Ok(response);
         }
-        if board.machine.hart.instret - start >= limits.steps || Instant::now() >= limits.deadline
-        {
-            return Err(format!("nothing from the agent while waiting for {waiting_for}"));
+        if board.machine.hart.instret - start >= limits.steps || Instant::now() >= limits.deadline {
+            return Err(format!(
+                "nothing from the agent while waiting for {waiting_for}"
+            ));
         }
         match board.pump()? {
             Outcome::StepLimit | Outcome::Idle => {}
@@ -382,7 +387,11 @@ pub fn build(
     let mut agent = Agent::default();
     match wait_for_agent(&mut board, &mut agent, limits, "Ready", console)? {
         Response::Ready { .. } => {}
-        other => return Err(format!("the agent's first message was {other:?}, not Ready")),
+        other => {
+            return Err(format!(
+                "the agent's first message was {other:?}, not Ready"
+            ));
+        }
     }
     if spec.sync {
         Agent::send(
@@ -448,12 +457,12 @@ impl std::fmt::Display for RestoreFailure {
 /// # Errors
 /// If the bytes are not a valid snapshot for this build.
 pub fn snapshot_ram_mib(bytes: &[u8]) -> Result<usize, RestoreFailure> {
-    let snapshot = Snapshot::parse(bytes).map_err(classify)?;
-    let info = snapshot.info().map_err(classify)?;
-    Ok(usize::try_from(info.ram.pages * 4096 >> 20).unwrap_or(usize::MAX))
+    let snapshot = Snapshot::parse(bytes).map_err(|e| classify(&e))?;
+    let info = snapshot.info().map_err(|e| classify(&e))?;
+    Ok(usize::try_from((info.ram.pages * 4096) >> 20).unwrap_or(usize::MAX))
 }
 
-fn classify(error: rvpod_snapshot::Error) -> RestoreFailure {
+fn classify(error: &rvpod_snapshot::Error) -> RestoreFailure {
     use rvpod_snapshot::Error;
     let why = error.to_string();
     match error {
@@ -475,13 +484,13 @@ pub fn restore(
     ram_mib: Option<usize>,
     disks: &[DiskSpec],
 ) -> Result<Board, RestoreFailure> {
-    let snapshot = Snapshot::parse(bytes).map_err(classify)?;
+    let snapshot = Snapshot::parse(bytes).map_err(|e| classify(&e))?;
     let ram_mib = match ram_mib {
         Some(n) => n,
         None => snapshot_ram_mib(bytes)?,
     };
     let mut board = Board::new(ram_mib, disks).map_err(RestoreFailure::Failed)?;
-    board.restore(&snapshot).map_err(classify)?;
+    board.restore(&snapshot).map_err(|e| classify(&e))?;
     Ok(board)
 }
 

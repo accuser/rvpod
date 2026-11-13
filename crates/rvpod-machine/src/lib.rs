@@ -19,6 +19,13 @@
 //! kernel is started with [`Machine::boot_linux`], which builds the device
 //! tree and serves the SBI from Rust instead of running M-mode firmware.
 //!
+//! # Snapshots
+//!
+//! [`Machine::save_state`] and [`Machine::restore_state`] save and restore
+//! everything the guest can observe except RAM and the host's backends; the
+//! `rvpod-snapshot` crate puts them, RAM and the disks in a file. The
+//! documentation at the top of `src/state.rs` lists what is and is not saved.
+//!
 //! # Time
 //!
 //! `mtime` advances by one tick per step, so time is deterministic: the

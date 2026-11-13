@@ -31,6 +31,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets --target wasm32-wasip1
       - run: cargo clippy -p rvpod-agent --target riscv64gc-unknown-linux-musl
       - run: cargo clippy -p rvpod-web --target wasm32-unknown-unknown
+      # The snapshot decoder is what the browser will run (phase 6b).
+      - run: cargo clippy -p rvpod-snapshot --target wasm32-unknown-unknown
 
   test:
     name: Test (native and wasm32-wasip1)
@@ -115,6 +117,15 @@ jobs:
         env:
           RVPOD_REQUIRE_LINUX: 1
         run: cargo test --release -p rvpod-machine --test linux_boot -- --nocapture --test-threads 1
+
+      - name: Snapshots, exact continuation (initramfs boot, restored at several points)
+        env:
+          RVPOD_REQUIRE_LINUX: 1
+        run: cargo test --release -p rvpod-snapshot --test linux -- --nocapture --test-threads 1
+      - name: Snapshots, end to end (build, restore, ping the agent, the rvpod binary)
+        env:
+          RVPOD_REQUIRE_LINUX: 1
+        run: cargo test --release -p rvpod-cli --test snapshot -- --nocapture --test-threads 1
 
   # The wasm module, the web bundle and the chunked root disk, built once for
   # the engine jobs below (rather than three times, once in each).

@@ -47,9 +47,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvpod_cli::host::{FileDisk, OsEntropy};
-use rvpod_cli::snapshot::{
-    self, Build, DiskSource, DiskSpec, HostDisk, RestoreFailure, serve_all,
-};
+use rvpod_cli::snapshot::{self, Build, DiskSource, DiskSpec, HostDisk, RestoreFailure, serve_all};
 use rvpod_core::Stop;
 use rvpod_devices::virtio::{Block, Rng};
 use rvpod_machine::{LinuxImage, Machine, Outcome};
@@ -465,6 +463,7 @@ fn run_chunk_image(mut args: impl Iterator<Item = String>) -> Result<ExitCode, S
 
 /// `rvpod snapshot <Image> --out FILE ...`: boots the guest to its agent's
 /// `Ready`, syncs, and writes the snapshot.
+#[allow(clippy::cast_precision_loss)] // statistics only
 fn run_snapshot(args: &Args) -> Result<ExitCode, String> {
     let kernel = read(&args.file)?;
     let initrd = args.initrd.as_deref().map(read).transpose()?;
@@ -513,7 +512,7 @@ fn run_snapshot_info(mut args: impl Iterator<Item = String>) -> Result<ExitCode,
     }
     println!(
         "  RAM: {} MiB, {} of {} pages present, {} bytes compressed",
-        info.ram.pages * 4096 >> 20,
+        (info.ram.pages * 4096) >> 20,
         info.ram.present,
         info.ram.pages,
         info.ram.compressed

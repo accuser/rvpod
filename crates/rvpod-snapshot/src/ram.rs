@@ -151,10 +151,12 @@ pub(crate) fn decode(section: &[u8], ram_size: usize) -> Result<Vec<u8>, Error> 
         error,
     };
     let shape = parse(section).map_err(corrupt)?;
-    if shape.pages * PAGE != ram_size {
+    // Checked: on a 32-bit target (WebAssembly) a hostile page count could
+    // otherwise wrap round to the machine's size.
+    if shape.pages.checked_mul(PAGE) != Some(ram_size) {
         return Err(Error::Layout(format!(
             "the snapshot's RAM is {} MiB and the machine's is {} MiB",
-            (shape.pages * PAGE) >> 20,
+            (shape.pages as u64 * PAGE as u64) >> 20,
             ram_size >> 20
         )));
     }

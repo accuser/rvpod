@@ -4,7 +4,9 @@ A riscv64 system emulator in Rust that compiles to WebAssembly, boots a
 minimal Linux kernel in a browser tab, and runs unmodified riscv64 OCI
 containers with `crun` — entirely client-side.
 
-> **Status: phase 5 (browser) is complete bar one manual check: Alpine boots
+> **Status: phase 6a (snapshots: the format, save and restore of the whole
+> machine, and the native builder) is in; restoring in the browser and
+> publishing are 6b and 6c. Phase 5 (browser) is complete bar one manual check: Alpine boots
 > from its root disk in Chromium, Firefox and WebKit (in CI), with changes that
 > survive a reload, and the first MIPS figures are recorded below. Real
 > Safari is a one-off check by hand ("Checking in Safari"). Phase 4 (storage)
@@ -42,7 +44,9 @@ containers with `crun` — entirely client-side.
 | `rvpod-sbi` | The SBI 2.0 calls a Linux guest needs, served in Rust instead of M-mode firmware. |
 | `rvpod-machine` | The board: RAM, memory map, timer and interrupt wiring, ELF loading, Linux boot and the device tree. |
 | `rvpod-storage` | Chunked, hash-verified base images with a copy-on-write overlay, behind virtio-blk's `Disk` trait. Plain Rust over a small `Store` trait; the browser supplies OPFS. |
-| `rvpod-cli` | The native `rvpod` runner: bare-metal programs with tracing, Linux with a console, and `chunk-image` for the browser's disk. |
+| `rvpod-state` | The small hand-written binary encoding components save their state with. `no_std`. |
+| `rvpod-snapshot` | The snapshot file: a versioned container with the machine's state, RAM (zero pages left out, the rest in zstd) and each disk's overlay. Pure Rust, so the browser can decode it. |
+| `rvpod-cli` | The native `rvpod` runner: bare-metal programs with tracing, Linux with a console, `snapshot` and `--restore`, and `chunk-image` for the browser's disk. |
 | `rvpod-web` | The wasm-bindgen interface the browser's worker calls: build, boot and run the machine in slices. Plain Rust on native targets. |
 | `rvpod-agent` | The guest agent: a static riscv64 musl binary that runs commands for the host. |
 | `rvpod-agent-protocol` | The framed request/response protocol the host and the agent share. `no_std`. |
@@ -177,6 +181,162 @@ pinning it. The boot test drives the same guest:
 ```sh
 cargo test --release -p rvpod-machine --test linux_boot -- --nocapture --test-threads 1
 ```
+
+### Snapshots
+
+A snapshot is the whole machine at one instant, with the disk changes the guest
+had made by then, in one file. Alpine boots to a prompt in about 2.3 s natively
+and its snapshot restores, and the agent answers a `Ping`, in under 100 ms.
+
+```sh
+# Build one: boots to the guest agent's Ready, runs sync, writes the file.
+cargo run --release -p rvpod-cli -- snapshot target/linux/Image \
+  --disk target/linux/rootfs.ext4 \
+  --append "console=ttyS0 root=/dev/vda rw init=/sbin/rvpod-init" \
+  --out alpine.snap                    # --chunked DIR for a chunked disk
+cargo run --release -p rvpod-cli -- snapshot-info alpine.snap
+
+# Resume it, with the same disks in the same order. Press Enter for a prompt.
+cargo run --release -p rvpod-cli -- linux --restore alpine.snap \
+  --disk target/linux/rootfs.ext4
+```
+
+`snapshot` defaults to 256 MiB of RAM (what the browser gives the guest) and
+compresses at zstd level 19, which is worth a few seconds for a file that is
+built once and downloaded many times (`--zstd-level N` changes it; `--no-sync`
+skips the `sync`). `linux --restore` takes the RAM size from the snapshot, and
+if the snapshot is from another build and an `Image` was given, it boots from
+scratch instead. After a restore the guest's disk changes are discarded when
+the process exits, so the image the snapshot is keyed to stays what it was.
+
+#### The file
+
+All integers are little-endian. The header is checked before anything is
+decoded:
+
+| Field | |
+| --- | --- |
+| magic `RVPODSNP` | 8 bytes |
+| format version | `u32` (1) |
+| emulator version | `u32` length, then UTF-8: the crate version and the git commit it was built from, e.g. `0.0.1+ddd142829437`, with `-dirty` for uncommitted changes |
+| number of sections | `u32` |
+| per section: tag, absolute offset, length, CRC-32 of its bytes | 4 bytes, `u64`, `u64`, `u32` |
+| CRC-32 of everything above | `u32` |
+| the sections, in order, with no gaps | |
+
+| Section | Holds |
+| --- | --- |
+| `META` | the layout: RAM size, and each virtio slot's device kind and configuration (a disk's capacity, read-only flag and serial), and which slot is the agent's |
+| `HART` | registers, `pc`, privilege, every CSR, the LR/SC reservation |
+| `PLAT` | `mtime`, the SBI timer deadline, interrupt lines, CLINT, PLIC, UART |
+| `VIRT` | each virtio slot's transport, queues and the device's own state |
+| `RAM ` | RAM: a bitmap of which 4 KiB pages are present (all-zero pages are left out), then the present pages of each 1 MiB stretch of RAM as one independent zstd frame |
+| `DISK` | per disk: the base image's identity (the chunk manifest's id), its size, and the overlay delta: the numbers of the 4 KiB blocks written, and their contents as one zstd frame |
+
+The state sections are written by hand, field by field, in a fixed order, by
+the component that owns the state (`rvpod-state` is the `Writer` and `Reader`),
+not derived from the Rust types: a refactor cannot change the format by
+accident, and changing what is saved is an edit that bumps the format version.
+serde was not used for that reason. Decoding never panics: every count is
+checked against the bytes left before it allocates, and a state no hart or
+device could have been in is an error.
+
+A reader stops at the first of: bad magic, a format version it does not read,
+another emulator version (so a stale snapshot falls back to a cold boot), a file
+shorter than its table says, a bad header checksum, an inconsistent table, a bad
+section checksum. Only then is anything decoded. A restore checks the
+machine and the disks the host attached against the snapshot, decodes RAM and the
+overlays, and applies them; if any step fails, the machine and the disks are as
+they were (the machine's own state is read in full before any of it is applied,
+and the disks' overlays are put back if a later step fails).
+
+zstd is decoded with `ruzstd`, which is pure Rust and builds for
+`wasm32-unknown-unknown`, so the browser can read the same file. Encoding is the
+caller's choice (`rvpod_snapshot::Compressor`): the `rvpod` binary uses the C
+`zstd` library, kept out of every crate the browser builds; `PureRust`, which
+is `ruzstd`'s encoder at its fastest level (the others are not implemented yet), is for hosts without a C
+compiler and for tests, and gives a file about 1.6 times the size (measured on
+the Alpine boot's RAM: 4.8 MiB against 3.1 MiB at zstd level 3).
+
+#### What is saved
+
+| | Saved | Not saved |
+| --- | --- | --- |
+| Hart | `x` and `f` registers, `pc`, privilege, `instret`; every CSR (`mstatus`, `satp`, `mtvec`/`stvec`, `mepc`/`sepc`, `mcause`/`scause`, `mtval`/`stval`, `mie`, both halves of `mip`, `medeleg`/`mideleg`, `fcsr` as `fflags` and `frm`, `mcycle`/`minstret`, `time`, `stimecmp`, `mcounteren`/`scounteren`, `menvcfg`/`senvcfg`, `mscratch`/`sscratch`); the LR/SC reservation; the `WFI` and SBI-in-host flags | The TLB and the decoded-instruction cache: pure optimisations, flushed on restore. PMP is not implemented (it reads as zero), so there is nothing to save |
+| Platform | `mtime`, the SBI timer deadline, the external interrupt lines and the recompute flag, `tohost`, CLINT `msip` and `mtimecmp`, PLIC priorities, levels, pending, in-service, enables and thresholds, UART registers and FIFOs including unread output | `Machine::pace_idle`: the host's choice |
+| virtio slot | `Status`, feature selectors and the features the driver accepted, queue selector, interrupt status, every queue's size, `ready`, descriptor, available and used addresses, `next_avail` and `next_used`; the console's two buffers | The host backends: a disk's contents, the entropy source, the host end of the agent channel. The host attaches them again, and a restore checks the layout (kinds, order, a disk's capacity, read-only flag and serial) first |
+| RAM | every page that is not all zero | all-zero pages (restored as zero) |
+| Disks | the base image's identity, its size, and every block of the overlay | the base image itself, and the chunk cache (a cache of the base) |
+
+The rng and block devices have no state beyond the transport's. A snapshot is
+taken between instructions with no request in flight on the host side (a disk
+read waiting for a chunk): `Machine::save_state` refuses with `Busy`, and the
+builder runs on until the chunk is served.
+
+#### The disk
+
+The guest's RAM holds the kernel's page cache and the ext4 state of the disk *as
+it was at snapshot time*, and booting Alpine read-write writes to it (the
+superblock, the journal). The base image plus nothing is not that disk. So:
+
+- The builder never lets the guest write the image. Each disk is a `CowDisk`
+  over the image file (read-only underneath), or a `ChunkedDisk` over in-memory
+  stores seeded from a chunk directory.
+- The snapshot carries the overlay delta, keyed to the base's identity: the chunk
+  manifest's id. A plain image's identity is the id of its chunking at the
+  default chunk size, so the same image has the same identity as a file and as
+  chunks, and a snapshot built over one restores over the other (tested).
+- A restore replaces the overlay with exactly the delta, and refuses a disk
+  whose identity or size differs (`Error::DiskIdentity`). Hashing a plain image
+  takes about 0.2 s for 256 MiB; a chunked disk needs only its manifest.
+- The builder asks the agent to run `sync` before it saves (`--no-sync` skips
+  that), so the guest's dirty pages are written back and the journal is
+  committed. The Alpine boot's delta is 17 blocks (68 KiB, 1.4 KB compressed).
+
+#### Sizes and times
+
+Alpine booted from its root disk to the agent's `Ready`, 256 MiB of RAM, 68.5
+million instructions, measured natively in a release build on a 2-vCPU
+container:
+
+| | |
+| --- | --- |
+| Pages present | 3175 of 65536 (12 MiB) |
+| Snapshot, zstd level 19 | 2.84 MB (2.7 MiB): RAM 2.84 MB, state 1.3 KB, overlay 1.4 KB |
+| Snapshot, zstd level 3 | 3.18 MB |
+| Cold boot to `Ready` | 2.3 s |
+| Save (scan, compress, write the bytes) | 4.7 s at level 19, 0.1 s at level 3 |
+| Restore (state, RAM, overlay; checksums take 1 ms) | 64 ms |
+| Restore to the agent's `Pong`, chunked disk | 85 ms |
+| Restore to `Pong`, plain image | 290 ms (0.2 s of it hashing the image) |
+
+#### After a restore
+
+- **The clock.** The guest's clock resumes from the snapshot's `mtime`: no wall
+  time passes for it while the snapshot sat in a file, and nothing injects a
+  jump. There is no RTC, so the guest's calendar date is whatever it was when the
+  snapshot was taken, until something sets it. Timers set before the snapshot
+  fire when `mtime` reaches them, as they would have.
+- **The agent.** The agent sends `Ready` once, before the snapshot is taken. A
+  host that restores a snapshot must not wait for a fresh `Ready`: it sends `Ping`
+  and waits for `Pong`. The tests check that the first message after a restore is
+  that `Pong`.
+- **The host's end.** The entropy source and the disks are the host's: a restore
+  does not rewind them. A guest restored twice from one file sees the same RAM
+  and different entropy afterwards.
+
+The tests (`cargo test --release -p rvpod-snapshot --test linux -- --test-threads 1`
+and `-p rvpod-cli --test snapshot`) boot the guest. The first snapshots the
+initramfs boot at several points (early, mid-boot, with `STIP` pending, with
+console input waiting, after a disk write), restores each into a fresh machine,
+checks the two are identical, that saving the restored machine gives the same
+bytes, and that both stay identical (registers, CSRs, device state, every byte of
+RAM, the disk, the console) over more steps. Time is the machine's own, one tick
+per step, so the comparison is exact. The second builds Alpine's snapshot with the builder's
+code path, restores it into a fresh machine over fresh stores, pings the agent,
+runs commands and reads back a file it wrote, and does the same with two
+`rvpod` processes. The container, rejection and rollback tests need no guest and
+also run under Wasmtime.
 
 ### Running in the browser
 

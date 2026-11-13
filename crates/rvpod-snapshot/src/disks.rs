@@ -137,7 +137,15 @@ pub(crate) fn info(section: &[u8]) -> Result<Vec<DiskInfo>, StateError> {
 impl Entry<'_> {
     /// Decompresses the delta.
     pub(crate) fn delta(&self) -> Result<OverlayDelta, Error> {
-        let mut data = vec![0u8; self.blocks.len() * BLOCK as usize];
+        let len = self
+            .blocks
+            .len()
+            .checked_mul(BLOCK as usize)
+            .ok_or_else(|| Error::Decompress {
+                what: "disk overlay",
+                why: "too many blocks".to_owned(),
+            })?;
+        let mut data = vec![0u8; len];
         if !data.is_empty() {
             decompress_exact(self.frame, &mut data).map_err(|why| Error::Decompress {
                 what: "disk overlay",

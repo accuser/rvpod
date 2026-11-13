@@ -317,3 +317,55 @@ fn a_machine_or_disk_that_differs_is_refused_and_left_untouched() {
         "{result:?}"
     );
 }
+
+#[test]
+fn a_damaged_section_found_after_the_disks_changed_puts_them_back() {
+    // A forged file whose container is fine but whose HART section is junk.
+    // The disks' overlays are replaced before the machine is restored, so
+    // this checks they are put back when the machine's restore fails.
+    let (a, disk_a) = machine(ID);
+    disk_a.clone().write(4096 * 2, &[3]).unwrap();
+    let state = a.save_state().unwrap();
+    let delta = disk_a.clone().export_overlay().unwrap();
+    let records = disks::encode(
+        &[disks::Disk {
+            slot: 0,
+            base_id: ID,
+            image_size: base_image().len() as u64,
+            delta: &delta,
+        }],
+        &PureRust,
+    );
+    let forged = encode_container(
+        EMULATOR_VERSION,
+        &[
+            (META, state.layout),
+            (HART, vec![1, 2, 3]),
+            (PLAT, state.platform),
+            (VIRT, state.devices),
+            (RAM, ram::encode(a.ram(), &PureRust)),
+            (DISK, records),
+        ],
+    );
+
+    let (mut b, disk_b) = machine(ID);
+    disk_b.clone().write(4096 * 9, &[7]).unwrap();
+    b.run(300, |_| {});
+    let before = fingerprint(&b, &disk_b);
+    let result = restore_into(&forged, &mut b, &disk_b);
+    assert!(
+        matches!(
+            result,
+            Err(Error::Machine(RestoreError::State {
+                section: "hart",
+                ..
+            }))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(
+        fingerprint(&b, &disk_b),
+        before,
+        "machine, RAM and overlay are as they were"
+    );
+}

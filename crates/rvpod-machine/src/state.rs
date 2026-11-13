@@ -140,6 +140,28 @@ impl Platform {
     }
 }
 
+/// A layout record, taken apart for describing a difference.
+struct Shape {
+    ram: u64,
+    slots: Vec<Vec<u8>>,
+}
+
+impl Shape {
+    fn read(bytes: &[u8]) -> Result<Self, StateError> {
+        let mut r = Reader::new(bytes);
+        let _base = r.u64()?;
+        let ram = r.u64()?;
+        let n = r.count(4)?;
+        let mut slots = Vec::new();
+        for _ in 0..n {
+            slots.push(r.bytes()?.to_vec());
+        }
+        let _agent = r.opt_u64()?;
+        r.finish()?;
+        Ok(Self { ram, slots })
+    }
+}
+
 impl Machine {
     /// The machine's RAM, from [`RAM_BASE`].
     #[must_use]
@@ -256,37 +278,24 @@ impl Machine {
         if ours == saved {
             return None;
         }
-        let describe = |bytes: &[u8]| -> Result<(u64, u32, Vec<Vec<u8>>, Option<u64>), StateError> {
-            let mut r = Reader::new(bytes);
-            let _base = r.u64()?;
-            let ram = r.u64()?;
-            let n = r.count(4)?;
-            let mut slots = Vec::new();
-            for _ in 0..n {
-                slots.push(r.bytes()?.to_vec());
-            }
-            let agent = r.opt_u64()?;
-            r.finish()?;
-            Ok((ram, n as u32, slots, agent))
-        };
-        let (Ok(ours), Ok(theirs)) = (describe(&ours), describe(saved)) else {
+        let (Ok(ours), Ok(theirs)) = (Shape::read(&ours), Shape::read(saved)) else {
             return Some(String::from("the layout record is unreadable"));
         };
-        if ours.0 != theirs.0 {
+        if ours.ram != theirs.ram {
             return Some(alloc::format!(
                 "it had {} MiB of RAM and this machine has {} MiB",
-                theirs.0 >> 20,
-                ours.0 >> 20
+                theirs.ram >> 20,
+                ours.ram >> 20
             ));
         }
-        if ours.1 != theirs.1 {
+        if ours.slots.len() != theirs.slots.len() {
             return Some(alloc::format!(
                 "it had {} virtio devices and this machine has {}",
-                theirs.1,
-                ours.1
+                theirs.slots.len(),
+                ours.slots.len()
             ));
         }
-        for (slot, (a, b)) in ours.2.iter().zip(&theirs.2).enumerate() {
+        for (slot, (a, b)) in ours.slots.iter().zip(&theirs.slots).enumerate() {
             if a != b {
                 return Some(if a.get(..4) == b.get(..4) {
                     alloc::format!(
