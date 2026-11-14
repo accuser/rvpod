@@ -1017,7 +1017,9 @@ expected to fail until the custom domain is attached (below).
 1. The R2 bucket `rvpod` (private; no public access, no custom domain on the bucket).
 2. The GitHub environment `production`, limited to `main`, with the secret
    `CLOUDFLARE_API_TOKEN` (Workers R2 Storage Edit, Workers Scripts Edit,
-   Workers Routes Edit on the zone) and the variable `CLOUDFLARE_ACCOUNT_ID`.
+   Workers Routes Edit on the zone) and `CLOUDFLARE_ACCOUNT_ID`, as a
+   variable or a secret (the workflow reads either; a variable keeps it
+   readable in the logs).
 3. After the first deploy has created the Worker: **attach the domain by hand**.
    Cloudflare dashboard, Workers & Pages, `rvpod`, Settings, Domains & Routes,
    Add, Custom domain, `rvpod.agilearn.co.uk`. This is manual because a Custom

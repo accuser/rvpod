@@ -56,6 +56,14 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
 
+# `shell: bash` runs steps with `-eo pipefail`; the default (`bash -e`) does
+# not, so a failing command piped into `tee` would pass unnoticed. That is how
+# the first deploy went on to switch the Worker after an upload that had
+# failed for want of the account id.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   # Decides whether this run builds at all, and from which commit.
   gate:
@@ -240,7 +248,7 @@ jobs:
       version: ${{ steps.deploy.outputs.version }}
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID || secrets.CLOUDFLARE_ACCOUNT_ID }}
       WRANGLER_SEND_METRICS: "false"
     steps:
       - uses: actions/checkout@v5
@@ -275,6 +283,10 @@ jobs:
       - name: Upload to R2
         if: steps.tip-before.outputs.current == 'true'
         run: |
+          if [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::error::CLOUDFLARE_ACCOUNT_ID is empty: set it on the production environment (a variable or a secret)"
+            exit 1
+          fi
           node deploy/upload.mjs | tee "$RUNNER_TEMP/upload.log"
           {
             echo "### Upload to R2 (release ${{ needs.build.outputs.release }})"
@@ -380,7 +392,7 @@ jobs:
     environment: production
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID || secrets.CLOUDFLARE_ACCOUNT_ID }}
       WRANGLER_SEND_METRICS: "false"
     steps:
       - uses: actions/checkout@v5
