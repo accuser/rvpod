@@ -382,7 +382,8 @@ tested (a registry in a `HashMap`, and synthetic tarballs):
    does), the hostname from the image's name (`library/python` is `python`),
    a terminal, and the namespaces, mounts, masked paths and cgroup limits of
    `guest/bundle` (64 MiB of memory, 64 processes, half a CPU), with Docker's
-   default capabilities. A test fails if `guest/bundle`'s limits drift from the
+   default capabilities (the fourteen images are written to run with, rather
+   than the three `crun spec` grants). A test fails if `guest/bundle`'s limits drift from the
    Rust ones.
 5. **Make the disk** (`disk.rs`). The tree is staged to a directory as root, or
    under `fakeroot`, which keeps what `chown`, `chmod` and `mknod` were told, and

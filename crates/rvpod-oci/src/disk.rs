@@ -21,7 +21,6 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{PermissionsExt, chown, lchown, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime};
 
 use crate::error::{Error, Result};
 use crate::reference::Digest;
@@ -231,18 +230,51 @@ impl Stage<'_> {
         Ok(())
     }
 
-    /// Owner, then mode (a change of owner clears setuid), then time.
+    /// Owner, then mode (a change of owner clears setuid), then time. None of
+    /// it opens the node: a FIFO would block, and a device node would be opened
+    /// on the host.
     fn finish(&self, id: NodeId, path: &Path, symlink: bool) -> Result<()> {
         let meta = self.tree.node(id).meta;
         if symlink {
-            return lchown(path, Some(meta.uid), Some(meta.gid)).map_err(io_at(path));
+            lchown(path, Some(meta.uid), Some(meta.gid)).map_err(io_at(path))?;
+        } else {
+            chown(path, Some(meta.uid), Some(meta.gid)).map_err(io_at(path))?;
+            fs::set_permissions(path, fs::Permissions::from_mode(meta.mode))
+                .map_err(io_at(path))?;
         }
-        chown(path, Some(meta.uid), Some(meta.gid)).map_err(io_at(path))?;
-        fs::set_permissions(path, fs::Permissions::from_mode(meta.mode)).map_err(io_at(path))?;
-        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(meta.mtime);
-        File::open(path)
-            .and_then(|f| f.set_modified(time))
-            .map_err(io_at(path))
+        set_mtime(path, meta.mtime).map_err(io_at(path))
+    }
+}
+
+/// Sets the modification time of `path` itself (not what a symlink points to)
+/// without opening it; the access time is left alone.
+fn set_mtime(path: &Path, seconds: u64) -> std::io::Result<()> {
+    let c_path = CString::new(path.as_os_str().to_owned().into_vec())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let times = [
+        libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_OMIT,
+        },
+        libc::timespec {
+            tv_sec: libc::time_t::try_from(seconds).unwrap_or(libc::time_t::MAX),
+            tv_nsec: 0,
+        },
+    ];
+    // SAFETY: `c_path` is a valid NUL-terminated string and `times` points to
+    // two timespecs, both alive for the call.
+    let done = unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if done == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
 }
 
@@ -436,6 +468,74 @@ mod tests {
     /// links back out of the image with debugfs. Needs mke2fs and either root
     /// or fakeroot to run under; otherwise it says so and passes, as the
     /// guest tests do without a guest.
+    /// A FIFO and a device node in a layer do not stop the build (opening
+    /// either to set its time would block, or touch the host), and the time of
+    /// a symlink is set. The build runs on a thread with a time limit.
+    #[test]
+    fn fifos_and_devices_are_staged_without_being_opened() {
+        if needs_fakeroot() || !have("mke2fs") || !have("debugfs") {
+            eprintln!("skipping: needs mke2fs and debugfs, and root or fakeroot");
+            return;
+        }
+        let mut layer = tar::Builder::new(Vec::new());
+        for (kind, path, link) in [
+            (tar::EntryType::Fifo, "run/pipe", None),
+            (tar::EntryType::Char, "dev/null", None),
+            (tar::EntryType::Symlink, "dev/link", Some("null")),
+        ] {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(kind);
+            h.set_mode(0o600);
+            h.set_uid(0);
+            h.set_gid(0);
+            h.set_mtime(1_600_000_000);
+            h.set_size(0);
+            if kind == tar::EntryType::Char {
+                h.set_device_major(1).unwrap();
+                h.set_device_minor(3).unwrap();
+            }
+            match link {
+                Some(target) => layer.append_link(&mut h, path, target).unwrap(),
+                None => layer.append_data(&mut h, path, &b""[..]).unwrap(),
+            }
+        }
+        let mut tree = Tree::default();
+        tree.apply_tar(&layer.into_inner().unwrap()[..]).unwrap();
+        let dir = std::env::temp_dir().join(format!("rvpod-oci-fifo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("x.ext4");
+        let (done, result) = std::sync::mpsc::channel();
+        let target = image.clone();
+        std::thread::spawn(move || {
+            let report = build(
+                &tree,
+                b"{}",
+                &target,
+                &Options {
+                    size_mib: None,
+                    label: "x".to_owned(),
+                    identity: Digest::of(b"x"),
+                },
+            );
+            let _ = done.send(report);
+        });
+        let report = result
+            .recv_timeout(std::time::Duration::from_mins(1))
+            .expect("the build hung")
+            .unwrap();
+        assert_eq!(report.devices_skipped, 0, "root and fakeroot can make them");
+        let link = debugfs(&image, "stat /rootfs/dev/link");
+        assert!(link.contains("Fast link dest"), "{link}");
+        assert!(
+            link.contains("2020"),
+            "the link has the layer's time: {link}"
+        );
+        let pipe = debugfs(&image, "stat /rootfs/run/pipe");
+        assert!(pipe.contains("Type: FIFO"), "{pipe}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn the_disk_has_the_owners_modes_and_links_the_layers_say() {
         if needs_fakeroot() || !have("mke2fs") || !have("debugfs") {
