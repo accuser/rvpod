@@ -1,0 +1,73 @@
+#!/bin/sh
+# rvpod-image-bundle [DEV [DIR]] [-- ARG...]: makes an OCI bundle from the
+# disk `rvpod image build` made, and prints the bundle's path.
+#
+# The disk (default /dev/vdb) holds config.json and rootfs/ on an ext4
+# filesystem. It is mounted read-only, with an overlay over its rootfs whose
+# upper layer is in a tmpfs, so the container can write anywhere and none of
+# it reaches the disk: a container always starts from the image as built.
+# Everything is under DIR (default /run/image), which is a tmpfs of its own:
+#
+#     DIR/lower          the disk, read-only
+#     DIR/upper, work    the overlay's writable layer, in memory
+#     DIR/bundle         the bundle: config.json (a copy) and rootfs (the overlay)
+#
+# Run the container with the agent's Container request on that bundle, or with
+#
+#     crun run --bundle "$(rvpod-image-bundle)" NAME
+#
+# ARG... replaces the command the image runs (the config's process.args), as
+# arguments to `docker run IMAGE` would. Running this again starts over, as
+# long as nothing is using the previous bundle.
+
+set -eu
+
+dev=/dev/vdb
+dir=/run/image
+if [ $# -gt 0 ] && [ "$1" != -- ]; then dev=$1; shift; fi
+if [ $# -gt 0 ] && [ "$1" != -- ]; then dir=$1; shift; fi
+if [ $# -gt 0 ]; then
+    [ "$1" = -- ] || { echo "usage: rvpod-image-bundle [DEV [DIR]] [-- ARG...]" >&2; exit 64; }
+    shift
+fi
+
+if [ ! -b "$dev" ]; then
+    echo "rvpod-image-bundle: $dev is not a block device" >&2
+    exit 1
+fi
+
+# Start over if there is a bundle from before.
+if mountpoint -q "$dir"; then
+    umount "$dir/bundle/rootfs" 2> /dev/null || true
+    umount "$dir/lower" 2> /dev/null || true
+    umount "$dir"
+fi
+mkdir -p "$dir"
+mount -t tmpfs -o mode=755 tmpfs "$dir"
+mkdir -p "$dir/lower" "$dir/upper" "$dir/work" "$dir/bundle/rootfs"
+
+mount -t ext4 -o ro,noatime "$dev" "$dir/lower"
+if [ ! -d "$dir/lower/rootfs" ] || [ ! -f "$dir/lower/config.json" ]; then
+    echo "rvpod-image-bundle: $dev has no config.json and rootfs (is it an image disk?)" >&2
+    exit 1
+fi
+mount -t overlay overlay \
+    -o "lowerdir=$dir/lower/rootfs,upperdir=$dir/upper,workdir=$dir/work" \
+    "$dir/bundle/rootfs"
+
+if [ $# -gt 0 ]; then
+    python3 - "$dir/lower/config.json" "$dir/bundle/config.json" "$@" << 'PY'
+import json
+import sys
+
+source, target, *args = sys.argv[1:]
+with open(source) as f:
+    config = json.load(f)
+config["process"]["args"] = args
+with open(target, "w") as f:
+    json.dump(config, f, indent=2)
+PY
+else
+    cp "$dir/lower/config.json" "$dir/bundle/config.json"
+fi
+echo "$dir/bundle"

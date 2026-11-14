@@ -113,7 +113,35 @@ jobs:
           bash scripts/build-linux.sh
           bash scripts/build-rootfs.sh
 
-      - name: Boot from the initramfs and from the Alpine root disk, and drive the agent
+      # The image pipeline (rvpod-oci) makes files owned by whoever the layers
+      # say, which needs root or fakeroot: the disk tests of rvpod-oci skip
+      # in the `test` job, and run here instead.
+      - name: Image disks keep the layers' owners, modes and links (rvpod-oci, under fakeroot)
+        run: fakeroot -- cargo test -p rvpod-oci --lib disk -- --nocapture
+
+      # The image disk: python:3-alpine, pulled from Docker Hub by `rvpod image
+      # build`. A tag moves, so the cache is keyed on the digest the tag names
+      # (the index's: one HEAD request, which Docker Hub does not count against
+      # its pull limits, so a cache hit pulls nothing) and on what builds the
+      # disk. The build logs the linux/riscv64 manifest it resolved.
+      - name: Look up python:3-alpine
+        id: image
+        run: |
+          cargo build --release -p rvpod-cli
+          digest=$(target/release/rvpod image digest python:3-alpine)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "python:3-alpine is \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: Cache the image disk
+        id: image-cache
+        uses: actions/cache@v4
+        with:
+          path: target/images
+          key: image-${{ runner.os }}-python-3-alpine-${{ steps.image.outputs.digest }}-${{ hashFiles('crates/rvpod-oci/**', 'scripts/build-image.sh') }}
+      - name: Build the image disk (cache miss)
+        if: steps.image-cache.outputs.cache-hit != 'true'
+        run: bash scripts/build-image.sh python:3-alpine
+
+      - name: Boot from the initramfs and from the Alpine root disk, drive the agent, and run Python from an image disk
         env:
           RVPOD_REQUIRE_LINUX: 1
         run: cargo test --release -p rvpod-machine --test linux_boot -- --nocapture --test-threads 1

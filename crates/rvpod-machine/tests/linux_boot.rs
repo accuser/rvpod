@@ -7,11 +7,15 @@
 //!   over its virtio-console channel;
 //! - from the same root disk as a chunked image, fetched a chunk at a time
 //!   and verified, with the guest's writes in a copy-on-write overlay that
-//!   a second boot, over the same storage, finds again.
+//!   a second boot, over the same storage, finds again;
+//! - with the Alpine root disk and an image disk made by `rvpod image build`
+//!   (`python:3-alpine`) as a second disk, running Python in a container.
 //!
 //! Build the guest first with `scripts/build-linux.sh` (the kernel, the
 //! initramfs and `test-disk.ext4`) and `scripts/build-rootfs.sh`
-//! (`rootfs.ext4`), all in `target/linux/`. If a test's files are missing it
+//! (`rootfs.ext4`), all in `target/linux/`, and the image disk with
+//! `scripts/build-image.sh python:3-alpine` (`target/images/`). If a test's
+//! files are missing it
 //! prints a note and passes, so `cargo test` works without a RISC-V
 //! toolchain, unless `RVPOD_REQUIRE_LINUX` is set (as CI sets it), in which
 //! case a missing guest fails the test.
@@ -52,6 +56,14 @@ fn guest_dir() -> PathBuf {
     )
 }
 
+/// Where `scripts/build-image.sh` puts image disks.
+fn images_dir() -> PathBuf {
+    std::env::var_os("RVPOD_IMAGES_DIR").map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/images"),
+        PathBuf::from,
+    )
+}
+
 /// A deterministic stand-in for host entropy: good enough to seed the
 /// guest's generator in a test, and it keeps the run reproducible.
 struct Counter(u64);
@@ -72,7 +84,11 @@ impl Entropy for Counter {
 /// Reads the named files from the guest directory, or returns `None` (and
 /// the caller skips) if any is missing and CI has not required them.
 fn guest_files<const N: usize>(names: [&str; N]) -> Option<[Vec<u8>; N]> {
-    let dir = guest_dir();
+    files_in(&guest_dir(), names)
+}
+
+/// [`guest_files`] for any directory (the image disks are not with the guest).
+fn files_in<const N: usize>(dir: &std::path::Path, names: [&str; N]) -> Option<[Vec<u8>; N]> {
     let files: Result<Vec<_>, _> = names.iter().map(|n| fs::read(dir.join(n))).collect();
     if let Ok(files) = files {
         return files.try_into().ok();
@@ -302,14 +318,28 @@ fn boot_with_ram(
     disk: Vec<u8>,
     cmdline: &str,
 ) -> Machine {
+    boot_with_disks(ram, kernel, initrd, vec![(disk, false)], cmdline)
+}
+
+/// A machine with `disks` (each with whether it is read-only) as `/dev/vda`,
+/// `/dev/vdb`, ... in order, a virtio-rng device and the agent channel.
+fn boot_with_disks(
+    ram: usize,
+    kernel: &[u8],
+    initrd: Option<&[u8]>,
+    disks: Vec<(Vec<u8>, bool)>,
+    cmdline: &str,
+) -> Machine {
     let mut machine = Machine::new(ram);
-    machine
-        .add_virtio(Box::new(Block::new(
-            Box::new(MemoryDisk(disk)),
-            false,
-            "test",
-        )))
-        .unwrap();
+    for (index, (disk, read_only)) in disks.into_iter().enumerate() {
+        machine
+            .add_virtio(Box::new(Block::new(
+                Box::new(MemoryDisk(disk)),
+                read_only,
+                &format!("test{index}"),
+            )))
+            .unwrap();
+    }
     machine
         .add_virtio(Box::new(Rng::new(Box::new(Counter(1)))))
         .unwrap();
@@ -876,6 +906,142 @@ fn runs_a_container_with_crun_as_an_interactive_session() {
     assert_eq!(agent.wait_exit(&mut machine, session), 128 + 9);
     let session = start(&mut agent, &mut machine, "box3");
     agent.wait_for(&mut machine, session, "container# ");
+
+    shut_down(&mut agent, &mut machine, 99);
+}
+
+/// Runs an image made by `rvpod image build` from a second disk: the exit test
+/// of phase 7b. The guest's own `rvpod-image-bundle` mounts the disk read-only
+/// under an overlay, and the agent's `Container` request runs it with crun.
+#[test]
+#[allow(clippy::too_many_lines)] // one script, read from top to bottom
+fn runs_python_from_an_image_disk_with_crun() {
+    let Some([kernel, rootfs]) = guest_files(["Image", "rootfs.ext4"]) else {
+        return;
+    };
+    let Some([image]) = files_in(&images_dir(), ["python-3-alpine.ext4"]) else {
+        return;
+    };
+    let mut machine = boot_with_disks(
+        BROWSER_RAM,
+        &kernel,
+        None,
+        vec![(rootfs, false), (image, true)],
+        "console=ttyS0 root=/dev/vda rw init=/sbin/rvpod-init",
+    );
+    let mut agent = Agent::connect(&mut machine);
+    println!("agent ready after {} instructions", machine.hart.instret);
+
+    // The bundle: the disk's rootfs under an overlay, and its config.json.
+    // With arguments, the command is theirs, as `docker run IMAGE ARGS` has it.
+    let prepared = agent
+        .call(
+            &mut machine,
+            &run_command(
+                1,
+                &[
+                    "rvpod-image-bundle",
+                    "/dev/vdb",
+                    "/run/image",
+                    "--",
+                    "python3",
+                    "-c",
+                    "print(6*7)",
+                ],
+            ),
+        )
+        .0;
+    let Response::Exited {
+        status,
+        stdout,
+        stderr,
+        ..
+    } = &prepared
+    else {
+        panic!("{prepared:?}");
+    };
+    assert_eq!(
+        *status,
+        0,
+        "rvpod-image-bundle: {}",
+        String::from_utf8_lossy(stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(stdout).trim(), "/run/image/bundle");
+
+    let start = |agent: &mut Agent, machine: &mut Machine, name: &str| {
+        let id = agent.id();
+        agent.start(
+            machine,
+            &Request::Container {
+                id,
+                name: name.to_owned(),
+                bundle: "/run/image/bundle".to_owned(),
+                rows: 24,
+                cols: 80,
+            },
+        )
+    };
+    let started = machine.hart.instret;
+    let session = start(&mut agent, &mut machine, "py-once");
+    let printed = agent.wait_for(&mut machine, session, "42\n");
+    println!(
+        "python3 -c 'print(6*7)' printed {:?} after {} instructions",
+        printed.trim(),
+        machine.hart.instret - started
+    );
+    assert_eq!(agent.wait_exit(&mut machine, session), 0);
+
+    // The image's configuration is in effect, and the container writes to its
+    // root without touching the read-only disk. The image's own shell does the
+    // looking (not Python: the image has no compiled modules, so each import
+    // beyond the frozen core is compiled from source, which costs seconds of
+    // emulated time apiece).
+    let made = agent
+        .call(
+            &mut machine,
+            &run_command(
+                2,
+                &[
+                    "rvpod-image-bundle",
+                    "--",
+                    "sh",
+                    "-c",
+                    "echo host=$(hostname) uid=$(id -u) cwd=$PWD; \
+                     echo hi > /written; head -n 1 /etc/os-release; \
+                     echo PATH=$PATH; echo $(python3 -c 'print(6*7)')",
+                ],
+            ),
+        )
+        .0;
+    assert!(
+        matches!(made, Response::Exited { status: 0, .. }),
+        "{made:?}"
+    );
+    let session = start(&mut agent, &mut machine, "py-sh");
+    agent.wait_for(&mut machine, session, "host=python uid=0 cwd=/\n");
+    agent.wait_for(&mut machine, session, "NAME=\"Alpine Linux\"\n");
+    agent.wait_for(&mut machine, session, "PATH=/usr/local/bin:");
+    agent.wait_for(&mut machine, session, "\n42\n");
+    assert_eq!(agent.wait_exit(&mut machine, session), 0);
+
+    // The overlay's upper layer, in memory, has the file; the disk does not.
+    let checked = agent
+        .call(
+            &mut machine,
+            &run_command(
+                3,
+                &[
+                    "sh",
+                    "-c",
+                    "cat /run/image/upper/written && ! test -e /run/image/lower/rootfs/written",
+                ],
+            ),
+        )
+        .0;
+    assert!(
+        matches!(&checked, Response::Exited { status: 0, stdout, .. } if stdout == b"hi\n"),
+        "{checked:?}"
+    );
 
     shut_down(&mut agent, &mut machine, 99);
 }
