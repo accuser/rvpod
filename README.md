@@ -915,7 +915,7 @@ the page needs no mutable pointer in R2 to find them.
 
 | Request | Answer | Cache-Control |
 | --- | --- | --- |
-| `/` | the current release's page | `no-cache`, with an ETag: a visit revalidates it (a 304) and sees a new release at once |
+| `/` | the current release's page | `no-cache, no-transform`, with an ETag: a visit revalidates it (a 304) and sees a new release at once; `no-transform` keeps Cloudflare's edge from rewriting the HTML (its Web Analytics beacon would otherwise be injected, which the CSP blocks and which drops the ETag) |
 | `/r/<id>/dist/*`, `Image`, `rootfs/manifest.json`, `snapshot/*` | the blob that release's file names | `public, max-age=31536000, immutable` |
 | `/r/<id>/rootfs/chunks/<sha-256>` | blob `<sha-256>`, under any release that exists | the same |
 | a missing file or release under `/r/` | 404 | `public, max-age=10` |

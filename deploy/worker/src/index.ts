@@ -68,6 +68,7 @@ const CHUNK_PATH = /^rootfs\/chunks\/([0-9a-f]{64})$/;
 
 /** A year, which is as long as a cache is asked to keep anything. */
 const IMMUTABLE = "public, max-age=31536000, immutable";
+const PAGE_CACHE = "no-cache, no-transform";
 
 /**
  * What the page needs, and nothing more: its own bundle and worker (a module
@@ -308,8 +309,10 @@ export async function handle(request: Request, env: Env): Promise<Response> {
     const page = release?.files["index.html"];
     if (!page) return plain(503, "the current release is not available");
     // `no-cache` is "revalidate every time", not "do not store": the ETag
-    // makes it a 304 unless there has been a deploy.
-    return serveBlob(request, env, page.sha256, page.type, "no-cache");
+    // makes it a 304 unless there has been a deploy. `no-transform` stops
+    // Cloudflare's edge rewriting the HTML (e.g. injecting the Web Analytics
+    // beacon), which would break the CSP and drop the ETag.
+    return serveBlob(request, env, page.sha256, page.type, PAGE_CACHE);
   }
 
   const match = /^\/r\/([0-9a-f]{16})\/(.+)$/.exec(path);

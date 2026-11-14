@@ -86,7 +86,7 @@ test("the page is the current release's, revalidated every time", async () => {
     assert.equal(response.status, 200);
     assert.equal(await response.text(), PAGE);
     assert.equal(response.headers.get("Content-Type"), "text/html; charset=utf-8");
-    assert.equal(response.headers.get("Cache-Control"), "no-cache");
+    assert.equal(response.headers.get("Cache-Control"), "no-cache, no-transform");
     assert.equal(response.headers.get("ETag"), `"${sha(PAGE)}"`);
     assertIsolationHeaders(response);
   }
@@ -212,7 +212,7 @@ test("HEAD answers with the headers and the size, and no body", async () => {
   assert.equal(await response.text(), "");
   assertIsolationHeaders(response);
   assert.equal((await get(env, `/r/${RELEASE}/nothing`, { method: "HEAD" })).status, 404);
-  assert.equal((await get(env, "/", { method: "HEAD" })).headers.get("Cache-Control"), "no-cache");
+  assert.equal((await get(env, "/", { method: "HEAD" })).headers.get("Cache-Control"), "no-cache, no-transform");
 });
 
 test("Range: a part, a suffix, an open end, and an unsatisfiable range", async () => {

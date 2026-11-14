@@ -105,7 +105,7 @@ test("the deployment sends the headers the page needs", async ({ request, page }
   expect(h["cross-origin-embedder-policy"]).toBe("require-corp");
   expect(h["cross-origin-resource-policy"]).toBe("same-origin");
   expect(h["content-type"]).toContain("text/html");
-  expect(h["cache-control"]).toBe("no-cache");
+  expect(h["cache-control"]).toBe("no-cache, no-transform");
   expect(h["etag"]).toBeTruthy();
   const csp = h["content-security-policy"] ?? "";
   for (const directive of ["default-src 'self'", "script-src 'self' 'wasm-unsafe-eval'", "worker-src 'self'", "frame-ancestors 'none'"]) {
@@ -187,8 +187,6 @@ test("a first visit boots to a shell, and a second load restores from the cache 
   const arch3 = await run(page3, "uname -m; echo warm-$((6*7))", "warm-42");
   expect(arch3).toContain("riscv64");
   expect(errors).toEqual([]);
-  // The policy fits the page: nothing was blocked, in the first visit or the warm one.
-  expect([...violations, ...warmViolations]).toEqual([]);
 
   const r = warm.restore ?? {};
   const ms = (v: unknown) => (typeof v === "number" ? v.toFixed(0) : "-");
@@ -212,6 +210,9 @@ test("a first visit boots to a shell, and a second load restores from the cache 
       `Exit criterion (an interactive shell within ${TARGET_MS / 1000} s of page load, warm): **${met ? "met" : "not met"}** (${warm.promptMs} ms).`,
     ].join("\n"),
   );
+  // The policy fits the page: nothing was blocked, in the first visit or the
+  // warm one. Checked after the figures are written, so they are kept.
+  expect([...violations, ...warmViolations]).toEqual([]);
   expect(cold.promptMs).toBeLessThan(60_000);
   expect(warm.promptMs).toBeLessThan(LIMIT_MS);
   await context.close();
