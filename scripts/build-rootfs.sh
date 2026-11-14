@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Builds target/linux/rootfs.ext4: an Alpine riscv64 root filesystem with
 # the packages in guest/packages installed by Alpine's own apk, guest/init
-# as /sbin/rvpod-init, and the guest agent as /sbin/rvpod-agent.
+# as /sbin/rvpod-init, the guest agent as /sbin/rvpod-agent and
+# guest/bundle as /usr/local/bin/rvpod-bundle.
 #
 # Run scripts/build-linux.sh first: this script uses its kernel and the
 # Alpine files it downloaded and verified. It builds the guest agent (a
@@ -63,6 +64,8 @@ if [ "${1:-}" = --stage ]; then
   install -m 644 -o 0 -g 0 "${packages[@]}" "$STAGE/var/cache/rvpod/"
   install -m 755 -o 0 -g 0 "$ROOT/guest/init" "$STAGE/sbin/rvpod-init"
   install -m 755 -o 0 -g 0 "$AGENT" "$STAGE/sbin/rvpod-agent"
+  install -d -m 755 -o 0 -g 0 "$STAGE/usr/local/bin"
+  install -m 755 -o 0 -g 0 "$ROOT/guest/bundle" "$STAGE/usr/local/bin/rvpod-bundle"
   install -m 755 -o 0 -g 0 "$ROOT/guest/provision" "$STAGE/sbin/rvpod-provision"
   mkfs.ext4 -q -F -L rvpod-root -d "$STAGE" "$IMAGE" "$ROOTFS_SIZE"
   exit 0

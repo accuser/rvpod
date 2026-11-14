@@ -2,3 +2,5 @@
 # Run scripts/alpine-lock.py after changing this list.
 python3
 python3-pycache-pyc0
+# The OCI runtime (phase 7a). Alpine ships it in community.
+crun

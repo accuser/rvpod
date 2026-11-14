@@ -11,17 +11,26 @@
 //! user closes it), then announces itself with
 //! [`Response::Ready`](rvpod_agent_protocol::Response::Ready). It reads
 //! framed requests (see [`rvpod_agent_protocol`]), carries each one out and
-//! writes a framed response, one request at a time.
+//! writes framed responses. Bytes that are not a valid frame are skipped,
+//! so a corrupt frame costs one request, not the session.
+//!
+//! On Linux (the guest) it serves many requests at once, from one
+//! event loop (the `linux` module): a command run with `Run` waits on a
+//! worker thread, and interactive sessions, programs on pseudo-terminals,
+//! stream their input and output through the loop within fixed windows.
+//! Elsewhere (the tests under WebAssembly) it serves one request at a time
+//! and has no sessions.
 //!
 //! A command's output is capped at
 //! [`OUTPUT_LIMIT`](rvpod_agent_protocol::OUTPUT_LIMIT) per stream (the
 //! rest is read and discarded, so the command never blocks on a full pipe),
-//! and a command past its timeout is killed. Bytes that are not a valid
-//! frame are skipped, so a corrupt frame costs one request, not the
-//! session.
+//! and a command past its timeout is killed.
 //!
 //! It is built as a static riscv64 musl binary for the guest, and runs
 //! natively too, which is how its tests drive it.
+
+#[cfg(target_os = "linux")]
+mod linux;
 
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
@@ -29,9 +38,9 @@ use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rvpod_agent_protocol::{
-    Deframer, OUTPUT_LIMIT, RESEED_MAX, RESEED_MIN, Request, Response, VERSION, frame, id_of,
-};
+#[cfg(not(target_os = "linux"))]
+use rvpod_agent_protocol::{Deframer, Request, VERSION, frame, id_of};
+use rvpod_agent_protocol::{OUTPUT_LIMIT, RESEED_MAX, RESEED_MIN, Response};
 
 const DEFAULT_PORT: &str = "/dev/hvc1";
 
@@ -220,8 +229,9 @@ fn reseed(id: u32, entropy: &[u8], device: &str) -> Response {
     }
 }
 
-/// Carries out one request. Returns the response and whether to power off
-/// after sending it.
+/// Carries out one request, without sessions. Returns the response and
+/// whether to power off after sending it.
+#[cfg(not(target_os = "linux"))]
 fn handle(request: Request) -> (Response, bool) {
     match request {
         Request::Ping { id } => (
@@ -238,17 +248,26 @@ fn handle(request: Request) -> (Response, bool) {
         } => (run(id, &argv, timeout_ms), false),
         Request::Reseed { id, entropy } => (reseed(id, &entropy, URANDOM), false),
         Request::Shutdown { id } => (Response::ShuttingDown { id }, true),
+        other => (
+            Response::Error {
+                id: other.id(),
+                message: "sessions and containers need Linux".to_owned(),
+            },
+            false,
+        ),
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn send(output: &mut impl Write, response: &Response) -> io::Result<()> {
     output.write_all(&frame(&response.encode()))?;
     output.flush()
 }
 
 /// Announces the agent, then serves requests from `input`, writing
-/// responses to `output`, until the stream ends or a shutdown is requested.
-/// Returns whether to power off.
+/// responses to `output`, one at a time, until the stream ends or a
+/// shutdown is requested. Returns whether to power off.
+#[cfg(not(target_os = "linux"))]
 fn serve(input: &mut impl Read, output: &mut impl Write) -> io::Result<bool> {
     send(output, &Response::Ready { version: VERSION })?;
     let mut deframer = Deframer::default();
@@ -289,7 +308,7 @@ fn main() -> ExitCode {
         .nth(1)
         .unwrap_or_else(|| DEFAULT_PORT.to_owned());
     let opened = OpenOptions::new().read(true).write(true).open(&port);
-    let mut channel = match opened {
+    let channel = match opened {
         Ok(file) => file,
         Err(e) => {
             eprintln!("rvpod-agent: {port}: {e}");
@@ -309,14 +328,21 @@ fn main() -> ExitCode {
             }
         }
     }
-    let mut writer = match channel.try_clone() {
-        Ok(file) => file,
-        Err(e) => {
-            eprintln!("rvpod-agent: {port}: {e}");
-            return ExitCode::FAILURE;
-        }
+    #[cfg(target_os = "linux")]
+    let served = linux::serve(channel.into());
+    #[cfg(not(target_os = "linux"))]
+    let served = {
+        let mut channel = channel;
+        let mut writer = match channel.try_clone() {
+            Ok(file) => file,
+            Err(e) => {
+                eprintln!("rvpod-agent: {port}: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        serve(&mut channel, &mut writer)
     };
-    match serve(&mut channel, &mut writer) {
+    match served {
         Ok(true) => {
             // busybox's poweroff -f syncs the disks first.
             let _ = Command::new("poweroff").arg("-f").status();
@@ -333,8 +359,39 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rvpod_agent_protocol::{Deframer, Request, VERSION, frame};
 
-    fn exchange(stream: &[u8]) -> (Vec<Response>, bool) {
+    /// Sends `stream` to a fresh agent, collects its responses until there
+    /// are `count` (the agent's `Ready` included), and returns them with
+    /// whether the agent asked to power off.
+    #[cfg(target_os = "linux")]
+    fn exchange(stream: &[u8], count: usize) -> (Vec<Response>, bool) {
+        use std::os::unix::net::UnixStream;
+        let (mut host, agent) = UnixStream::pair().unwrap();
+        host.set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let server = thread::spawn(move || linux::serve(agent.into()));
+        host.write_all(stream).unwrap();
+        let mut deframer = Deframer::default();
+        let mut responses = Vec::new();
+        let mut buf = [0u8; 4096];
+        while responses.len() < count {
+            let n = match host.read(&mut buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                other => other.unwrap(),
+            };
+            assert!(n > 0, "the agent hung up after {responses:?}");
+            deframer.push(&buf[..n]);
+            while let Some(payload) = deframer.next_payload() {
+                responses.push(Response::decode(&payload).unwrap());
+            }
+        }
+        drop(host);
+        (responses, server.join().unwrap().unwrap())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn exchange(stream: &[u8], _count: usize) -> (Vec<Response>, bool) {
         let mut output = Vec::new();
         let power_off = serve(&mut &stream[..], &mut output).unwrap();
         let mut deframer = Deframer::default();
@@ -350,6 +407,16 @@ mod tests {
         requests.iter().flat_map(|r| frame(&r.encode())).collect()
     }
 
+    /// The response with this ID: commands run at once on Linux, so their
+    /// answers come in the order they finish.
+    #[cfg(unix)]
+    fn answer(responses: &[Response], id: u32) -> &Response {
+        responses
+            .iter()
+            .find(|r| r.id() == id)
+            .unwrap_or_else(|| panic!("no response with ID {id} in {responses:?}"))
+    }
+
     #[cfg(unix)] // the tests that run commands need a Unix shell
     fn run_request(id: u32, argv: &[&str], timeout_ms: u32) -> Request {
         Request::Run {
@@ -361,7 +428,7 @@ mod tests {
 
     #[test]
     fn announces_itself_then_answers() {
-        let (responses, power_off) = exchange(&requests(&[Request::Ping { id: 5 }]));
+        let (responses, power_off) = exchange(&requests(&[Request::Ping { id: 5 }]), 2);
         assert_eq!(
             responses,
             [
@@ -381,7 +448,7 @@ mod tests {
         stream.extend(frame(&[0xee, 6, 0, 0, 0])); // unknown type, ID 6
         stream.extend(frame(&[0xee])); // too short to hold an ID
         stream.extend(requests(&[Request::Ping { id: 7 }]));
-        let (responses, _) = exchange(&stream);
+        let (responses, _) = exchange(&stream, 4);
         assert!(matches!(&responses[1], Response::Error { id: 6, .. }));
         assert!(matches!(&responses[2], Response::Error { id: 0, .. }));
         assert!(matches!(&responses[3], Response::Pong { id: 7, .. }));
@@ -390,14 +457,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn runs_commands_and_reports_their_status() {
-        let (responses, _) = exchange(&requests(&[
-            run_request(1, &["sh", "-c", "echo out; echo err >&2; exit 3"], 0),
-            run_request(2, &["sh", "-c", "kill -9 $$"], 0),
-            run_request(3, &["/nonexistent/program"], 0),
-            run_request(4, &[], 0),
-        ]));
+        let (responses, _) = exchange(
+            &requests(&[
+                run_request(1, &["sh", "-c", "echo out; echo err >&2; exit 3"], 0),
+                run_request(2, &["sh", "-c", "kill -9 $$"], 0),
+                run_request(3, &["/nonexistent/program"], 0),
+                run_request(4, &[], 0),
+            ]),
+            5,
+        );
         assert_eq!(
-            responses[1],
+            *answer(&responses, 1),
             Response::Exited {
                 id: 1,
                 status: 3,
@@ -408,35 +478,44 @@ mod tests {
             }
         );
         assert!(matches!(
-            responses[2],
+            answer(&responses, 2),
             Response::Exited {
                 id: 2,
                 status: 137,
                 ..
             }
         ));
-        assert!(matches!(&responses[3], Response::Error { id: 3, .. }));
-        assert!(matches!(&responses[4], Response::Error { id: 4, .. }));
+        assert!(matches!(
+            answer(&responses, 3),
+            Response::Error { id: 3, .. }
+        ));
+        assert!(matches!(
+            answer(&responses, 4),
+            Response::Error { id: 4, .. }
+        ));
     }
 
     #[cfg(unix)]
     #[test]
     fn caps_output_and_kills_commands_past_their_timeout() {
         let chatty = format!("head -c {} /dev/zero", 3 * OUTPUT_LIMIT);
-        let (responses, _) = exchange(&requests(&[
-            run_request(1, &["sh", "-c", &chatty], 0),
-            run_request(2, &["sleep", "30"], 200),
-        ]));
+        let (responses, _) = exchange(
+            &requests(&[
+                run_request(1, &["sh", "-c", &chatty], 0),
+                run_request(2, &["sleep", "30"], 200),
+            ]),
+            3,
+        );
         let Response::Exited {
             stdout, truncated, ..
-        } = &responses[1]
+        } = answer(&responses, 1)
         else {
-            panic!("{:?}", responses[1]);
+            panic!("{:?}", answer(&responses, 1));
         };
         assert_eq!(stdout.len(), OUTPUT_LIMIT);
         assert!(truncated);
         assert!(matches!(
-            responses[2],
+            answer(&responses, 2),
             Response::Exited {
                 id: 2,
                 status: 137,
@@ -484,11 +563,27 @@ mod tests {
 
     #[test]
     fn stops_serving_after_shutdown() {
-        let (responses, power_off) = exchange(&requests(&[
-            Request::Shutdown { id: 9 },
-            Request::Ping { id: 10 },
-        ]));
+        let (responses, power_off) = exchange(
+            &requests(&[Request::Shutdown { id: 9 }, Request::Ping { id: 10 }]),
+            2,
+        );
         assert_eq!(responses[1..], [Response::ShuttingDown { id: 9 }]);
         assert!(power_off);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn sessions_need_linux() {
+        let (responses, _) = exchange(
+            &requests(&[Request::Spawn {
+                id: 1,
+                argv: vec!["sh".to_owned()],
+                env: vec![],
+                rows: 24,
+                cols: 80,
+            }]),
+            2,
+        );
+        assert!(matches!(&responses[1], Response::Error { id: 1, .. }));
     }
 }
