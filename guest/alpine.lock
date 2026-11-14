@@ -3,13 +3,17 @@
 # against Alpine's signatures before its hash was recorded.
 # kind  path-under-the-mirror  sha256
 rootfs v3.24/releases/riscv64/alpine-minirootfs-3.24.4-riscv64.tar.gz 010683db6c73b3ad1c334fc8f93f64ae748ef67ae6d69e964929aeaf8517bff3
+apk v3.24/community/riscv64/crun-1.31-r0.apk f4c6d2401f58470f4323f871a380c824279296b41e1979b2a759f9d3dcfa4187
 apk v3.24/main/riscv64/gdbm-1.26-r0.apk bcdb849a2c5d253fa2a16010616b52296bba53a918c2ceb1c9254ce44d68210b
+apk v3.24/main/riscv64/json-c-0.18-r1.apk dc683d30df969b5a67da72bc3564e88210d75e55752390ef93f7b8937bc396ad
 apk v3.24/main/riscv64/libbz2-1.0.8-r6.apk 91bc2fdb817dbdaf679dbd63eea2af4306c291acb0d93b207a066839c3aae5d7
+apk v3.24/main/riscv64/libcap2-2.78-r0.apk 02e5c28699255fd08ec205937e1a85d2db040516d68d050074a2402d941a6af6
 apk v3.24/main/riscv64/libexpat-2.10.0-r0.apk ff83ff99ed3abda143a9ff8e5184c847afdd7bbe134136f499d59951cad93190
 apk v3.24/main/riscv64/libffi-3.5.2-r1.apk e072700a7bff84a148d8e217e904b398dd7bb6a6ca88821b39f24804dea8cbd7
 apk v3.24/main/riscv64/libgcc-15.2.0-r5.apk cff2a42ccdec635c115ccafb5efabf2b7c836df6a8eff133b63b98cd7c295cfa
 apk v3.24/main/riscv64/libncursesw-6.6_p20260516-r0.apk 8812d36a050a9ea384f68c14a28da9b4a80ff95a4e8c813312ca1729149f1b93
 apk v3.24/main/riscv64/libpanelw-6.6_p20260516-r0.apk 6ffcaf350951f0327b44185bb84fb9ab134a10905738c36f4b326fbe476db0eb
+apk v3.24/main/riscv64/libseccomp-2.6.1-r0.apk 13774edb613e576116aab38ea505c860853c9e9c8d7dd3b0c41efc2468b03aed
 apk v3.24/main/riscv64/libstdc++-15.2.0-r5.apk dd2fe67cc1a9dd0e69bc1b6f7e51f699419c1073f105f740fa71f3ee502c2daf
 apk v3.24/main/riscv64/mpdecimal-4.0.1-r0.apk 1a0250e04b1531d3a588ad3a4ba95195cb7d199bc0b1f6896b6e6fa6baeb7cfe
 apk v3.24/main/riscv64/ncurses-terminfo-base-6.6_p20260516-r0.apk 6f5e4ba1adc4b2831f74dbf4074d5225c1b9a53233b3f054d6c21d26ed35a64b

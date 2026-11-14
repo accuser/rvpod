@@ -1,7 +1,9 @@
 #!/bin/sh
 # PID 1 for the rvpod guest, run by Alpine's busybox, from the initramfs or
 # as /sbin/rvpod-init on the root disk: mounts the pseudo-filesystems and
-# starts a shell on the console. `poweroff -f` syncs the disks and powers
+# starts a shell on the console. It also prepares what containers need
+# (crun, run by the agent): a terminal device, shared memory and the cgroup
+# v2 hierarchy. `poweroff -f` syncs the disks and powers
 # the machine off through the SBI.
 
 export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
@@ -29,6 +31,17 @@ mount -o remount,noatime / 2> /dev/null || true
 mountpoint -q /dev || mount -t devtmpfs devtmpfs /dev
 mountpoint -q /tmp || mount -t tmpfs -o mode=1777 tmpfs /tmp
 mountpoint -q /run || mount -t tmpfs -o mode=755 tmpfs /run
+
+# Pseudo-terminals, for the agent's interactive sessions and for the
+# containers' own terminals. Mode 620 and group 5 (tty) are what the
+# terminals' owners expect; ptmxmode 666 lets any user open a new one.
+mkdir -p /dev/pts /dev/shm
+mountpoint -q /dev/pts || mount -t devpts -o mode=620,gid=5,ptmxmode=666 devpts /dev/pts
+[ -e /dev/ptmx ] || ln -s pts/ptmx /dev/ptmx
+mountpoint -q /dev/shm || mount -t tmpfs -o mode=1777 tmpfs /dev/shm
+# The unified cgroup hierarchy (v2 only: the kernel has no v1). crun makes a
+# cgroup for each container under it, and turns on the controllers it needs.
+mountpoint -q /sys/fs/cgroup || mount -t cgroup2 cgroup2 /sys/fs/cgroup 2> /dev/null || true
 
 echo "rvpod: init running on Linux $(uname -r)"
 

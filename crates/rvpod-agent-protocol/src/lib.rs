@@ -18,7 +18,9 @@
 //!
 //! # Requests
 //!
-//! Version 1 serves one request at a time:
+//! Version 1 served one request at a time. Version 2 serves many at once
+//! (a `Run` no longer holds up the requests behind it), so a host matches
+//! each response to its request by ID.
 //!
 //! | Request | Response |
 //! | --- | --- |
@@ -26,10 +28,58 @@
 //! | [`Request::Run`] a command | [`Response::Exited`] with its status and output |
 //! | [`Request::Reseed`] fresh random bytes | [`Response::Reseeded`] saying how they were used |
 //! | [`Request::Shutdown`] | [`Response::ShuttingDown`], then the guest powers off |
+//! | [`Request::Spawn`] a program on a terminal | [`Response::Started`] with a session |
+//! | [`Request::Container`] from a bundle | [`Response::Started`] with a session |
+//! | [`Request::Resize`], [`Request::CloseInput`], [`Request::Signal`], [`Request::Hangup`] | [`Response::Done`] |
+//! | [`Request::ContainerState`], [`Request::ContainerKill`], [`Request::ContainerDelete`] | [`Response::Exited`] from `crun` |
+//! | [`Request::Input`], [`Request::OutputTaken`] | nothing (see below) |
 //!
 //! Any request the agent cannot carry out gets [`Response::Error`]. Request
-//! ID 0 is reserved: `Ready` uses it, and so does an `Error` answering a
-//! payload too short to hold an ID. Hosts number their requests from 1.
+//! ID 0 is reserved ([`NO_ID`]): `Ready` uses it, and so does an `Error`
+//! answering a payload too short to hold an ID, and so do the messages of a
+//! session that answer no request. Hosts number their requests from 1.
+//!
+//! # Sessions
+//!
+//! A session is a program on a pseudo-terminal: a shell, or a container's
+//! `crun run` (whose own terminal is proxied through it). The agent numbers
+//! sessions from 1 and never reuses a number. Up to [`MAX_SESSIONS`] run at
+//! once.
+//!
+//! - What the program writes arrives as [`Response::Output`] frames, in
+//!   order, at most [`OUTPUT_CHUNK`] bytes each. A terminal has one stream,
+//!   so standard output and error are not told apart.
+//! - What the host types goes in [`Request::Input`] frames.
+//! - When the program ends, and all its output has been sent, the agent
+//!   sends [`Response::SessionExited`]. It is always the session's last
+//!   message, and the session's number is then free of state (a late
+//!   request for it gets an `Error`).
+//!
+//! Each direction has a window of [`SESSION_WINDOW`] bytes, so that a
+//! chatty program, or a host that is not listening, cannot fill the
+//! agent's memory or starve the other sessions:
+//!
+//! - The agent stops reading a session's terminal while
+//!   [`SESSION_WINDOW`] bytes of its output are unacknowledged. The program
+//!   then blocks in `write`, as it would on a slow terminal. The host
+//!   acknowledges what it has taken with [`Request::OutputTaken`].
+//! - A host sends at most [`SESSION_WINDOW`] bytes of input that the agent
+//!   has not yet acknowledged with [`Response::InputTaken`]. The agent
+//!   answers more with an `Error` and drops the excess.
+//!
+//! The agent also holds back the terminals' output while its own queue to
+//! the host is long, and takes a turn with each session in rotation, so one
+//! session cannot crowd out another.
+//!
+//! # Containers
+//!
+//! [`Request::Container`] runs `crun run --bundle BUNDLE NAME` as a
+//! session, for a bundle whose `config.json` sets `"terminal": true`. The
+//! container's exit status is the session's. The other three container
+//! requests run `crun state`, `crun kill` and `crun delete` and answer with
+//! the command's [`Response::Exited`]. The agent also deletes a container
+//! whose `crun run` was ended by a signal, which would otherwise leave it
+//! behind.
 
 #![no_std]
 
@@ -39,8 +89,9 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-/// The protocol version this crate speaks.
-pub const VERSION: u32 = 1;
+/// The protocol version this crate speaks. Version 2 added sessions and
+/// containers, and made the agent serve requests concurrently.
+pub const VERSION: u32 = 2;
 
 /// Marks the start of every frame.
 pub const MAGIC: [u8; 4] = *b"RVPA";
@@ -61,6 +112,21 @@ pub const RESEED_MIN: usize = 32;
 /// The most bytes a [`Request::Reseed`] may carry (the kernel's pool is 4096
 /// bits, so more could not be credited anyway).
 pub const RESEED_MAX: usize = 512;
+
+/// How many bytes of a session's output may be unacknowledged, and how many
+/// of its input, in either direction at once. Large enough to keep the
+/// channel busy, small enough that every session fits in memory.
+pub const SESSION_WINDOW: u32 = 64 << 10;
+
+/// The most bytes of terminal output in one [`Response::Output`].
+pub const OUTPUT_CHUNK: usize = 8 << 10;
+
+/// The most sessions that run at once.
+pub const MAX_SESSIONS: usize = 16;
+
+/// The most arguments or environment entries a [`Request::Spawn`] may
+/// carry.
+pub const MAX_ARGS: usize = 1024;
 
 // An Exited response (two capped streams plus fields) always fits a frame.
 const _: () = assert!(2 * OUTPUT_LIMIT + 64 <= MAX_PAYLOAD as usize);
@@ -96,6 +162,70 @@ pub enum Request {
     Reseed { id: u32, entropy: Vec<u8> },
     /// Syncs the disks and powers the guest off.
     Shutdown { id: u32 },
+    /// Starts `argv[0]` with the remaining arguments on a new pseudo-terminal
+    /// of `rows` by `cols` characters, as the leader of its own session with
+    /// the terminal as its controlling terminal, so job control and `^C`
+    /// work. `env` is a list of `NAME=value` entries added to the agent's
+    /// environment (`TERM` defaults to `xterm-256color`). Answered with
+    /// [`Response::Started`].
+    Spawn {
+        id: u32,
+        argv: Vec<String>,
+        env: Vec<String>,
+        rows: u16,
+        cols: u16,
+    },
+    /// Starts the container `name` from the OCI bundle in the directory
+    /// `bundle` (`crun run --bundle BUNDLE NAME`) as a session. Answered
+    /// with [`Response::Started`]. `name` is a short identifier: letters,
+    /// digits, `_`, `.` and `-`, not starting with `-`.
+    Container {
+        id: u32,
+        name: String,
+        bundle: String,
+        rows: u16,
+        cols: u16,
+    },
+    /// Types `data` into a session. Not answered, except with an `Error` if
+    /// the session is unknown or the input exceeds the window; the agent
+    /// acknowledges what it has written with [`Response::InputTaken`].
+    Input {
+        id: u32,
+        session: u32,
+        data: Vec<u8>,
+    },
+    /// The host has taken `bytes` of a session's output, so the agent may
+    /// send that much more. Carries no ID and is never answered.
+    OutputTaken { session: u32, bytes: u32 },
+    /// Sets a session's terminal size (`TIOCSWINSZ`), which signals its
+    /// foreground process group with `SIGWINCH`.
+    Resize {
+        id: u32,
+        session: u32,
+        rows: u16,
+        cols: u16,
+    },
+    /// Ends a session's input as a terminal does: the agent types the
+    /// terminal's end-of-file character (`^D`, or whatever its `VEOF` is)
+    /// after the input already sent. A program reading a line at a time
+    /// sees the end of its input; a shell exits.
+    CloseInput { id: u32, session: u32 },
+    /// Sends signal number `signal` to a session's program (the process
+    /// `Spawn` or `crun run` started).
+    Signal { id: u32, session: u32, signal: u32 },
+    /// Hangs up a session: closes its terminal, so the kernel sends
+    /// `SIGHUP` to its foreground process group. The session ends with
+    /// [`Response::SessionExited`] once its program does; unread output is
+    /// dropped.
+    Hangup { id: u32, session: u32 },
+    /// Runs `crun state NAME`; the container's state is JSON on standard
+    /// output of the [`Response::Exited`].
+    ContainerState { id: u32, name: String },
+    /// Runs `crun kill NAME SIGNAL`: signals the container's first process.
+    ContainerKill { id: u32, name: String, signal: u32 },
+    /// Runs `crun delete NAME` (`--force` if `force`: kill it first if it
+    /// is running).
+    ContainerDelete { id: u32, name: String, force: bool },
 }
 
 /// A message from the agent.
@@ -135,6 +265,35 @@ pub enum Response {
     ShuttingDown {
         id: u32,
     },
+    /// A session is running: see [`Request::Spawn`].
+    Started {
+        id: u32,
+        session: u32,
+    },
+    /// A request that has no result to report was carried out.
+    Done {
+        id: u32,
+    },
+    /// Terminal output of a session, in order, at most [`OUTPUT_CHUNK`]
+    /// bytes. Carries no request ID. The host acknowledges with
+    /// [`Request::OutputTaken`].
+    Output {
+        session: u32,
+        data: Vec<u8>,
+    },
+    /// The agent has written `bytes` of a session's input to its terminal,
+    /// so the host may send that much more. Carries no request ID.
+    InputTaken {
+        session: u32,
+        bytes: u32,
+    },
+    /// A session's program has ended and all its output has been sent: its
+    /// exit status (or 128 plus the signal number if a signal ended it).
+    /// The last message of the session. Carries no request ID.
+    SessionExited {
+        session: u32,
+        status: i32,
+    },
     /// The request could not be carried out (for example, the command does
     /// not exist, or the request was malformed).
     Error {
@@ -147,11 +306,27 @@ const PING: u8 = 1;
 const RUN: u8 = 2;
 const SHUTDOWN: u8 = 3;
 const RESEED: u8 = 4;
+const SPAWN: u8 = 5;
+const CONTAINER: u8 = 6;
+const INPUT: u8 = 7;
+const OUTPUT_TAKEN: u8 = 8;
+const RESIZE: u8 = 9;
+const CLOSE_INPUT: u8 = 10;
+const SIGNAL: u8 = 11;
+const HANGUP: u8 = 12;
+const CONTAINER_STATE: u8 = 13;
+const CONTAINER_KILL: u8 = 14;
+const CONTAINER_DELETE: u8 = 15;
 const READY: u8 = 0x80;
 const PONG: u8 = 0x81;
 const EXITED: u8 = 0x82;
 const SHUTTING_DOWN: u8 = 0x83;
 const RESEEDED: u8 = 0x84;
+const STARTED: u8 = 0x85;
+const DONE: u8 = 0x86;
+const OUTPUT: u8 = 0x87;
+const INPUT_TAKEN: u8 = 0x88;
+const SESSION_EXITED: u8 = 0x89;
 const ERROR: u8 = 0xff;
 
 /// Why a payload could not be decoded.
@@ -165,6 +340,8 @@ pub enum DecodeError {
     NotUtf8,
     /// Bytes were left over after the message.
     TrailingBytes,
+    /// A list claimed more than [`MAX_ARGS`] entries.
+    TooMany,
 }
 
 impl core::fmt::Display for DecodeError {
@@ -174,6 +351,7 @@ impl core::fmt::Display for DecodeError {
             Self::UnknownType(t) => write!(f, "unknown message type {t:#04x}"),
             Self::NotUtf8 => f.write_str("string is not UTF-8"),
             Self::TrailingBytes => f.write_str("bytes left over after the message"),
+            Self::TooMany => f.write_str("too many list entries"),
         }
     }
 }
@@ -190,8 +368,17 @@ impl Writer {
     fn u32(&mut self, v: u32) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
+    fn u16(&mut self, v: u16) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
     fn bool(&mut self, v: bool) {
         self.0.push(u8::from(v));
+    }
+    fn strings(&mut self, items: &[String]) {
+        self.u32(items.len() as u32);
+        for item in items {
+            self.bytes(item.as_bytes());
+        }
     }
     fn bytes(&mut self, b: &[u8]) {
         self.u32(b.len() as u32);
@@ -216,6 +403,23 @@ impl<'a> Reader<'a> {
     fn u32(&mut self) -> Result<u32, DecodeError> {
         let b = self.take(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn u16(&mut self) -> Result<u16, DecodeError> {
+        let b = self.take(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+    /// A list of strings, refusing a count that no payload could hold (so a
+    /// corrupt count cannot make the decoder reserve gigabytes).
+    fn strings(&mut self) -> Result<Vec<String>, DecodeError> {
+        let count = self.u32()? as usize;
+        if count > MAX_ARGS {
+            return Err(DecodeError::TooMany);
+        }
+        let mut items = Vec::with_capacity(count);
+        for _ in 0..count {
+            items.push(self.string()?);
+        }
+        Ok(items)
     }
     fn bool(&mut self) -> Result<bool, DecodeError> {
         Ok(self.u8()? != 0)
@@ -255,12 +459,24 @@ impl Request {
             Self::Ping { id }
             | Self::Run { id, .. }
             | Self::Reseed { id, .. }
-            | Self::Shutdown { id } => *id,
+            | Self::Shutdown { id }
+            | Self::Spawn { id, .. }
+            | Self::Container { id, .. }
+            | Self::Input { id, .. }
+            | Self::Resize { id, .. }
+            | Self::CloseInput { id, .. }
+            | Self::Signal { id, .. }
+            | Self::Hangup { id, .. }
+            | Self::ContainerState { id, .. }
+            | Self::ContainerKill { id, .. }
+            | Self::ContainerDelete { id, .. } => *id,
+            Self::OutputTaken { .. } => NO_ID,
         }
     }
 
     /// The request as a payload (without the frame header).
     #[must_use]
+    #[allow(clippy::too_many_lines)] // one arm for each request
     pub fn encode(&self) -> Vec<u8> {
         match self {
             Self::Ping { id } => Writer::new(PING, *id).0,
@@ -283,6 +499,95 @@ impl Request {
                 w.0
             }
             Self::Shutdown { id } => Writer::new(SHUTDOWN, *id).0,
+            Self::Spawn {
+                id,
+                argv,
+                env,
+                rows,
+                cols,
+            } => {
+                let mut w = Writer::new(SPAWN, *id);
+                w.u16(*rows);
+                w.u16(*cols);
+                w.strings(argv);
+                w.strings(env);
+                w.0
+            }
+            Self::Container {
+                id,
+                name,
+                bundle,
+                rows,
+                cols,
+            } => {
+                let mut w = Writer::new(CONTAINER, *id);
+                w.u16(*rows);
+                w.u16(*cols);
+                w.bytes(name.as_bytes());
+                w.bytes(bundle.as_bytes());
+                w.0
+            }
+            Self::Input { id, session, data } => {
+                let mut w = Writer::new(INPUT, *id);
+                w.u32(*session);
+                w.bytes(data);
+                w.0
+            }
+            Self::OutputTaken { session, bytes } => {
+                let mut w = Writer::new(OUTPUT_TAKEN, NO_ID);
+                w.u32(*session);
+                w.u32(*bytes);
+                w.0
+            }
+            Self::Resize {
+                id,
+                session,
+                rows,
+                cols,
+            } => {
+                let mut w = Writer::new(RESIZE, *id);
+                w.u32(*session);
+                w.u16(*rows);
+                w.u16(*cols);
+                w.0
+            }
+            Self::CloseInput { id, session } => {
+                let mut w = Writer::new(CLOSE_INPUT, *id);
+                w.u32(*session);
+                w.0
+            }
+            Self::Signal {
+                id,
+                session,
+                signal,
+            } => {
+                let mut w = Writer::new(SIGNAL, *id);
+                w.u32(*session);
+                w.u32(*signal);
+                w.0
+            }
+            Self::Hangup { id, session } => {
+                let mut w = Writer::new(HANGUP, *id);
+                w.u32(*session);
+                w.0
+            }
+            Self::ContainerState { id, name } => {
+                let mut w = Writer::new(CONTAINER_STATE, *id);
+                w.bytes(name.as_bytes());
+                w.0
+            }
+            Self::ContainerKill { id, name, signal } => {
+                let mut w = Writer::new(CONTAINER_KILL, *id);
+                w.bytes(name.as_bytes());
+                w.u32(*signal);
+                w.0
+            }
+            Self::ContainerDelete { id, name, force } => {
+                let mut w = Writer::new(CONTAINER_DELETE, *id);
+                w.bytes(name.as_bytes());
+                w.bool(*force);
+                w.0
+            }
         }
     }
 
@@ -298,11 +603,7 @@ impl Request {
             PING => Self::Ping { id },
             RUN => {
                 let timeout_ms = r.u32()?;
-                let count = r.u32()?;
-                let mut argv = Vec::new();
-                for _ in 0..count {
-                    argv.push(r.string()?);
-                }
+                let argv = r.strings()?;
                 Self::Run {
                     id,
                     argv,
@@ -314,6 +615,74 @@ impl Request {
                 entropy: r.bytes()?,
             },
             SHUTDOWN => Self::Shutdown { id },
+            SPAWN => {
+                let rows = r.u16()?;
+                let cols = r.u16()?;
+                let argv = r.strings()?;
+                let env = r.strings()?;
+                Self::Spawn {
+                    id,
+                    argv,
+                    env,
+                    rows,
+                    cols,
+                }
+            }
+            CONTAINER => {
+                let rows = r.u16()?;
+                let cols = r.u16()?;
+                let name = r.string()?;
+                let bundle = r.string()?;
+                Self::Container {
+                    id,
+                    name,
+                    bundle,
+                    rows,
+                    cols,
+                }
+            }
+            INPUT => Self::Input {
+                id,
+                session: r.u32()?,
+                data: r.bytes()?,
+            },
+            OUTPUT_TAKEN => Self::OutputTaken {
+                session: r.u32()?,
+                bytes: r.u32()?,
+            },
+            RESIZE => Self::Resize {
+                id,
+                session: r.u32()?,
+                rows: r.u16()?,
+                cols: r.u16()?,
+            },
+            CLOSE_INPUT => Self::CloseInput {
+                id,
+                session: r.u32()?,
+            },
+            SIGNAL => Self::Signal {
+                id,
+                session: r.u32()?,
+                signal: r.u32()?,
+            },
+            HANGUP => Self::Hangup {
+                id,
+                session: r.u32()?,
+            },
+            CONTAINER_STATE => Self::ContainerState {
+                id,
+                name: r.string()?,
+            },
+            CONTAINER_KILL => Self::ContainerKill {
+                id,
+                name: r.string()?,
+                signal: r.u32()?,
+            },
+            CONTAINER_DELETE => Self::ContainerDelete {
+                id,
+                name: r.string()?,
+                force: r.bool()?,
+            },
             other => return Err(DecodeError::UnknownType(other)),
         };
         r.finish()?;
@@ -326,11 +695,16 @@ impl Response {
     #[must_use]
     pub const fn id(&self) -> u32 {
         match self {
-            Self::Ready { .. } => NO_ID,
+            Self::Ready { .. }
+            | Self::Output { .. }
+            | Self::InputTaken { .. }
+            | Self::SessionExited { .. } => NO_ID,
             Self::Pong { id, .. }
             | Self::Exited { id, .. }
             | Self::Reseeded { id, .. }
             | Self::ShuttingDown { id }
+            | Self::Started { id, .. }
+            | Self::Done { id }
             | Self::Error { id, .. } => *id,
         }
     }
@@ -376,6 +750,30 @@ impl Response {
                 w.0
             }
             Self::ShuttingDown { id } => Writer::new(SHUTTING_DOWN, *id).0,
+            Self::Started { id, session } => {
+                let mut w = Writer::new(STARTED, *id);
+                w.u32(*session);
+                w.0
+            }
+            Self::Done { id } => Writer::new(DONE, *id).0,
+            Self::Output { session, data } => {
+                let mut w = Writer::new(OUTPUT, NO_ID);
+                w.u32(*session);
+                w.bytes(data);
+                w.0
+            }
+            Self::InputTaken { session, bytes } => {
+                let mut w = Writer::new(INPUT_TAKEN, NO_ID);
+                w.u32(*session);
+                w.u32(*bytes);
+                w.0
+            }
+            Self::SessionExited { session, status } => {
+                let mut w = Writer::new(SESSION_EXITED, NO_ID);
+                w.u32(*session);
+                w.u32(*status as u32);
+                w.0
+            }
             Self::Error { id, message } => {
                 let mut w = Writer::new(ERROR, *id);
                 w.bytes(message.as_bytes());
@@ -417,6 +815,23 @@ impl Response {
                 reseeded: r.bool()?,
             },
             SHUTTING_DOWN => Self::ShuttingDown { id },
+            STARTED => Self::Started {
+                id,
+                session: r.u32()?,
+            },
+            DONE => Self::Done { id },
+            OUTPUT => Self::Output {
+                session: r.u32()?,
+                data: r.bytes()?,
+            },
+            INPUT_TAKEN => Self::InputTaken {
+                session: r.u32()?,
+                bytes: r.u32()?,
+            },
+            SESSION_EXITED => Self::SessionExited {
+                session: r.u32()?,
+                status: r.u32()? as i32,
+            },
             ERROR => Self::Error {
                 id,
                 message: r.string()?,
@@ -596,6 +1011,56 @@ mod tests {
                 entropy: vec![7; 64],
             },
             Request::Shutdown { id: 3 },
+            Request::Spawn {
+                id: 5,
+                argv: vec!["sh".to_string(), "-l".to_string()],
+                env: vec!["TERM=vt100".to_string()],
+                rows: 24,
+                cols: 80,
+            },
+            Request::Container {
+                id: 6,
+                name: "box".to_string(),
+                bundle: "/root/bundle".to_string(),
+                rows: 50,
+                cols: 132,
+            },
+            Request::Input {
+                id: 7,
+                session: 2,
+                data: b"echo hi\r".to_vec(),
+            },
+            Request::OutputTaken {
+                session: 2,
+                bytes: 8192,
+            },
+            Request::Resize {
+                id: 8,
+                session: 2,
+                rows: 40,
+                cols: 100,
+            },
+            Request::CloseInput { id: 9, session: 2 },
+            Request::Signal {
+                id: 10,
+                session: 2,
+                signal: 15,
+            },
+            Request::Hangup { id: 11, session: 2 },
+            Request::ContainerState {
+                id: 12,
+                name: "box".to_string(),
+            },
+            Request::ContainerKill {
+                id: 13,
+                name: "box".to_string(),
+                signal: 9,
+            },
+            Request::ContainerDelete {
+                id: 14,
+                name: "box".to_string(),
+                force: true,
+            },
         ] {
             assert_eq!(Request::decode(&request.encode()), Ok(request));
         }
@@ -623,6 +1088,20 @@ mod tests {
                 reseeded: false,
             },
             Response::ShuttingDown { id: 3 },
+            Response::Started { id: 6, session: 1 },
+            Response::Done { id: 8 },
+            Response::Output {
+                session: 1,
+                data: b"\x1b[31mred\x1b[0m\r\n".to_vec(),
+            },
+            Response::InputTaken {
+                session: 1,
+                bytes: 5,
+            },
+            Response::SessionExited {
+                session: 1,
+                status: 137,
+            },
             Response::Error {
                 id: 4,
                 message: "no such command".to_string(),
@@ -633,14 +1112,50 @@ mod tests {
     }
 
     #[test]
+    fn messages_without_a_request_carry_no_id() {
+        assert_eq!(
+            Request::OutputTaken {
+                session: 1,
+                bytes: 2
+            }
+            .id(),
+            NO_ID
+        );
+        for response in [
+            Response::Output {
+                session: 1,
+                data: vec![1],
+            },
+            Response::InputTaken {
+                session: 1,
+                bytes: 1,
+            },
+            Response::SessionExited {
+                session: 1,
+                status: 0,
+            },
+        ] {
+            assert_eq!(response.id(), NO_ID);
+            assert_eq!(id_of(&response.encode()), NO_ID);
+        }
+    }
+
+    #[test]
+    fn a_list_claiming_too_many_entries_is_refused_before_it_is_read() {
+        // A Run whose argument count is 4 billion, with no arguments after.
+        let payload = [2, 1, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255];
+        assert_eq!(Request::decode(&payload), Err(DecodeError::TooMany));
+    }
+
+    #[test]
     fn malformed_payloads_are_rejected_but_keep_their_id() {
         assert_eq!(Request::decode(&[]), Err(DecodeError::Truncated));
         assert_eq!(
-            Request::decode(&[9, 7, 0, 0, 0]),
-            Err(DecodeError::UnknownType(9))
+            Request::decode(&[0x7e, 7, 0, 0, 0]),
+            Err(DecodeError::UnknownType(0x7e))
         );
-        assert_eq!(id_of(&[9, 7, 0, 0, 0]), 7);
-        assert_eq!(id_of(&[9, 7]), NO_ID);
+        assert_eq!(id_of(&[0x7e, 7, 0, 0, 0]), 7);
+        assert_eq!(id_of(&[0x7e, 7]), NO_ID);
         assert_eq!(
             Request::decode(&[1, 0, 0, 0, 0, 7]),
             Err(DecodeError::TrailingBytes)

@@ -49,7 +49,7 @@ containers with `crun` — entirely client-side.
 | `rvpod-snapshot` | The snapshot file: a versioned container with the machine's state, RAM (zero pages left out, the rest in zstd) and each disk's overlay. Pure Rust, so the browser can decode it. |
 | `rvpod-cli` | The native `rvpod` runner: bare-metal programs with tracing, Linux with a console, `snapshot` and `--restore`, and `chunk-image` for the browser's disk. |
 | `rvpod-web` | The wasm-bindgen interface the browser's worker calls: build, boot and run the machine in slices. Plain Rust on native targets. |
-| `rvpod-agent` | The guest agent: a static riscv64 musl binary that runs commands for the host. |
+| `rvpod-agent` | The guest agent: a static riscv64 musl binary that runs commands, terminal sessions and containers for the host. |
 | `rvpod-agent-protocol` | The framed request/response protocol the host and the agent share. `no_std`. |
 
 The core reaches the rest of the machine only through the `Bus` trait, so the
@@ -160,8 +160,9 @@ starts on the virtio-console port (`/dev/hvc1`) the host adds with
 (`rvpod-agent-protocol`) to ping it, run a command (with an optional
 timeout) and collect its status and output (up to 1 MiB per stream), mix
 fresh random bytes into the kernel's generator (`Reseed`, see "After a
-restore"), or power the guest off. Frames start with a magic marker, so stray bytes are
-skipped rather than ending the session, and init restarts the agent if it
+restore"), power the guest off, or open interactive sessions and run
+containers (see "Containers"). Frames start with a magic marker, so stray
+bytes are skipped rather than ending the session, and init restarts the agent if it
 exits. The agent is built for the guest
 with `cargo build --release -p rvpod-agent --target
 riscv64gc-unknown-linux-musl`; `rust-lld` links it statically, so no RISC-V
@@ -183,6 +184,117 @@ pinning it. The boot test drives the same guest:
 ```sh
 cargo test --release -p rvpod-machine --test linux_boot -- --nocapture --test-threads 1
 ```
+
+### Containers
+
+Phase 7a puts a container runtime in the guest and teaches the agent to drive
+it. Images, and running containers in the browser, come in 7b and 7c.
+
+#### What is in the guest
+
+[crun](https://github.com/containers/crun) (Alpine's `crun` package and its
+three libraries, pinned and verified like the rest in `guest/alpine.lock`)
+runs OCI bundles. `guest/init` prepares what it needs at boot: `/dev/pts`
+(devpts), `/dev/shm` and the unified cgroup v2 hierarchy on `/sys/fs/cgroup`.
+`rvpod-bundle DIR [HOSTNAME]` (`guest/bundle`) makes a bundle for trying it
+without an image: the guest's own busybox and C library as the root
+filesystem, and the config `crun spec` writes, set to run `/bin/sh` on a
+terminal with 64 MiB of memory, 64 processes and half a CPU.
+
+The kernel gained exactly what crun uses, all in `guest/linux.config`:
+
+| Options | Why |
+| --- | --- |
+| `NAMESPACES`, `UTS_NS`, `IPC_NS`, `USER_NS`, `PID_NS`, `NET_NS` | The container's namespaces. (The mount namespace is always there, and the cgroup namespace comes with `CGROUPS`.) |
+| `NET`, `UNIX` | `NET_NS` depends on the networking core, and crun talks to its own helper processes over unix sockets and brings up `lo` through netlink. There is no protocol family (`INET`) and no network device: those are phase 8. |
+| `POSIX_MQUEUE` | `crun spec`'s default config mounts `/dev/mqueue`, and a failed mount fails the container. It also satisfies `IPC_NS`'s need for an IPC mechanism, so System V IPC stays off. |
+| `CGROUPS`, `MEMCG`, `CGROUP_PIDS`, `CGROUP_SCHED`, `FAIR_GROUP_SCHED`, `CFS_BANDWIDTH` | cgroup v2 with the `memory`, `pids` and `cpu` controllers (`cpu.max` is the scheduler's bandwidth limit). |
+| `BPF_SYSCALL`, `CGROUP_BPF` | cgroup v2's device controller is a BPF program. crun loads one for any config with `linux.resources.devices`, which `crun spec`'s default and images' configs have, and stops with `bpf create: Function not implemented` without it. Nothing else of BPF: no JIT, no networking hooks. |
+| `SECCOMP`, `SECCOMP_FILTER` | The config's `linux.seccomp` profile. |
+| `OVERLAY_FS` | The layered root filesystem an image is mounted as (7b). |
+
+`KEYS` is not needed (crun ignores a kernel without keyrings), and the
+`LEGACY_PTYS` that tinyconfig leaves on is now off: only `/dev/ptmx` makes
+terminals. That is not a size saving but a time one, because the kernel
+registered 256 legacy terminal pairs at boot (see below).
+
+| | Before | After |
+| --- | --- | --- |
+| Kernel `Image` | 2.80 MiB (2,929,844 bytes) | 3.95 MiB (4,136,536 bytes), against the 8 MiB target |
+| Cold boot to the agent's `Ready`, 256 MiB | 68.5 million instructions, 2.5 to 2.8 s | 53.0 million instructions, 1.6 to 1.9 s |
+| Snapshot of the booted guest, zstd level 3 | 3.18 MB | 3.81 MB |
+
+A container's shell, started over the agent in 256 MiB of RAM, leaves 232 MiB
+available of 247 MiB (`MemAvailable` 237,728 kB of 253,480 kB), and takes
+about 12 million instructions from the request to its prompt.
+
+#### Sessions and the agent's requests
+
+Agent protocol version 2 (`Ready` and `Pong` carry the version) serves many
+requests at once, from one event loop: a `Run` no longer holds up the requests
+behind it, so a host matches each response to its request by ID. It added:
+
+| Request | Answer |
+| --- | --- |
+| `Spawn { argv, env, rows, cols }` | `Started { session }`: the program runs as the leader of its own session on a new pseudo-terminal, which is its controlling terminal, so `^C` and job control work |
+| `Container { name, bundle, rows, cols }` | `Started { session }`: `crun run --bundle BUNDLE NAME` as a session; the bundle's config needs `"terminal": true` |
+| `Input { session, data }` | none; `InputTaken` when written |
+| `OutputTaken { session, bytes }` | none |
+| `Resize { session, rows, cols }` | `Done`; the foreground process group gets `SIGWINCH` |
+| `CloseInput { session }` | `Done`; types the terminal's end-of-file character (`^D`) after the input already sent |
+| `Signal { session, signal }` | `Done` |
+| `Hangup { session }` | `Done`; closes the terminal, so the kernel sends `SIGHUP` |
+| `ContainerState`, `ContainerKill`, `ContainerDelete` | `Exited` with the output of `crun state`, `crun kill NAME SIGNAL` and `crun delete [--force] NAME` |
+
+A session's output comes as `Output { session, data }` frames (at most 8 KiB
+each) and its end as `SessionExited { session, status }`, which is always its
+last message and comes after the last byte of output. Status is the exit
+code, or 128 plus the signal number. A container's status is its `crun run`'s,
+which is the container's own, and the container is deleted when it ends (the
+agent also deletes one whose `crun run` a signal killed).
+
+Nothing in the agent grows without bound:
+
+- Each direction has a 64 KiB window per session. The agent stops reading a
+  session's terminal while 64 KiB of its output are unacknowledged, so a
+  chatty program blocks in `write` as it would on a slow terminal, and the
+  host grants more with `OutputTaken`. A host sends at most 64 KiB of input
+  not yet acknowledged by `InputTaken`; more is refused with an `Error`.
+- Each pass of the agent's loop reads one chunk from each session in
+  rotation, and reads none while its own queue to the host holds 256 KiB, so
+  one session cannot crowd out the others or the control channel.
+- At most 16 sessions and 8 commands (`Run` and the `crun` requests) at once.
+- Closing the channel kills the sessions and deletes their containers.
+
+Try a container natively, from the guest's console:
+
+```sh
+cargo run --release -p rvpod-cli -- linux target/linux/Image \
+  --disk target/linux/rootfs.ext4 --ram-mib 256 \
+  --append "console=ttyS0 root=/dev/vda rw init=/sbin/rvpod-init"
+# at the guest's prompt:
+rvpod-bundle /root/bundle
+crun run --bundle /root/bundle box     # PID 1, hostname rvpod-box, 0::/ in /proc/self/cgroup
+```
+
+The exit test does the same through the agent
+(`runs_a_container_with_crun_as_an_interactive_session` in
+`crates/rvpod-machine/tests/linux_boot.rs`), with the test host as the
+terminal: it makes the bundle with `Run`, starts the container with
+`Container`, types `echo pid=$$ host=$(hostname)`, reads the cgroup path and
+limits, resizes the terminal and reads it back with `stty size`, exits with a
+status, and checks the status and that the container is gone; then it kills a
+second container from the host. A second test does the same for a shell on a
+plain terminal, with two sessions at once and Python's REPL.
+
+Known limits:
+
+- crun learns a terminal's size only from `SIGWINCH`, so a container's
+  terminal has no size until the host's first `Resize` (a host should send
+  one straight after `Started`).
+- A container has a loopback interface and nothing else (phase 8).
+- User namespaces are in the kernel, but the guest runs containers as its
+  root user, so they are not rootless.
 
 ### Snapshots
 

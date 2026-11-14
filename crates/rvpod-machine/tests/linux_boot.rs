@@ -26,7 +26,7 @@
 //! slow but still pass. One thread keeps two 512 MiB guests (plus their
 //! disks) from competing for a small machine against wall-clock limits.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -89,16 +89,71 @@ fn guest_files<const N: usize>(names: [&str; N]) -> Option<[Vec<u8>; N]> {
     None
 }
 
-/// The host's end of the agent channel: reassembles the agent's frames.
+/// What the host knows of one session.
+#[derive(Default)]
+struct SessionState {
+    /// Output not yet consumed by a wait, without its carriage returns.
+    output: Vec<u8>,
+    /// Bytes of input the agent has written to the terminal.
+    input_taken: u32,
+    exit: Option<i32>,
+}
+
+/// The host's end of the agent channel: reassembles the agent's frames,
+/// keeps each session's output and exit status, and acknowledges output as
+/// it arrives (a host that did not would stall every session after one
+/// window).
 #[derive(Default)]
 struct Agent {
     frames: Deframer,
+    /// Answers to requests that arrived with something else.
+    answers: VecDeque<Response>,
+    sessions: HashMap<u32, SessionState>,
+    next_id: u32,
 }
 
 impl Agent {
-    /// Runs the machine until the agent sends a message, and returns it, with
-    /// how the machine stopped if it did in the slice that carried the reply
-    /// (a guest that answers `Shutdown` powers off straight after).
+    /// Files what the agent has sent: session traffic into its session, and
+    /// answers to requests into the queue.
+    fn absorb(&mut self, machine: &mut Machine) {
+        let (bytes, starts) = machine.agent_receive_sessions();
+        self.frames.push_sessions(&bytes, &starts);
+        while let Some(payload) = self.frames.next_payload() {
+            match Response::decode(&payload).expect("valid response") {
+                Response::Output { session, data } => {
+                    let taken = u32::try_from(data.len()).unwrap();
+                    // Terminals end lines with CR LF, or with LF alone when
+                    // a program has switched the translation off (as a
+                    // line editor does); the tests match on lines.
+                    let kept = data.into_iter().filter(|b| *b != b'\r');
+                    self.sessions
+                        .entry(session)
+                        .or_default()
+                        .output
+                        .extend(kept);
+                    Self::send(
+                        machine,
+                        &Request::OutputTaken {
+                            session,
+                            bytes: taken,
+                        },
+                    );
+                }
+                Response::InputTaken { session, bytes } => {
+                    self.sessions.entry(session).or_default().input_taken += bytes;
+                }
+                Response::SessionExited { session, status } => {
+                    self.sessions.entry(session).or_default().exit = Some(status);
+                }
+                other => self.answers.push_back(other),
+            }
+        }
+    }
+
+    /// Runs the machine until the agent answers a request, and returns the
+    /// answer, with how the machine stopped if it did in the slice that
+    /// carried it (a guest that answers `Shutdown` powers off straight
+    /// after).
     ///
     /// The slice size does not matter: the console device keeps what the
     /// guest has sent across the guest's reset, so the reply is there to read
@@ -107,10 +162,9 @@ impl Agent {
         let start = machine.hart.instret;
         let deadline = Instant::now() + WAIT_LIMIT;
         loop {
-            let (bytes, starts) = machine.agent_receive_sessions();
-            self.frames.push_sessions(&bytes, &starts);
-            if let Some(payload) = self.frames.next_payload() {
-                return (Response::decode(&payload).expect("valid response"), None);
+            self.absorb(machine);
+            if let Some(response) = self.answers.pop_front() {
+                return (response, None);
             }
             assert!(
                 machine.hart.instret - start < STEP_BUDGET && Instant::now() < deadline,
@@ -121,13 +175,9 @@ impl Agent {
                 // What the guest said last is waiting in the channel: read it
                 // before calling the stop a failure.
                 other => {
-                    let (bytes, starts) = machine.agent_receive_sessions();
-                    self.frames.push_sessions(&bytes, &starts);
-                    if let Some(payload) = self.frames.next_payload() {
-                        return (
-                            Response::decode(&payload).expect("valid response"),
-                            Some(other),
-                        );
+                    self.absorb(machine);
+                    if let Some(response) = self.answers.pop_front() {
+                        return (response, Some(other));
                     }
                     panic!("guest stopped with {other:?} while waiting for the agent");
                 }
@@ -147,21 +197,112 @@ impl Agent {
         agent
     }
 
+    fn send(machine: &mut Machine, request: &Request) {
+        let bytes = frame(&request.encode());
+        assert_eq!(machine.agent_send(&bytes), bytes.len());
+    }
+
     /// Sends `request` and returns the agent's response to it, and the stop
     /// that came with it, if any.
     fn call(&mut self, machine: &mut Machine, request: &Request) -> (Response, Option<Outcome>) {
-        let bytes = frame(&request.encode());
-        assert_eq!(machine.agent_send(&bytes), bytes.len());
+        Self::send(machine, request);
         let (response, stopped) = self.receive(machine, &format!("{request:?}"));
         assert_eq!(response.id(), request.id());
         (response, stopped)
+    }
+
+    /// A request ID not used before (the tests with fixed IDs use small
+    /// ones; these start high).
+    fn id(&mut self) -> u32 {
+        self.next_id += 1;
+        1000 + self.next_id
+    }
+
+    /// Starts a session with `request` (a `Spawn` or a `Container`).
+    fn start(&mut self, machine: &mut Machine, request: &Request) -> u32 {
+        match self.call(machine, request).0 {
+            Response::Started { session, .. } => session,
+            other => panic!("{request:?} was answered with {other:?}"),
+        }
+    }
+
+    /// Types `text` into a session.
+    fn type_(&mut self, machine: &mut Machine, session: u32, text: &str) {
+        let id = self.id();
+        Self::send(
+            machine,
+            &Request::Input {
+                id,
+                session,
+                data: text.as_bytes().to_vec(),
+            },
+        );
+    }
+
+    /// Runs the machine until the session has printed `needle`, and returns
+    /// what it printed up to and including it.
+    fn wait_for(&mut self, machine: &mut Machine, session: u32, needle: &str) -> String {
+        let start = machine.hart.instret;
+        let deadline = Instant::now() + WAIT_LIMIT;
+        loop {
+            self.absorb(machine);
+            let state = self.sessions.entry(session).or_default();
+            let text = String::from_utf8_lossy(&state.output).into_owned();
+            if let Some(at) = text.find(needle) {
+                // The output is bytes, and the needle ends on a boundary.
+                let end = at + needle.len();
+                state.output.drain(..end);
+                return text[..end].to_owned();
+            }
+            assert!(
+                machine.hart.instret - start < STEP_BUDGET && Instant::now() < deadline,
+                "session {session} printed no {needle:?}; it printed {text:?}"
+            );
+            match machine.run(SLICE, |_| {}) {
+                Outcome::StepLimit | Outcome::Idle => {}
+                other => panic!("guest stopped with {other:?}; session {session}: {text:?}"),
+            }
+            print!("{}", String::from_utf8_lossy(&machine.console_output()));
+        }
+    }
+
+    /// Runs the machine until the session ends, and returns its exit status.
+    fn wait_exit(&mut self, machine: &mut Machine, session: u32) -> i32 {
+        let start = machine.hart.instret;
+        let deadline = Instant::now() + WAIT_LIMIT;
+        loop {
+            self.absorb(machine);
+            if let Some(status) = self.sessions.entry(session).or_default().exit {
+                return status;
+            }
+            assert!(
+                machine.hart.instret - start < STEP_BUDGET && Instant::now() < deadline,
+                "session {session} did not end"
+            );
+            match machine.run(SLICE, |_| {}) {
+                Outcome::StepLimit | Outcome::Idle => {}
+                other => panic!("guest stopped with {other:?}; waiting for session {session}"),
+            }
+            print!("{}", String::from_utf8_lossy(&machine.console_output()));
+        }
     }
 }
 
 /// A machine with `disk` as `/dev/vda`, a virtio-rng device and the agent
 /// channel, booted into `kernel`.
 fn boot(kernel: &[u8], initrd: Option<&[u8]>, disk: Vec<u8>, cmdline: &str) -> Machine {
-    let mut machine = Machine::new(RAM_SIZE);
+    boot_with_ram(RAM_SIZE, kernel, initrd, disk, cmdline)
+}
+
+/// [`boot`] with `ram` bytes of RAM.
+fn boot_with_ram(
+    ram: usize,
+    kernel: &[u8],
+    initrd: Option<&[u8]>,
+    disk: Vec<u8>,
+    cmdline: &str,
+) -> Machine {
+    let mut machine = Machine::new(ram);
     machine
         .add_virtio(Box::new(Block::new(
             Box::new(MemoryDisk(disk)),
@@ -415,8 +556,13 @@ fn boots_alpine_from_disk_with_apk_offline() {
             ..
         }
     ));
-    let (reply, stopped) = agent.call(&mut machine, &Request::Shutdown { id: 6 });
-    assert_eq!(reply, Response::ShuttingDown { id: 6 });
+    shut_down(&mut agent, &mut machine, 6);
+}
+
+/// Has the agent power the guest off, and checks that it does.
+fn shut_down(agent: &mut Agent, machine: &mut Machine, id: u32) {
+    let (reply, stopped) = agent.call(machine, &Request::Shutdown { id });
+    assert_eq!(reply, Response::ShuttingDown { id });
     // The reply may have been read in the slice that went on to power off.
     let deadline = Instant::now() + WAIT_LIMIT;
     let outcome = stopped.unwrap_or_else(|| {
@@ -429,6 +575,282 @@ fn boots_alpine_from_disk_with_apk_offline() {
         }
     });
     assert_eq!(outcome, Outcome::Reset(Reset::Shutdown));
+}
+
+/// The RAM the browser gives the guest, which the container tests run in.
+const BROWSER_RAM: usize = 256 << 20;
+
+fn run_command(id: u32, argv: &[&str]) -> Request {
+    Request::Run {
+        id,
+        argv: argv.iter().map(|s| (*s).to_owned()).collect(),
+        timeout_ms: 0,
+    }
+}
+
+fn spawn_request(id: u32, argv: &[&str]) -> Request {
+    Request::Spawn {
+        id,
+        argv: argv.iter().map(|s| (*s).to_owned()).collect(),
+        env: vec!["PS1=pty# ".to_owned()],
+        rows: 24,
+        cols: 80,
+    }
+}
+
+#[test]
+fn runs_an_interactive_shell_on_a_terminal_over_the_agent() {
+    let Some([kernel, rootfs]) = guest_files(["Image", "rootfs.ext4"]) else {
+        return;
+    };
+    let mut machine = boot_with_ram(
+        BROWSER_RAM,
+        &kernel,
+        None,
+        rootfs,
+        "console=ttyS0 root=/dev/vda rw init=/sbin/rvpod-init",
+    );
+    let mut agent = Agent::connect(&mut machine);
+    println!("agent ready after {} instructions", machine.hart.instret);
+
+    // Two sessions at once, each with its own terminal.
+    let id = agent.id();
+    let shell = agent.start(&mut machine, &spawn_request(id, &["/bin/sh"]));
+    let id = agent.id();
+    let other = agent.start(&mut machine, &spawn_request(id, &["/bin/cat"]));
+    assert_ne!(shell, other);
+
+    agent.type_(&mut machine, shell, "echo here-$((6*7)) $(tty)\n");
+    let out = agent.wait_for(&mut machine, shell, "\n");
+    assert!(!out.is_empty());
+    let out = agent.wait_for(&mut machine, shell, "here-42 /dev/pts/");
+    assert!(out.ends_with("/dev/pts/"));
+    agent.wait_for(&mut machine, shell, "\n");
+
+    agent.type_(&mut machine, shell, "stty size\n");
+    agent.wait_for(&mut machine, shell, "24 80\n");
+    let id = agent.id();
+    let resized = agent
+        .call(
+            &mut machine,
+            &Request::Resize {
+                id,
+                session: shell,
+                rows: 50,
+                cols: 132,
+            },
+        )
+        .0;
+    assert_eq!(resized, Response::Done { id });
+    agent.type_(&mut machine, shell, "stty size\n");
+    agent.wait_for(&mut machine, shell, "50 132\n");
+
+    // The other session is separate: it echoes, and ends when its input does.
+    agent.type_(&mut machine, other, "to-cat\n");
+    agent.wait_for(&mut machine, other, "to-cat\nto-cat\n");
+    let id = agent.id();
+    let closed = agent
+        .call(&mut machine, &Request::CloseInput { id, session: other })
+        .0;
+    assert_eq!(closed, Response::Done { id });
+    assert_eq!(agent.wait_exit(&mut machine, other), 0);
+
+    // Python on a terminal, the way a learner would use it.
+    agent.type_(&mut machine, shell, "python3 -q\n");
+    agent.wait_for(&mut machine, shell, ">>> ");
+    agent.type_(&mut machine, shell, "sum(range(101))\n");
+    agent.wait_for(&mut machine, shell, "5050\n");
+    agent.type_(&mut machine, shell, "exit()\n");
+    agent.wait_for(&mut machine, shell, "pty# ");
+
+    agent.type_(&mut machine, shell, "exit 3\n");
+    assert_eq!(agent.wait_exit(&mut machine, shell), 3);
+    assert!(agent.sessions[&shell].input_taken > 0);
+
+    shut_down(&mut agent, &mut machine, 99);
+}
+
+/// What a container's shell says about itself, a line at a time: the exit
+/// test of phase 7a.
+#[test]
+#[allow(clippy::too_many_lines)] // one script, read from top to bottom
+fn runs_a_container_with_crun_as_an_interactive_session() {
+    let Some([kernel, rootfs]) = guest_files(["Image", "rootfs.ext4"]) else {
+        return;
+    };
+    let mut machine = boot_with_ram(
+        BROWSER_RAM,
+        &kernel,
+        None,
+        rootfs,
+        "console=ttyS0 root=/dev/vda rw init=/sbin/rvpod-init",
+    );
+    let mut agent = Agent::connect(&mut machine);
+    println!("agent ready after {} instructions", machine.hart.instret);
+
+    // A busybox bundle, made in the guest from its own busybox.
+    let made = agent
+        .call(
+            &mut machine,
+            &run_command(1, &["rvpod-bundle", "/root/bundle"]),
+        )
+        .0;
+    let Response::Exited { status, stderr, .. } = &made else {
+        panic!("{made:?}");
+    };
+    assert_eq!(
+        *status,
+        0,
+        "rvpod-bundle: {}",
+        String::from_utf8_lossy(stderr)
+    );
+
+    let start = |agent: &mut Agent, machine: &mut Machine, name: &str| {
+        let id = agent.id();
+        agent.start(
+            machine,
+            &Request::Container {
+                id,
+                name: name.to_owned(),
+                bundle: "/root/bundle".to_owned(),
+                rows: 24,
+                cols: 80,
+            },
+        )
+    };
+    let started = machine.hart.instret;
+    let session = start(&mut agent, &mut machine, "box");
+    agent.wait_for(&mut machine, session, "container# ");
+    println!(
+        "container's prompt after {} instructions",
+        machine.hart.instret - started
+    );
+
+    // It is PID 1 of its own PID namespace, with its own hostname.
+    agent.type_(&mut machine, session, "echo pid=$$ host=$(hostname)\n");
+    agent.wait_for(&mut machine, session, "pid=1 host=rvpod-box\n");
+    // In a cgroup v2 hierarchy of its own (a cgroup namespace's root), where
+    // the limits in the bundle's config are the cgroup's.
+    agent.type_(&mut machine, session, "cat /proc/self/cgroup\n");
+    agent.wait_for(&mut machine, session, "0::/\n");
+    agent.type_(
+        &mut machine,
+        session,
+        "cd /sys/fs/cgroup && cat memory.max pids.max cpu.max; cd /root\n",
+    );
+    agent.wait_for(&mut machine, session, "67108864\n64\n50000 100000\n");
+    // Its processes are its own: the shell is the only one in /proc.
+    agent.type_(&mut machine, session, "echo /proc/[0-9]*\n");
+    agent.wait_for(&mut machine, session, "/proc/1\n");
+
+    // Resizing the session reaches the container's terminal through crun,
+    // which learns the size from SIGWINCH only: until the host's first
+    // resize, the container's terminal has no size.
+    for (rows, cols) in [(30, 90), (40, 100)] {
+        let id = agent.id();
+        let resized = agent
+            .call(
+                &mut machine,
+                &Request::Resize {
+                    id,
+                    session,
+                    rows,
+                    cols,
+                },
+            )
+            .0;
+        assert_eq!(resized, Response::Done { id });
+        agent.type_(&mut machine, session, "stty size\n");
+        agent.wait_for(&mut machine, session, &format!("{rows} {cols}\n"));
+    }
+
+    // Memory with the container running, for the record.
+    let Response::Exited { stdout, .. } = agent
+        .call(
+            &mut machine,
+            &run_command(2, &["grep", "-E", "MemTotal|MemAvailable", "/proc/meminfo"]),
+        )
+        .0
+    else {
+        panic!("grep did not run");
+    };
+    println!(
+        "with the container running:\n{}",
+        String::from_utf8_lossy(&stdout)
+    );
+
+    // The container's status is the session's, and it is deleted when it ends.
+    agent.type_(&mut machine, session, "exit 7\n");
+    assert_eq!(agent.wait_exit(&mut machine, session), 7);
+    let id = agent.id();
+    let state = agent
+        .call(
+            &mut machine,
+            &Request::ContainerState {
+                id,
+                name: "box".to_owned(),
+            },
+        )
+        .0;
+    let Response::Exited { status, .. } = state else {
+        panic!("{state:?}");
+    };
+    assert_ne!(status, 0, "the finished container is gone");
+
+    // Teardown from the host: kill, and what is left of it is deleted.
+    let session = start(&mut agent, &mut machine, "box2");
+    agent.wait_for(&mut machine, session, "container# ");
+    let id = agent.id();
+    let state = agent
+        .call(
+            &mut machine,
+            &Request::ContainerState {
+                id,
+                name: "box2".to_owned(),
+            },
+        )
+        .0;
+    let Response::Exited { status, stdout, .. } = state else {
+        panic!("{state:?}");
+    };
+    assert_eq!(status, 0);
+    assert!(
+        String::from_utf8_lossy(&stdout).contains("\"running\""),
+        "{}",
+        String::from_utf8_lossy(&stdout)
+    );
+    let id = agent.id();
+    let killed = agent
+        .call(
+            &mut machine,
+            &Request::ContainerKill {
+                id,
+                name: "box2".to_owned(),
+                signal: 9,
+            },
+        )
+        .0;
+    assert!(
+        matches!(killed, Response::Exited { status: 0, .. }),
+        "{killed:?}"
+    );
+    assert_eq!(agent.wait_exit(&mut machine, session), 128 + 9);
+    let id = agent.id();
+    let deleted = agent
+        .call(
+            &mut machine,
+            &Request::ContainerDelete {
+                id,
+                name: "box2".to_owned(),
+                force: true,
+            },
+        )
+        .0;
+    // Already gone (crun run deletes what it ran): an error from crun, not
+    // from the agent.
+    assert!(matches!(deleted, Response::Exited { .. }), "{deleted:?}");
+
+    shut_down(&mut agent, &mut machine, 99);
 }
 
 /// The host side of a chunked root disk: the chunks (a stand-in for the

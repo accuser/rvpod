@@ -1,0 +1,59 @@
+#!/bin/sh
+# rvpod-bundle DIR [HOSTNAME]: makes an OCI bundle in DIR that runs busybox's
+# shell, for trying crun and the agent's container requests without an
+# image (the image pipeline comes later).
+#
+# The root filesystem is the guest's own busybox and its C library, copied
+# in; the config is what `crun spec` writes, set to run /bin/sh on a
+# terminal (the agent runs containers as interactive sessions) with the
+# given hostname (default rvpod-box), and limits in the three cgroup
+# controllers the guest's kernel has: 64 MiB of memory, 64 processes and half
+# a CPU. Run it with
+#
+#     crun run --bundle DIR NAME
+#
+# or, from the host, with the agent's Container request.
+
+set -eu
+
+dir=${1:?usage: rvpod-bundle DIR [HOSTNAME]}
+hostname=${2:-rvpod-box}
+root=$dir/rootfs
+
+mkdir -p "$root/bin" "$root/dev" "$root/etc" "$root/lib" "$root/proc" \
+    "$root/root" "$root/run" "$root/sys" "$root/tmp"
+chmod 1777 "$root/tmp"
+cp /bin/busybox "$root/bin/busybox"
+# musl's loader and library: the loader is a link to the library.
+cp -a /lib/ld-musl-riscv64.so.1 /lib/libc.musl-riscv64.so.1 "$root/lib/"
+/bin/busybox --install -s "$root/bin"
+echo 'root:x:0:0:root:/root:/bin/sh' > "$root/etc/passwd"
+echo 'root:x:0:' > "$root/etc/group"
+
+crun spec --bundle "$dir"
+python3 - "$dir/config.json" "$hostname" << 'EOF'
+import json
+import sys
+
+path, hostname = sys.argv[1:]
+with open(path) as f:
+    config = json.load(f)
+config["hostname"] = hostname
+config["root"]["readonly"] = False
+process = config["process"]
+process["terminal"] = True
+process["args"] = ["/bin/sh"]
+process["cwd"] = "/root"
+resources = config["linux"]["resources"]
+resources["memory"] = {"limit": 64 * 1024 * 1024}
+resources["pids"] = {"limit": 64}
+resources["cpu"] = {"quota": 50000, "period": 100000}
+process["env"] = [
+    "PATH=/bin:/sbin",
+    "HOME=/root",
+    "TERM=xterm",
+    "PS1=container# ",
+]
+with open(path, "w") as f:
+    json.dump(config, f, indent=2)
+EOF
