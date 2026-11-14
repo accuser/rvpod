@@ -207,6 +207,7 @@ impl Jobs {
 }
 
 /// A program running on a pseudo-terminal.
+#[allow(clippy::struct_excessive_bools)] // independent flags of one state machine
 struct Session {
     child: Child,
     /// The terminal's controlling side; `None` after a hang-up.
@@ -226,6 +227,10 @@ struct Session {
     ended: bool,
     /// The last read found nothing.
     drained: bool,
+    /// A container's `crun` has yet to be told the terminal's size: it
+    /// copies the size to the container's terminal only on `SIGWINCH`, and
+    /// the size set before it started raises none.
+    winch_pending: bool,
     /// The program's status, and when it was found out.
     exit: Option<(i32, Instant)>,
 }
@@ -507,7 +512,8 @@ impl Agent {
         let Some((program, arguments)) = argv.split_first() else {
             return self.error(id, "empty command");
         };
-        match start(program, arguments, env, rows, cols, container.is_some()) {
+        let container_session = container.is_some();
+        match start(program, arguments, env, rows, cols, container_session) {
             Ok((child, master)) => {
                 let session = self.next_session;
                 self.next_session += 1;
@@ -524,6 +530,7 @@ impl Agent {
                         eof_pending: false,
                         ended: false,
                         drained: false,
+                        winch_pending: container_session,
                         exit: None,
                     },
                 );
@@ -605,6 +612,16 @@ impl Agent {
                 Ok(Some(n)) if n > 0 => {
                     s.drained = false;
                     s.credit -= n as u32;
+                    if s.winch_pending {
+                        // The container's first output has come through
+                        // crun's terminal proxy, so crun is running it and
+                        // handles `SIGWINCH`: nudge it to copy the size.
+                        // Nothing earlier is reliable, and no delay is
+                        // needed.
+                        s.winch_pending = false;
+                        // SAFETY: `kill` takes a pid and a signal number.
+                        unsafe { libc::kill(s.child.id() as libc::pid_t, libc::SIGWINCH) };
+                    }
                     self.link.send(&Response::Output {
                         session,
                         data: buf[..n].to_vec(),

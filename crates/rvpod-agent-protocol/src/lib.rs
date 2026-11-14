@@ -76,8 +76,9 @@
 //!
 //! [`Request::Container`] runs `crun run --bundle BUNDLE NAME` as a
 //! session, for a bundle whose `config.json` sets `"terminal": true`. The
-//! container's exit status is the session's. The other three container
-//! requests run `crun state`, `crun kill` and `crun delete` and answer with
+//! container's exit status is the session's, and its terminal starts at the
+//! size the request gave (the agent has crun copy it). The other three
+//! container requests run `crun state`, `crun kill` and `crun delete` and answer with
 //! the command's [`Response::Exited`]. The agent also deletes a container
 //! whose `crun run` was ended by a signal, which would otherwise leave it
 //! behind.

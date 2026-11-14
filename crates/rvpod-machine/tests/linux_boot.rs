@@ -747,9 +747,11 @@ fn runs_a_container_with_crun_as_an_interactive_session() {
     agent.type_(&mut machine, session, "echo /proc/[0-9]*\n");
     agent.wait_for(&mut machine, session, "/proc/1\n");
 
-    // Resizing the session reaches the container's terminal through crun,
-    // which learns the size from SIGWINCH only: until the host's first
-    // resize, the container's terminal has no size.
+    // The terminal has the size the request gave, with no `Resize`: the
+    // agent has crun copy it once the container is running.
+    agent.type_(&mut machine, session, "stty size\n");
+    agent.wait_for(&mut machine, session, "24 80\n");
+    // Resizing the session reaches the container's terminal through crun.
     for (rows, cols) in [(30, 90), (40, 100)] {
         let id = agent.id();
         let resized = agent

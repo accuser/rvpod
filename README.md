@@ -254,6 +254,13 @@ code, or 128 plus the signal number. A container's status is its `crun run`'s,
 which is the container's own, and the container is deleted when it ends (the
 agent also deletes one whose `crun run` a signal killed).
 
+A container's terminal starts at the size the request gave. crun copies the
+outer terminal's size to the container's only on `SIGWINCH`, and the size set
+before it started raises none, so the agent sends `crun` one when the
+container's first output arrives. That output has passed through crun's
+terminal relay, so crun is running the container and handling the signal; no
+fixed delay is involved.
+
 Nothing in the agent grows without bound:
 
 - Each direction has a 64 KiB window per session. The agent stops reading a
@@ -290,9 +297,6 @@ plain terminal, with two sessions at once and Python's REPL.
 
 Known limits:
 
-- crun learns a terminal's size only from `SIGWINCH`, so a container's
-  terminal has no size until the host's first `Resize` (a host should send
-  one straight after `Started`).
 - A container has a loopback interface and nothing else (phase 8).
 - User namespaces are in the kernel, but the guest runs containers as its
   root user, so they are not rootless.
