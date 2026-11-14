@@ -856,6 +856,27 @@ fn runs_a_container_with_crun_as_an_interactive_session() {
     // from the agent.
     assert!(matches!(deleted, Response::Exited { .. }), "{deleted:?}");
 
+    // A signal that ends `crun` itself leaves its container behind. The
+    // agent deletes it before it ends the session, so a container of the same
+    // name can be started straight after.
+    let session = start(&mut agent, &mut machine, "box3");
+    agent.wait_for(&mut machine, session, "container# ");
+    let id = agent.id();
+    let signalled = agent
+        .call(
+            &mut machine,
+            &Request::Signal {
+                id,
+                session,
+                signal: 9,
+            },
+        )
+        .0;
+    assert_eq!(signalled, Response::Done { id });
+    assert_eq!(agent.wait_exit(&mut machine, session), 128 + 9);
+    let session = start(&mut agent, &mut machine, "box3");
+    agent.wait_for(&mut machine, session, "container# ");
+
     shut_down(&mut agent, &mut machine, 99);
 }
 

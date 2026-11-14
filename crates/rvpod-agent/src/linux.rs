@@ -24,7 +24,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -48,6 +48,14 @@ const EXIT_GRACE: Duration = Duration::from_millis(100);
 
 /// The longest a `crun` helper (`state`, `kill`, `delete`) may take.
 const CRUN_TIMEOUT_MS: u32 = 30_000;
+
+/// The longest a container's cleanup after a signal may take. A same-named
+/// container can be started once `SessionExited` is sent, which waits for it.
+const CLEANUP_TIMEOUT_MS: u32 = 10_000;
+
+/// The longest each container's deletion may take when the host has gone.
+/// They run in parallel, so this bounds the whole.
+const END_TIMEOUT_MS: u32 = 5_000;
 
 /// The most `Run`s and `crun` helpers in flight at once. Each holds up to
 /// two [`rvpod_agent_protocol::OUTPUT_LIMIT`] buffers.
@@ -145,11 +153,29 @@ impl Link {
     }
 }
 
+/// What a worker thread hands back to the loop.
+enum Done {
+    /// The response to a request.
+    Reply(Response),
+    /// The cleanup of a signalled container session has finished.
+    Cleaned(u32),
+}
+
+/// Gives a job's slot back when dropped, so that a worker which panics does
+/// not keep it for ever.
+struct Slot(Arc<AtomicUsize>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Worker threads for the requests that wait on a program (`Run` and the
 /// `crun` helpers), which hand their result back to the loop.
 struct Jobs {
-    results: Receiver<Response>,
-    sender: Sender<Response>,
+    results: Receiver<Done>,
+    sender: Sender<Done>,
     /// The write end of the pipe the loop polls, so a result wakes it.
     wake_write: Arc<OwnedFd>,
     wake_read: OwnedFd,
@@ -176,30 +202,51 @@ impl Jobs {
         })
     }
 
-    /// Runs `work` on a thread; its response, if it has one, goes to the
-    /// host. Returns false, without running it, if too many are in flight.
-    fn spawn(&self, work: impl FnOnce() -> Option<Response> + Send + 'static) -> bool {
+    fn deliver(sender: &Sender<Done>, wake: &OwnedFd, done: Done) {
+        let _ = sender.send(done);
+        // A full pipe already says "wake up".
+        let _ = write_some(wake.as_raw_fd(), &[1]);
+    }
+
+    /// Runs `work`, the answer to request `id`, on a thread. Returns false,
+    /// without running it, if too many are in flight. A worker that panics
+    /// still gives its slot back, and the host gets an `Error` for its
+    /// request.
+    fn spawn(&self, id: u32, work: impl FnOnce() -> Response + Send + 'static) -> bool {
         if self.running.fetch_add(1, Ordering::SeqCst) >= MAX_JOBS {
             self.running.fetch_sub(1, Ordering::SeqCst);
             return false;
         }
+        let slot = Slot(Arc::clone(&self.running));
         let sender = self.sender.clone();
         let wake = Arc::clone(&self.wake_write);
-        let running = Arc::clone(&self.running);
         thread::spawn(move || {
-            let response = work();
-            running.fetch_sub(1, Ordering::SeqCst);
-            if let Some(response) = response {
-                let _ = sender.send(response);
-                // A full pipe already says "wake up".
-                let _ = write_some(wake.as_raw_fd(), &[1]);
-            }
+            let _slot = slot;
+            let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                .unwrap_or_else(|_| Response::Error {
+                    id,
+                    message: "the agent's worker failed".to_owned(),
+                });
+            Self::deliver(&sender, &wake, Done::Reply(response));
         });
         true
     }
 
+    /// Runs the deletion of a signalled container session's container on a
+    /// thread of its own, outside the limit on jobs: it must not wait behind
+    /// the host's commands, or be refused for want of a slot.
+    fn spawn_cleanup(&self, session: u32, crun: String, name: String) {
+        let sender = self.sender.clone();
+        let wake = Arc::clone(&self.wake_write);
+        thread::spawn(move || {
+            let argv = [crun, "delete".into(), "--force".into(), name];
+            let _ = run(0, &argv, CLEANUP_TIMEOUT_MS);
+            Self::deliver(&sender, &wake, Done::Cleaned(session));
+        });
+    }
+
     /// Everything the workers have finished.
-    fn take(&self) -> Vec<Response> {
+    fn take(&self) -> Vec<Done> {
         let mut scratch = [0u8; 64];
         while matches!(read_some(self.wake_read.as_raw_fd(), &mut scratch), Ok(Some(n)) if n > 0) {}
         self.results.try_iter().collect()
@@ -225,7 +272,8 @@ struct Session {
     eof_pending: bool,
     /// The terminal has said it has no more output, or was hung up.
     ended: bool,
-    /// The last read found nothing.
+    /// The last read found nothing, and no read has been skipped, or found
+    /// data, since: only then is it known that nothing is left unread.
     drained: bool,
     /// A container's `crun` has yet to be told the terminal's size: it
     /// copies the size to the container's terminal only on `SIGWINCH`, and
@@ -233,6 +281,9 @@ struct Session {
     winch_pending: bool,
     /// The program's status, and when it was found out.
     exit: Option<(i32, Instant)>,
+    /// Its container is being deleted after a signal ended `crun`; the
+    /// session ends when that is done.
+    cleaning: bool,
 }
 
 impl Session {
@@ -347,6 +398,10 @@ struct Agent {
     /// each session gets the first turn in rotation.
     turn: usize,
     power_off: bool,
+    /// The OCI runtime to run (`crun`; a test can name another).
+    crun: String,
+    /// How many times the loop has woken, for the tests.
+    wakeups: Arc<AtomicU64>,
 }
 
 impl Agent {
@@ -368,7 +423,7 @@ impl Agent {
                 id,
                 argv,
                 timeout_ms,
-            } => self.job(id, move || Some(run(id, &argv, timeout_ms))),
+            } => self.job(id, move || run(id, &argv, timeout_ms)),
             Request::Reseed { id, entropy } => {
                 let response = reseed(id, &entropy, URANDOM);
                 self.link.send(&response);
@@ -394,7 +449,8 @@ impl Agent {
                 if !valid_container_name(&name) {
                     return self.error(id, format!("bad container name {name:?}"));
                 }
-                let argv = ["crun", "run", "--bundle", &bundle, &name].map(str::to_owned);
+                let argv =
+                    [self.crun.as_str(), "run", "--bundle", &bundle, &name].map(str::to_owned);
                 self.spawn(id, &argv, &[], rows, cols, Some(name));
             }
             Request::Input { id, session, data } => self.input(id, session, &data),
@@ -471,8 +527,8 @@ impl Agent {
     }
 
     /// Hands `work` to a worker thread, or says there are too many.
-    fn job(&mut self, id: u32, work: impl FnOnce() -> Option<Response> + Send + 'static) {
-        if !self.jobs.spawn(work) {
+    fn job(&mut self, id: u32, work: impl FnOnce() -> Response + Send + 'static) {
+        if !self.jobs.spawn(id, work) {
             self.error(id, "too many commands running");
         }
     }
@@ -482,9 +538,9 @@ impl Agent {
         if !valid_container_name(name) {
             return self.error(id, format!("bad container name {name:?}"));
         }
-        let mut argv = vec!["crun".to_owned()];
+        let mut argv = vec![self.crun.clone()];
         argv.extend(build(name.to_owned()));
-        self.job(id, move || Some(run(id, &argv, CRUN_TIMEOUT_MS)));
+        self.job(id, move || run(id, &argv, CRUN_TIMEOUT_MS));
     }
 
     /// The terminal of a session that has one.
@@ -532,6 +588,7 @@ impl Agent {
                         drained: false,
                         winch_pending: container_session,
                         exit: None,
+                        cleaning: false,
                     },
                 );
                 self.link.send(&Response::Started { id, session });
@@ -604,6 +661,9 @@ impl Agent {
                 continue;
             };
             if !s.wants_output(pending) {
+                // Not read now, so it may have written since the last read
+                // that found nothing.
+                s.drained = false;
                 continue;
             }
             let Some(fd) = s.master_fd() else { continue };
@@ -635,7 +695,7 @@ impl Agent {
     }
 
     /// Notes which programs have exited, and ends the sessions whose output
-    /// is all sent.
+    /// is all sent (and whose container, if a signal ended `crun`, is gone).
     fn reap(&mut self) {
         let mut finished = Vec::new();
         for (&session, s) in &mut self.sessions {
@@ -643,18 +703,22 @@ impl Agent {
                 && let Ok(Some(status)) = s.child.try_wait()
             {
                 s.exit = Some((status_code(status), Instant::now()));
+                // Output seen as drained before the exit says nothing about
+                // what the program wrote last: read again first.
+                s.drained = false;
                 // `crun run` normally deletes its container as it exits;
-                // one that a signal ended has not had the chance.
+                // one that a signal ended has not had the chance. The
+                // session ends once the container is gone, so that the host
+                // can start another of the same name straight after.
                 if let (Some(name), true) = (&s.container, status.code().is_none()) {
-                    let argv = ["crun", "delete", "--force", name].map(str::to_owned);
-                    let _ = self.jobs.spawn(move || {
-                        let _ = run(0, &argv, CRUN_TIMEOUT_MS);
-                        None
-                    });
+                    s.cleaning = true;
+                    self.jobs
+                        .spawn_cleanup(session, self.crun.clone(), name.clone());
                 }
             }
             if let Some((status, _)) = s.exit
                 && s.output_done()
+                && !s.cleaning
             {
                 finished.push((session, status));
             }
@@ -668,6 +732,7 @@ impl Agent {
     /// The poll timeout: how long until something needs looking at that no
     /// descriptor will announce.
     fn timeout_ms(&self) -> i32 {
+        let pending = self.link.pending();
         let mut timeout = -1i32;
         let mut lower = |ms: i32| {
             if timeout < 0 || ms < timeout {
@@ -679,12 +744,53 @@ impl Agent {
                 None if s.pidfd.is_none() => lower(NO_PIDFD_TICK_MS),
                 Some((_, at)) if !s.output_done() => {
                     let left = EXIT_GRACE.saturating_sub(at.elapsed());
-                    lower(i32::try_from(left.as_millis()).unwrap_or(1).max(1));
+                    if !left.is_zero() {
+                        lower(i32::try_from(left.as_millis()).unwrap_or(1).max(1));
+                    } else if s.wants_output(pending) && !s.drained {
+                        // One more read will say whether anything is left.
+                        lower(0);
+                    }
+                    // Otherwise the session waits for the host's
+                    // `OutputTaken`, a writable link or its cleanup, each of
+                    // which wakes the loop: no timer, or it would spin.
                 }
                 _ => {}
             }
         }
         timeout
+    }
+
+    /// Takes in what the worker threads have finished.
+    fn collect_jobs(&mut self) {
+        for done in self.jobs.take() {
+            match done {
+                Done::Reply(response) => self.link.send(&response),
+                Done::Cleaned(session) => {
+                    if let Some(s) = self.sessions.get_mut(&session) {
+                        s.cleaning = false;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Flushes the queue to the host. Returns true if the host has gone (it
+    /// closed its end with output still queued, as good as the end of the
+    /// stream), after ending its sessions.
+    fn flush_link(&mut self) -> io::Result<bool> {
+        match self.link.flush() {
+            Ok(()) => Ok(false),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                self.end_sessions();
+                Ok(true)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Runs the loop until the host goes away or asks for a shutdown.
@@ -693,7 +799,9 @@ impl Agent {
         let mut buf = [0u8; 4096];
         self.link.send(&Response::Ready { version: VERSION });
         loop {
-            self.link.flush()?;
+            if self.flush_link()? {
+                return Ok(false);
+            }
             if self.power_off {
                 self.drain_link();
                 return Ok(true);
@@ -757,9 +865,8 @@ impl Agent {
                 return Err(e);
             }
 
-            for response in self.jobs.take() {
-                self.link.send(&response);
-            }
+            self.wakeups.fetch_add(1, Ordering::Relaxed);
+            self.collect_jobs();
             // Requests, a few reads' worth at a time so that a flood of them
             // does not starve the sessions.
             for _ in 0..4 {
@@ -806,19 +913,24 @@ impl Agent {
     }
 
     /// The host has gone: end its sessions rather than leave them running
-    /// with nobody to read them.
+    /// with nobody to read them. Their containers are deleted in parallel,
+    /// each within [`END_TIMEOUT_MS`], so this is bounded by that.
     fn end_sessions(&mut self) {
-        for s in self.sessions.values_mut() {
+        for s in self.sessions.values() {
             // SAFETY: `kill` with a negative pid signals the process group,
             // which a session's program leads.
             unsafe { libc::kill(-(s.child.id() as libc::pid_t), libc::SIGKILL) };
-            if let Some(name) = &s.container {
-                let _ = run(
-                    0,
-                    &["crun", "delete", "--force", name].map(str::to_owned),
-                    CRUN_TIMEOUT_MS,
-                );
+        }
+        let crun = &self.crun;
+        thread::scope(|scope| {
+            for name in self.sessions.values().filter_map(|s| s.container.as_ref()) {
+                scope.spawn(move || {
+                    let argv = [crun.as_str(), "delete", "--force", name].map(str::to_owned);
+                    let _ = run(0, &argv, END_TIMEOUT_MS);
+                });
             }
+        });
+        for s in self.sessions.values_mut() {
             let _ = s.child.wait();
         }
         self.sessions.clear();
@@ -884,6 +996,15 @@ fn start(
 /// # Errors
 /// If the channel fails.
 pub fn serve(channel: OwnedFd) -> io::Result<bool> {
+    serve_with(channel, "crun", Arc::default())
+}
+
+/// [`serve`] with the OCI runtime's name, and a counter of the loop's
+/// wake-ups, which tests use.
+///
+/// # Errors
+/// If the channel fails.
+pub fn serve_with(channel: OwnedFd, crun: &str, wakeups: Arc<AtomicU64>) -> io::Result<bool> {
     set_nonblocking(channel.as_raw_fd())?;
     let mut agent = Agent {
         link: Link {
@@ -896,6 +1017,8 @@ pub fn serve(channel: OwnedFd) -> io::Result<bool> {
         next_session: 1,
         turn: 0,
         power_off: false,
+        crun: crun.to_owned(),
+        wakeups,
     };
     agent.serve()
 }
@@ -930,11 +1053,18 @@ mod tests {
 
     impl Host {
         fn new() -> Self {
+            Self::with("crun", Arc::default())
+        }
+
+        /// A host whose agent runs `crun` as its OCI runtime and counts its
+        /// wake-ups in `wakeups`.
+        fn with(crun: &str, wakeups: Arc<AtomicU64>) -> Self {
             let (stream, agent) = UnixStream::pair().unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_millis(50)))
                 .unwrap();
-            let server = thread::spawn(move || serve(agent.into()));
+            let crun = crun.to_owned();
+            let server = thread::spawn(move || serve_with(agent.into(), &crun, wakeups));
             let mut host = Self {
                 stream,
                 frames: Deframer::default(),
@@ -971,7 +1101,9 @@ mod tests {
                 Err(e)
                     if matches!(
                         e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
                     ) => {}
                 Err(e) => panic!("{e}"),
             }
@@ -1409,5 +1541,185 @@ mod tests {
         let session = host.spawn(&["sleep", "60"]);
         assert_eq!(session, 1);
         // Drop's join checks that the agent returned.
+    }
+
+    /// Sends a `Spawn` without waiting for, or reading, anything.
+    fn spawn_unread(host: &mut Host, argv: &[&str]) {
+        let id = host.id();
+        host.send(&Request::Spawn {
+            id,
+            argv: argv.iter().map(|s| (*s).to_owned()).collect(),
+            env: vec![],
+            rows: 24,
+            cols: 80,
+        });
+    }
+
+    #[test]
+    fn output_written_before_an_exit_is_not_lost_while_the_link_is_backed_up() {
+        let mut host = Host::new();
+        // The session whose output must survive: it is read once, finding
+        // nothing, then writes and exits while nobody is reading the link.
+        spawn_unread(&mut host, &["sh", "-c", "sleep 1; printf late-bytes"]);
+        thread::sleep(Duration::from_millis(300));
+        // Enough unread output from other sessions to back the link up past
+        // OUT_HIGH and the channel's own buffer.
+        for _ in 0..12 {
+            spawn_unread(&mut host, &["head", "-c", "65536", "/dev/zero"]);
+        }
+        // Longer than the exit grace, with the host reading nothing.
+        thread::sleep(Duration::from_millis(2500));
+        assert_eq!(host.wait_exit(1), 0);
+        assert_eq!(
+            host.text(1),
+            "late-bytes",
+            "the output came before the exit"
+        );
+    }
+
+    #[test]
+    fn a_session_waiting_for_the_host_does_not_wake_the_loop_in_a_spin() {
+        let wakeups = Arc::new(AtomicU64::new(0));
+        let mut host = Host::with("crun", Arc::clone(&wakeups));
+        host.ack = false;
+        // Writes a little more than its window, then exits: one window is sent, and
+        // the session waits for an `OutputTaken` that does not come.
+        let session = host.spawn(&["sh", "-c", "head -c 70000 /dev/zero"]);
+        host.settle();
+        thread::sleep(Duration::from_millis(500)); // past the grace
+        host.settle();
+        assert!(!host.exited.contains_key(&session));
+        let before = wakeups.load(Ordering::Relaxed);
+        thread::sleep(Duration::from_secs(1));
+        let woke = wakeups.load(Ordering::Relaxed) - before;
+        assert!(woke <= 3, "the loop woke {woke} times in a second");
+        host.ack = true;
+        host.send(&Request::OutputTaken {
+            session,
+            bytes: SESSION_WINDOW,
+        });
+        assert_eq!(host.wait_exit(session), 0);
+    }
+
+    /// A stand-in for `crun`: `run` sleeps, and `delete` takes `delay`
+    /// seconds, then leaves a file saying it finished. Returns its directory
+    /// and path.
+    fn fake_crun(delay: &str) -> (std::path::PathBuf, String) {
+        use std::os::unix::fs::PermissionsExt;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rvpod-fake-crun-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("crun");
+        let script = format!(
+            "#!/bin/sh\ncase \"$1\" in\nrun) exec sleep 60 ;;\n\
+             delete) sleep {delay}; echo done > {}/deleted ;;\nesac\n",
+            dir.display()
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = path.to_str().unwrap().to_owned();
+        (dir, path)
+    }
+
+    fn start_container(host: &mut Host, name: &str) -> u32 {
+        let response = host.call(|id| Request::Container {
+            id,
+            name: name.to_owned(),
+            bundle: "/nowhere".to_owned(),
+            rows: 24,
+            cols: 80,
+        });
+        let Response::Started { session, .. } = response else {
+            panic!("{response:?}");
+        };
+        session
+    }
+
+    #[test]
+    fn a_container_a_signal_ended_is_deleted_before_its_session_ends() {
+        let (dir, crun) = fake_crun("0.5");
+        let mut host = Host::with(&crun, Arc::default());
+        let session = start_container(&mut host, "box");
+        host.send(&Request::Signal {
+            id: 90,
+            session,
+            signal: 9,
+        });
+        assert_eq!(host.wait_exit(session), 128 + 9);
+        // The delete had finished by the time the host could hear of it, so
+        // a container of the same name can be started at once.
+        assert!(dir.join("deleted").exists());
+        start_container(&mut host, "box");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn that_cleanup_does_not_need_a_free_job_slot() {
+        let (dir, crun) = fake_crun("0.2");
+        let mut host = Host::with(&crun, Arc::default());
+        let session = start_container(&mut host, "box");
+        // Every slot taken by commands that run for a while.
+        for _ in 0..MAX_JOBS {
+            let id = host.id();
+            host.send(&Request::Run {
+                id,
+                argv: vec!["sleep".to_owned(), "3".to_owned()],
+                timeout_ms: 0,
+            });
+        }
+        host.send(&Request::Signal {
+            id: 90,
+            session,
+            signal: 9,
+        });
+        assert_eq!(host.wait_exit(session), 128 + 9);
+        assert!(dir.join("deleted").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_worker_that_panics_gives_its_slot_back() {
+        let jobs = Jobs::new().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        for id in 0..(MAX_JOBS as u32 * 3) {
+            // Slots come back as the threads end.
+            while !jobs.spawn(id, || panic!("a worker that fails")) {
+                assert!(Instant::now() < deadline, "no slot came back");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let mut errors = 0;
+        while errors < MAX_JOBS * 3 {
+            assert!(Instant::now() < deadline, "only {errors} answers");
+            for done in jobs.take() {
+                assert!(matches!(done, Done::Reply(Response::Error { .. })));
+                errors += 1;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        // And an ordinary job still runs.
+        while !jobs.spawn(99, || Response::Done { id: 99 }) {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn ending_the_sessions_deletes_the_containers_in_parallel() {
+        let (dir, crun) = fake_crun("2");
+        let mut host = Host::with(&crun, Arc::default());
+        for name in ["a", "b", "c", "d", "e", "f"] {
+            start_container(&mut host, name);
+        }
+        let started = Instant::now();
+        drop(host); // closes the channel; the drop joins the agent
+        let took = started.elapsed();
+        // Six deletes of 2 s each, one after another, would take 12 s.
+        assert!(took < Duration::from_secs(8), "took {took:?}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

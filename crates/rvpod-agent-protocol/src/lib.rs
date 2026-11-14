@@ -81,7 +81,8 @@
 //! container requests run `crun state`, `crun kill` and `crun delete` and answer with
 //! the command's [`Response::Exited`]. The agent also deletes a container
 //! whose `crun run` was ended by a signal, which would otherwise leave it
-//! behind.
+//! behind, and sends the session's [`Response::SessionExited`] only once
+//! that is done, so a container of the same name can be started at once.
 
 #![no_std]
 
@@ -209,8 +210,11 @@ pub enum Request {
     },
     /// Ends a session's input as a terminal does: the agent types the
     /// terminal's end-of-file character (`^D`, or whatever its `VEOF` is)
-    /// after the input already sent. A program reading a line at a time
-    /// sees the end of its input; a shell exits.
+    /// after the input already sent. At the start of a line, a program
+    /// reading a line at a time sees the end of its input and a shell
+    /// exits. As on any terminal, if a partial line is pending (input sent
+    /// without its newline) the first end-of-file character only delivers
+    /// that line, and the host must send `CloseInput` again.
     CloseInput { id: u32, session: u32 },
     /// Sends signal number `signal` to a session's program (the process
     /// `Spawn` or `crun run` started).
@@ -218,7 +222,10 @@ pub enum Request {
     /// Hangs up a session: closes its terminal, so the kernel sends
     /// `SIGHUP` to its foreground process group. The session ends with
     /// [`Response::SessionExited`] once its program does; unread output is
-    /// dropped.
+    /// dropped. A program that ignores `SIGHUP` (or a container, which
+    /// `crun` does not hang up) keeps running, and the session with it: a
+    /// host closing a session should follow up with [`Request::Signal`]
+    /// (or [`Request::ContainerKill`]) if it has not ended after a while.
     Hangup { id: u32, session: u32 },
     /// Runs `crun state NAME`; the container's state is JSON on standard
     /// output of the [`Response::Exited`].

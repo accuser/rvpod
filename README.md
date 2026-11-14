@@ -242,9 +242,9 @@ behind it, so a host matches each response to its request by ID. It added:
 | `Input { session, data }` | none; `InputTaken` when written |
 | `OutputTaken { session, bytes }` | none |
 | `Resize { session, rows, cols }` | `Done`; the foreground process group gets `SIGWINCH` |
-| `CloseInput { session }` | `Done`; types the terminal's end-of-file character (`^D`) after the input already sent |
+| `CloseInput { session }` | `Done`; types the terminal's end-of-file character (`^D`) after the input already sent; with a partial line pending, the first one only delivers the line, so send it again |
 | `Signal { session, signal }` | `Done` |
-| `Hangup { session }` | `Done`; closes the terminal, so the kernel sends `SIGHUP` |
+| `Hangup { session }` | `Done`; closes the terminal, so the kernel sends `SIGHUP`. A program that ignores it keeps the session open, so follow up with `Signal` (or `ContainerKill`) if it has not ended |
 | `ContainerState`, `ContainerKill`, `ContainerDelete` | `Exited` with the output of `crun state`, `crun kill NAME SIGNAL` and `crun delete [--force] NAME` |
 
 A session's output comes as `Output { session, data }` frames (at most 8 KiB
@@ -252,7 +252,9 @@ each) and its end as `SessionExited { session, status }`, which is always its
 last message and comes after the last byte of output. Status is the exit
 code, or 128 plus the signal number. A container's status is its `crun run`'s,
 which is the container's own, and the container is deleted when it ends (the
-agent also deletes one whose `crun run` a signal killed).
+agent also deletes one whose `crun run` a signal killed, on a thread of its
+own outside the command limit, and sends `SessionExited` only once that is
+done, so the host can start a container of the same name at once).
 
 A container's terminal starts at the size the request gave. crun copies the
 outer terminal's size to the container's only on `SIGWINCH`, and the size set
@@ -272,7 +274,9 @@ Nothing in the agent grows without bound:
   rotation, and reads none while its own queue to the host holds 256 KiB, so
   one session cannot crowd out the others or the control channel.
 - At most 16 sessions and 8 commands (`Run` and the `crun` requests) at once.
-- Closing the channel kills the sessions and deletes their containers.
+- Closing the channel kills the sessions and deletes their containers, in parallel and each within 5 s.
+- A worker that panics gives its slot back, and its request gets an `Error`.
+- When the loop has nothing to do but wait for the host (a session with unacknowledged output, or a backed-up link), it sleeps with no timer.
 
 Try a container natively, from the guest's console:
 
