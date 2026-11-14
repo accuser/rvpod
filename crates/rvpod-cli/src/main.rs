@@ -9,10 +9,20 @@
 //!                        [--append CMDLINE] [--ram-mib N] [--no-sync] [--zstd-level N]
 //! rvpod snapshot-info <file>
 //! rvpod chunk-image <image> <out-dir> [--chunk-kib N]
+//! rvpod image build <ref> --out FILE [--size MIB] [--platform OS/ARCH] [--cache DIR]
+//! rvpod image resolve <ref> [--platform OS/ARCH] [--cache DIR]
+//! rvpod image digest <ref>
 //! ```
 //!
 //! `chunk-image` cuts a disk image into content-addressed chunks and a
 //! manifest, for the browser to fetch on demand (see `rvpod-storage`).
+//!
+//! `image build` turns an OCI image from a registry into an ext4 disk that
+//! holds a crun bundle (see `rvpod-oci`), which `chunk-image` can then cut for
+//! the browser; `image resolve` prints the manifest digest a reference
+//! resolves to, which pins the build; `image digest` asks the registry what a
+//! tag names now with a request Docker Hub does not count against its pull
+//! limits, to name a cache by. All are native only.
 //!
 //! `run` loads a bare-metal ELF program (such as a `riscv-tests` binary)
 //! and runs it until it reports through HTIF `tohost`. `--trace` prints each
@@ -50,6 +60,9 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(not(target_family = "wasm"))]
+mod image;
+
 use rvpod_cli::host::{FileDisk, OsEntropy};
 use rvpod_cli::snapshot::{self, Build, DiskSource, DiskSpec, HostDisk, RestoreFailure, serve_all};
 use rvpod_core::Stop;
@@ -67,7 +80,10 @@ const USAGE: &str = "usage:
               [--chunked DIR[,ro]]... [--append CMDLINE] [--ram-mib N] [--no-sync]
               [--wait-for TEXT] [--zstd-level N] [--max-steps N]
   rvpod snapshot-info <file>
-  rvpod chunk-image <image> <out-dir> [--chunk-kib N]";
+  rvpod chunk-image <image> <out-dir> [--chunk-kib N]
+  rvpod image build <ref> --out FILE [--size MIB] [--platform OS/ARCH] [--cache DIR]
+  rvpod image resolve <ref> [--platform OS/ARCH] [--cache DIR]
+  rvpod image digest <ref>";
 
 const DEFAULT_CMDLINE: &str = "console=ttyS0 earlycon=sbi";
 /// Steps between console flushes and input polls in `linux` mode.
@@ -556,12 +572,27 @@ fn run_snapshot_info(mut args: impl Iterator<Item = String>) -> Result<ExitCode,
     Ok(ExitCode::SUCCESS)
 }
 
+/// `rvpod image ...`: see `image.rs`.
+#[cfg(not(target_family = "wasm"))]
+fn run_image(args: impl Iterator<Item = String>) -> Result<ExitCode, String> {
+    image::run(args)
+}
+
+#[cfg(target_family = "wasm")]
+fn run_image(_: impl Iterator<Item = String>) -> Result<ExitCode, String> {
+    Err("image is not available in the WebAssembly build".into())
+}
+
 fn main() -> ExitCode {
     let mut argv = std::env::args().skip(1).peekable();
     let result = match argv.peek().map(String::as_str) {
         Some("chunk-image") => {
             argv.next();
             run_chunk_image(argv)
+        }
+        Some("image") => {
+            argv.next();
+            run_image(argv)
         }
         Some("snapshot-info") => {
             argv.next();
