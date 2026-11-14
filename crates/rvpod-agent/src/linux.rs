@@ -820,7 +820,9 @@ fn start(
     let (master, slave) = open_terminal(rows, cols)?;
     let mut command = Command::new(program);
     command.args(arguments);
-    if std::env::var_os("TERM").is_none() && !container {
+    if !container {
+        // The kernel gives init TERM=linux, which is not what a host's
+        // terminal emulator is; `env` can say otherwise.
         command.env("TERM", "xterm-256color");
     }
     for entry in env {

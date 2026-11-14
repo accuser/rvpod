@@ -65,7 +65,8 @@
 //!   acknowledges what it has taken with [`Request::OutputTaken`].
 //! - A host sends at most [`SESSION_WINDOW`] bytes of input that the agent
 //!   has not yet acknowledged with [`Response::InputTaken`]. The agent
-//!   answers more with an `Error` and drops the excess.
+//!   refuses a request that would exceed it with an `Error`, and ignores
+//!   that input.
 //!
 //! The agent also holds back the terminals' output while its own queue to
 //! the host is long, and takes a turn with each session in rotation, so one

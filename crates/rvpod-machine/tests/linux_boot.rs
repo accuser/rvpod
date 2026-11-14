@@ -627,6 +627,10 @@ fn runs_an_interactive_shell_on_a_terminal_over_the_agent() {
     assert!(out.ends_with("/dev/pts/"));
     agent.wait_for(&mut machine, shell, "\n");
 
+    // A terminal emulator's name, not the kernel's `linux` for init.
+    agent.type_(&mut machine, shell, "echo term-$TERM\n");
+    agent.wait_for(&mut machine, shell, "term-xterm-256color\n");
+
     agent.type_(&mut machine, shell, "stty size\n");
     agent.wait_for(&mut machine, shell, "24 80\n");
     let id = agent.id();

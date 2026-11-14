@@ -223,6 +223,7 @@ registered 256 legacy terminal pairs at boot (see below).
 | Kernel `Image` | 2.80 MiB (2,929,844 bytes) | 3.95 MiB (4,136,536 bytes), against the 8 MiB target |
 | Cold boot to the agent's `Ready`, 256 MiB | 68.5 million instructions, 2.5 to 2.8 s | 53.0 million instructions, 1.6 to 1.9 s |
 | Snapshot of the booted guest, zstd level 3 | 3.18 MB | 3.81 MB |
+| The same at level 19, as the browser downloads it | 2.84 MB | 3.43 MB |
 
 A container's shell, started over the agent in 256 MiB of RAM, leaves 232 MiB
 available of 247 MiB (`MemAvailable` 237,728 kB of 253,480 kB), and takes
