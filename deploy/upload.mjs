@@ -91,8 +91,9 @@ export function r2(apiBase, account, bucket, token) {
         if (cursor) query.set("cursor", cursor);
         const response = await request(`list ${prefix}`, () => fetch(`${listUrl}?${query}`, { headers }));
         if (!response.ok) {
-          await response.body?.cancel();
-          throw new Error(`list ${prefix}: HTTP ${response.status}`);
+          // Cloudflare's errors say what was refused and never echo the token.
+          const text = await response.text().catch(() => "");
+          throw new Error(`list ${prefix}: HTTP ${response.status} ${text.slice(0, 300)}`);
         }
         let body;
         try {
