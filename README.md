@@ -318,7 +318,7 @@ anything from the image:
 
 ```sh
 cargo run --release -p rvpod-cli -- image build python:3-alpine --out python.ext4
-# or: bash scripts/build-image.sh python:3-alpine   (target/images/python-3-alpine.ext4,
+# or: bash scripts/build-image.sh lock:python   (the digest guest/images.lock pins; target/images/python-3-alpine.ext4,
 #     with Python's bytecode compiled in: see "Precompiled bytecode")
 ```
 
@@ -548,7 +548,7 @@ The exit test of 7b is `runs_python_from_an_image_disk_with_crun`
 session (150 million instructions from the container's start), then runs the
 image's shell to check that the image's hostname, user, working directory and
 `PATH` are in effect and that writes land in the overlay and not on the disk. It
-needs the disk from `scripts/build-image.sh python:3-alpine`, and is gated by
+needs the disk from `scripts/build-image.sh lock:python`, and is gated by
 `RVPOD_REQUIRE_LINUX` like the others. CI builds the disk with a cache keyed on
 the digest the tag names, and the nightly build pulls it afresh.
 
@@ -1293,6 +1293,38 @@ for. When no snapshot matches the layout, the page boots cold.
 |---|---|
 | from the snapshot | about 0.8 s |
 | cold (boot, bundle the image, start Python) | about 110 to 120 s |
+
+**Which Python.** The images the browser runs are pinned in `guest/images.lock`
+(name, tag, the tag's index digest and the `linux/riscv64` manifest digest), as
+the Alpine packages are in `guest/alpine.lock`. CI, the deploy and the nightly
+run all build from the pinned manifest (`scripts/build-image.sh lock:python`, which
+is `python@sha256:...`), so a tag that moves between CI and the deploy cannot
+ship an image that nothing tested. `bash scripts/image-lock.sh --update python`
+pins what the tag names now (two commits of the lock are two images, and CI builds
+and tests the new one); `--check` says whether the tag has moved, which is what
+the nightly run asks, and answers with an `image-drift` issue, not a failure.
+The disk's cache key includes the lock.
+
+**Starting a container on a restored machine.** The first `runContainer` on a
+machine restored from the snapshot, with a command or environment of its own,
+replaces the REPL the snapshot holds: it kills that container, and makes the
+bundle again (`rvpod-image-bundle` deletes what is left of the old container
+with `crun delete -f`, and waits for the old mounts to be free instead of
+failing on the first busy `umount`). `tests/container.spec.ts` does this first,
+with no `exit()` typed, and then runs the image's own command on the same
+machine again. A `kill()` while the old container is still being cleared away
+ends the run (status 137) instead of starting the new one.
+
+**The agent's channel.** A request that finds the agent's channel full is not a
+failure of the container: the guest is only slow to read. The worker keeps the
+input, the acknowledgements, the terminal's size and the kill that did not fit
+and sends them after the next slice of the guest. The Rust side sends a request
+whole or not at all (`Vm::agent_send` checks the room first), so sending it
+again cannot corrupt the stream. What the agent says while no container has been
+asked for yet (a restored machine's REPL, before the page's `runContainer`) is
+kept for it, so its output is acknowledged and not lost. `runContainer` refuses
+what the guest could not take: a NUL in an argument, `entrypoint` with no
+`args`, a size outside 1 to 65535.
 
 The cold start is about 750 million guest instructions of Python's start-up on
 top of the Alpine boot, which is why the snapshot is the way in. `web/tests/
