@@ -25,8 +25,9 @@ use crate::manifest::ACCEPT_MANIFESTS;
 use crate::pull::{MANIFEST_LIMIT, RawManifest, Source};
 use crate::reference::{Digest, Reference};
 
-/// A registry reached over HTTPS (or plain HTTP, for `localhost`, which is
-/// how tests and local registries are reached).
+/// A registry reached over HTTPS (or plain HTTP, for a loopback address
+/// (see [`is_loopback`]), which is how tests and local registries are
+/// reached).
 #[derive(Debug)]
 pub struct Registry {
     agent: ureq::Agent,
@@ -43,12 +44,59 @@ struct Challenge {
     scope: Option<String>,
 }
 
+/// Whether `host` (a hostname or address with an optional `:port`, as in a
+/// URL's authority) is exactly `localhost`, `127.0.0.1` or `[::1]`. Not a
+/// prefix: `localhost.evil.example` is somebody else's.
+fn is_loopback(host: &str) -> bool {
+    // The name, and what follows it (nothing, or `:port`).
+    let (name, rest) = if let Some(inner) = host.strip_prefix('[') {
+        match inner.split_once(']') {
+            Some((addr, rest)) => (format!("[{addr}]"), rest),
+            None => return false,
+        }
+    } else {
+        let end = host.find(':').unwrap_or(host.len());
+        (host[..end].to_owned(), &host[end..])
+    };
+    let port_ok = rest.is_empty()
+        || rest
+            .strip_prefix(':')
+            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    port_ok && matches!(name.as_str(), "localhost" | "127.0.0.1" | "[::1]")
+}
+
+/// Refuses a token service that is not reached over HTTPS, unless it is a
+/// loopback address: the realm is the registry's word, and a plain-HTTP
+/// one would let anyone on the path read or swap the token.
+fn check_realm(realm: &str) -> Result<()> {
+    let refuse = |why: &str| {
+        Err(Error::Registry(format!(
+            "the registry's token service {realm} is refused: {why}"
+        )))
+    };
+    if realm.starts_with("https://") {
+        return Ok(());
+    }
+    match realm.strip_prefix("http://") {
+        Some(rest) => {
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            // Userinfo (`user@host`) would hide the real host from a prefix check.
+            if !authority.contains('@') && is_loopback(authority) {
+                Ok(())
+            } else {
+                refuse("it is not HTTPS (only a loopback address may use plain HTTP)")
+            }
+        }
+        None => refuse("it is not an http or https URL"),
+    }
+}
+
 impl Registry {
     /// A client for the registry `image` is in.
     #[must_use]
     pub fn new(image: &Reference) -> Self {
         let host = image.api_host();
-        let local = host.starts_with("localhost") || host.starts_with("127.0.0.1");
+        let local = is_loopback(host);
         let config = ureq::Agent::config_builder()
             // 401 is an answer to act on, not an error.
             .http_status_as_error(false)
@@ -165,6 +213,7 @@ impl Registry {
 
     /// Asks the challenge's token service for an anonymous pull token.
     fn fetch_token(&self, challenge: &Challenge, repository: &str) -> Result<String> {
+        check_realm(&challenge.realm)?;
         #[derive(Deserialize)]
         struct Token {
             token: Option<String>,
@@ -432,5 +481,67 @@ mod tests {
         assert_eq!(seen[2], "/v2/app/manifests/latest true");
         assert_eq!(seen[3], format!("/v2/app/blobs/{digest} true"));
         assert_eq!(seen[4], "HEAD /v2/app/manifests/latest true");
+    }
+
+    #[test]
+    fn only_loopback_hosts_get_plain_http() {
+        for yes in [
+            "localhost",
+            "localhost:5000",
+            "127.0.0.1",
+            "127.0.0.1:8080",
+            "[::1]",
+            "[::1]:5000",
+        ] {
+            assert!(is_loopback(yes), "{yes}");
+        }
+        for no in [
+            "localhost.evil.example",
+            "localhost.evil.example:5000",
+            "localhostx",
+            "127.0.0.1.nip.io",
+            "127.0.0.10",
+            "127.0.0.1:",
+            "127.0.0.1:80a",
+            "[::2]",
+            "[::1",
+            "[::1]x",
+            "::1",
+            "ghcr.io",
+            "registry-1.docker.io",
+            "",
+        ] {
+            assert!(!is_loopback(no), "{no}");
+        }
+        // The registry's own scheme follows.
+        let local = Registry::new(&Reference::parse("localhost:5000/a:b").unwrap());
+        assert!(local.base.starts_with("http://"));
+        let evil = Registry::new(&Reference::parse("localhost.evil.example/a:b").unwrap());
+        assert!(evil.base.starts_with("https://"));
+        let hub = Registry::new(&Reference::parse("alpine").unwrap());
+        assert!(hub.base.starts_with("https://"));
+    }
+
+    #[test]
+    fn a_token_service_must_use_https_unless_it_is_loopback() {
+        for ok in [
+            "https://auth.docker.io/token",
+            "http://localhost:5000/token",
+            "http://127.0.0.1/token",
+            "http://[::1]:9000/token?x=1",
+        ] {
+            check_realm(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
+        }
+        for bad in [
+            "http://auth.docker.io/token",
+            "http://localhost.evil.example/token",
+            "http://localhost@evil.example/token",
+            "http://evil.example/localhost",
+            "ftp://localhost/token",
+            "//auth.docker.io/token",
+            "auth.docker.io/token",
+        ] {
+            assert!(check_realm(bad).is_err(), "{bad}");
+        }
     }
 }
