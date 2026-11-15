@@ -555,7 +555,9 @@ impl Vm {
             }
             .encode(),
         );
-        if self.machine.agent_send(&bytes) == bytes.len() {
+        if self.machine.agent_room() >= bytes.len()
+            && self.machine.agent_send(&bytes) == bytes.len()
+        {
             Ok(())
         } else {
             Err("the agent's channel is full".into())
@@ -616,7 +618,11 @@ impl Vm {
     /// Returns a message if the channel is full.
     pub fn agent_send(&mut self, request: &Request) -> Result<(), String> {
         let bytes = frame(&request.encode());
-        if self.machine.agent_send(&bytes) == bytes.len() {
+        // All or nothing: the part of a frame that fits would be taken, and
+        // the host's retry would then send the whole of it again after it.
+        if self.machine.agent_room() >= bytes.len()
+            && self.machine.agent_send(&bytes) == bytes.len()
+        {
             Ok(())
         } else {
             Err("the agent's channel is full".into())

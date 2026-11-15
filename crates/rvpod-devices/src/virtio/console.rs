@@ -40,6 +40,12 @@ pub struct Console {
 }
 
 impl Console {
+    /// How many more bytes [`Console::push_input`] would take.
+    #[must_use]
+    pub fn input_room(&self) -> usize {
+        BUFFER_LIMIT.saturating_sub(self.input.len())
+    }
+
     /// Queues bytes for the guest, as many as fit under [`BUFFER_LIMIT`],
     /// and returns how many were taken. They are delivered when receive
     /// buffers are available: the host kicks [`RECEIVE_QUEUE`] after
@@ -163,6 +169,21 @@ mod tests {
     use super::super::tests::{AVAIL, DESC, QSIZE, Ram, USED, bring_up, offer, put_desc, used};
     use super::super::{F_VERSION_1, Mmio};
     use super::*;
+
+    /// The room a host checks before it sends a whole frame: it is what
+    /// `push_input` would take, and runs out exactly when the buffer does.
+    #[test]
+    fn input_room_is_what_push_input_would_take() {
+        let mut console = Console::default();
+        assert_eq!(console.input_room(), BUFFER_LIMIT);
+        assert_eq!(console.push_input(&[0; 1000]), 1000);
+        assert_eq!(console.input_room(), BUFFER_LIMIT - 1000);
+        assert_eq!(
+            console.push_input(&vec![0; BUFFER_LIMIT]),
+            BUFFER_LIMIT - 1000
+        );
+        assert_eq!(console.input_room(), 0);
+    }
 
     fn console(mmio: &mut Mmio) -> &mut Console {
         mmio.device_mut()
