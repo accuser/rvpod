@@ -32,7 +32,7 @@ use rvpod_storage::{
     ChunkedDisk, DiskFiles, Manifest, MemoryStore, OverlayDisk, Start, chunk_image,
 };
 use rvpod_web::overlay_state::OverlayState;
-use rvpod_web::{AgentEvent, Status, Vm};
+use rvpod_web::{AgentEvent, Status, Vm, WhichDisk};
 
 const CMDLINE: &str = "console=ttyS0 earlycon=sbi root=/dev/vda rw init=/sbin/rvpod-init";
 const RAM_MIB: u32 = 256;
@@ -48,6 +48,22 @@ fn chunk_dir(image: &[u8], tag: &str) -> PathBuf {
     .unwrap();
     fs::write(dir.join("manifest.json"), made.manifest.to_json()).unwrap();
     dir
+}
+
+/// The browser's image disk: a chunk cache over memory, and no overlay worth keeping.
+fn browser_image_disk(dir: &Path) -> ChunkedDisk {
+    let manifest = Manifest::parse(&fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+    ChunkedDisk::open(
+        manifest,
+        DiskFiles {
+            cache_data: Box::new(MemoryStore::new()),
+            cache_map: Box::new(MemoryStore::new()),
+            overlay_data: Box::new(MemoryStore::new()),
+            overlay_map: Box::new(MemoryStore::new()),
+        },
+    )
+    .unwrap()
+    .0
 }
 
 /// The browser's disk, over memory instead of OPFS.
@@ -99,6 +115,36 @@ fn the_browsers_machine_has_the_builders_layout() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The same with an image disk: the second virtio-blk, read-only, before the
+/// rng and the agent's channel.
+#[test]
+fn the_browsers_machine_with_an_image_disk_has_the_builders_layout() {
+    let root = chunk_dir(&vec![0x5au8; 1 << 20], "layout-root");
+    let image = chunk_dir(&vec![0x3cu8; 2 << 20], "layout-image");
+    let spec = |dir: &Path, read_only| DiskSpec {
+        source: DiskSource::Chunked(dir.to_string_lossy().into_owned()),
+        read_only,
+    };
+    let board = Board::new(RAM_MIB as usize, &[spec(&root, false), spec(&image, true)]).unwrap();
+    let builder = board.machine.save_state().unwrap().layout;
+
+    let mut vm = Vm::new(RAM_MIB, Some(Box::new(Entropy64))).unwrap();
+    let (disk, marker) = browser_disk(&root);
+    vm.attach_disk(disk, Box::new(marker)).unwrap();
+    vm.attach_image_disk(browser_image_disk(&image)).unwrap();
+    assert_eq!(
+        vm.layout().unwrap(),
+        builder,
+        "the browser's machine with an image disk is not the builder's"
+    );
+    // It cannot be attached late, twice, or without a root disk.
+    assert!(vm.attach_image_disk(browser_image_disk(&image)).is_err());
+    let mut bare = Vm::new(RAM_MIB, Some(Box::new(Entropy64))).unwrap();
+    assert!(bare.attach_image_disk(browser_image_disk(&image)).is_err());
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&image);
+}
+
 fn guest_dir() -> PathBuf {
     std::env::var_os("RVPOD_LINUX_DIR").map_or_else(
         || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/linux"),
@@ -108,13 +154,25 @@ fn guest_dir() -> PathBuf {
 
 /// Runs the machine as the worker does: slices, serving chunks from `dir`,
 /// moving the clock through waits, until `done` says so (or `budget` slices).
-fn run_until(vm: &mut Vm, dir: &Path, budget: u32, mut done: impl FnMut(&mut Vm) -> bool) {
+fn run_until(vm: &mut Vm, dir: &Path, budget: u32, done: impl FnMut(&mut Vm) -> bool) {
+    run_until_with(vm, &[dir], budget, done);
+}
+
+/// [`run_until`] with the root disk's chunks in `dirs[0]` and the image
+/// disk's, if it has one, in `dirs[1]`.
+fn run_until_with(vm: &mut Vm, dirs: &[&Path], budget: u32, mut done: impl FnMut(&mut Vm) -> bool) {
     for _ in 0..budget {
         let status = vm.run(500_000);
-        for index in vm.take_wanted_chunks() {
-            let name = vm.chunk_name(index).expect("a data chunk");
-            vm.supply_chunk(index, &fs::read(dir.join("chunks").join(name)).unwrap())
+        for (dir, which) in dirs.iter().zip([WhichDisk::Root, WhichDisk::Image]) {
+            for index in vm.take_wanted_chunks(which) {
+                let name = vm.chunk_name(which, index).expect("a data chunk");
+                vm.supply_chunk(
+                    which,
+                    index,
+                    &fs::read(dir.join("chunks").join(name)).unwrap(),
+                )
                 .unwrap();
+            }
         }
         match status {
             Status::Waiting => vm.advance_time(vm.wait_ticks()),
@@ -156,6 +214,7 @@ fn a_snapshot_from_the_builder_restores_in_the_browsers_machine() {
             disks: &[spec],
             sync: true,
             wait_for: Some("rvpod# "),
+            container: None,
             limits_wall: Duration::from_mins(5),
             max_steps: 2_000_000_000,
         },
@@ -230,4 +289,112 @@ fn a_snapshot_from_the_builder_restores_in_the_browsers_machine() {
     // The guest's clock has run on from where the snapshot's stopped.
     assert!(vm.time() > built.guest_ticks);
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// What the page does for a Python snapshot, without a browser: the builder
+/// makes the image's bundle and starts `python3` (the image's own command) on
+/// a terminal, runs on to its `>>> ` and snapshots that; the browser's machine
+/// (the root disk and the image disk, both chunked) restores it, is reseeded,
+/// and the container is adopted: resized, typed into, and answers `42`.
+/// Needs the guest and the precompiled image disk (`scripts/build-image.sh`).
+#[test]
+fn a_running_repl_in_a_snapshot_is_adopted_in_the_browsers_machine() {
+    use rvpod_agent_protocol::Request;
+    let (kernel, rootfs) = (guest_dir().join("Image"), guest_dir().join("rootfs.ext4"));
+    let image_file =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/images/python-3-alpine.ext4");
+    if !(kernel.exists() && rootfs.exists() && image_file.exists()) {
+        assert!(
+            std::env::var_os("RVPOD_REQUIRE_LINUX").is_none(),
+            "RVPOD_REQUIRE_LINUX is set but the guest or the image disk is missing"
+        );
+        eprintln!("skipping: the guest or target/images/python-3-alpine.ext4 is missing");
+        return;
+    }
+    let root = chunk_dir(&fs::read(&rootfs).unwrap(), "repl-root");
+    let image = chunk_dir(&fs::read(&image_file).unwrap(), "repl-image");
+    let spec = |dir: &Path, read_only| DiskSpec {
+        source: DiskSource::Chunked(dir.to_string_lossy().into_owned()),
+        read_only,
+    };
+    let built = snapshot::build(
+        &Build {
+            kernel: &fs::read(&kernel).unwrap(),
+            initrd: None,
+            cmdline: CMDLINE,
+            ram_mib: RAM_MIB as usize,
+            disks: &[spec(&root, false), spec(&image, true)],
+            sync: true,
+            wait_for: Some("rvpod# "),
+            container: Some(snapshot::ContainerBuild { wait_for: ">>> " }),
+            limits_wall: Duration::from_mins(15),
+            max_steps: 4_000_000_000,
+        },
+        &*snapshot::compressor(3),
+        &mut |_| {},
+    )
+    .expect("the snapshot builds");
+    let container = built.container.as_ref().expect("a container was running");
+    let screen = String::from_utf8_lossy(&container.screen).into_owned();
+    assert!(
+        screen.contains("Python 3.") && screen.contains(">>> "),
+        "{screen:?}"
+    );
+    let json = snapshot::descriptor_with("snapshot.bin", &built.bytes, Some(container)).unwrap();
+    assert!(json.contains("\"container\""), "{json}");
+    assert!(json.contains(&format!("\"session\": {}", container.session)));
+    println!(
+        "snapshot: {} bytes after {} instructions",
+        built.bytes.len(),
+        built.instret
+    );
+
+    let mut vm = Vm::new(RAM_MIB, Some(Box::new(OsEntropy::open().unwrap()))).unwrap();
+    let (disk, marker) = browser_disk(&root);
+    vm.attach_disk(disk, Box::new(marker)).unwrap();
+    vm.attach_image_disk(browser_image_disk(&image)).unwrap();
+    vm.restore(&built.bytes, RamCheck::Skip, false, &mut |_| {})
+        .expect("the browser's machine restores a snapshot of the image's machine");
+    vm.begin_reseed(&[0x42; 64]).unwrap();
+    let mut reseeded = false;
+    let dirs = [root.as_path(), image.as_path()];
+    run_until_with(&mut vm, &dirs, 400, |vm| {
+        reseeded |= matches!(vm.poll_agent(), AgentEvent::Reseeded { .. });
+        reseeded
+    });
+
+    // The page adopts the session: the terminal's real size, then a line.
+    let session = container.session;
+    vm.agent_send(&Request::Resize {
+        id: 100,
+        session,
+        rows: 30,
+        cols: 100,
+    })
+    .unwrap();
+    vm.agent_send(&Request::Input {
+        id: 101,
+        session,
+        data: b"6*7\n".to_vec(),
+    })
+    .unwrap();
+    let began = vm.instret();
+    let mut shown = Vec::new();
+    run_until_with(&mut vm, &dirs, 4000, |vm| {
+        loop {
+            match vm.poll_agent() {
+                AgentEvent::None => break,
+                AgentEvent::Output { data, .. } => shown.extend(data),
+                _ => {}
+            }
+        }
+        // The REPL has the terminal in raw mode, so its lines end in a bare `\n`.
+        String::from_utf8_lossy(&shown).contains("42\n")
+    });
+    println!(
+        "adopted REPL: 6*7 = 42 after {} instructions from the restore",
+        vm.instret() - began
+    );
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&image);
 }
