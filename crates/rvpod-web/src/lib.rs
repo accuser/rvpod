@@ -41,6 +41,19 @@ use overlay_state::{MarkUsed, Marker, OverlayState, PRISTINE};
 /// `rvpod-disk<n>`); a test in `rvpod-cli` compares the two machines.
 pub const ROOT_DISK_ID: &str = "rvpod-disk0";
 
+/// The serial number of the image disk, the second virtio-blk device (see
+/// [`ROOT_DISK_ID`]).
+pub const IMAGE_DISK_ID: &str = "rvpod-disk1";
+
+/// Which of the machine's disks a chunk call is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhichDisk {
+    /// The root disk, `/dev/vda`.
+    Root,
+    /// The image disk, `/dev/vdb`.
+    Image,
+}
+
 /// How a restore failed, so that the page can say why it cold-booted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RestoreKind {
@@ -129,9 +142,45 @@ pub enum AgentEvent {
         credited: bool,
         reseeded: bool,
     },
-    /// The agent refused a request (an agent too old to know `Reseed` does).
-    Failed(String),
-    /// Something the page did not ask for.
+    /// The agent refused a request (an agent too old to know `Reseed` does),
+    /// or could not carry it out. `id` is the request's.
+    Failed {
+        id: u32,
+        message: String,
+    },
+    /// A command given to the agent with `Run` has ended.
+    Exited {
+        id: u32,
+        status: i32,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    },
+    /// A container or a program was started as a session.
+    Started {
+        id: u32,
+        session: u32,
+    },
+    /// Terminal output of a session, which the host acknowledges with
+    /// [`Vm::agent_output_taken`].
+    Output {
+        session: u32,
+        data: Vec<u8>,
+    },
+    /// The agent has written `bytes` of a session's input to its terminal.
+    InputTaken {
+        session: u32,
+        bytes: u32,
+    },
+    /// A session's program has ended.
+    SessionExited {
+        session: u32,
+        status: i32,
+    },
+    /// A request without a result was carried out.
+    Done {
+        id: u32,
+    },
+    /// Something the page does not follow.
     Other,
 }
 
@@ -189,6 +238,8 @@ pub struct Vm {
     /// The root disk's virtio slot, and the handle the host keeps on the
     /// disk the machine owns.
     disk: Option<(usize, Shared<ChunkedDisk>)>,
+    /// The image disk, a read-only second disk (`/dev/vdb`), the same way.
+    image: Option<(usize, Shared<ChunkedDisk>)>,
     /// What says whether the overlay may be restored over.
     marker: Option<Shared<Marker>>,
     /// Entropy for the guest's virtio-rng, attached with the other devices.
@@ -229,6 +280,7 @@ impl Vm {
             wait_ticks: 0,
             error: String::new(),
             disk: None,
+            image: None,
             marker: None,
             entropy,
             devices: false,
@@ -281,6 +333,54 @@ impl Vm {
         self.disk = Some((slot, shared));
         self.marker = Some(marker);
         Ok(())
+    }
+
+    /// Attaches `disk` as the guest's second disk (`/dev/vdb`), read-only: an
+    /// image's disk (see `rvpod image build`). Its overlay is in memory and
+    /// stays empty, since the device refuses writes; only its chunk cache is
+    /// kept. Do this after [`Vm::attach_disk`] and before [`Vm::boot`] or
+    /// [`Vm::restore`], so the layout is the snapshot builder's.
+    ///
+    /// # Errors
+    /// Returns a message if there is no root disk, an image disk is already
+    /// attached, or the devices are.
+    pub fn attach_image_disk(&mut self, disk: ChunkedDisk) -> Result<(), String> {
+        if self.disk.is_none() {
+            return Err("the image disk goes after the root disk".into());
+        }
+        if self.image.is_some() {
+            return Err("an image disk is already attached".into());
+        }
+        if self.devices {
+            return Err(
+                "the disk must be attached before the machine is booted or restored".into(),
+            );
+        }
+        let shared = Shared::new(disk);
+        let slot = self
+            .machine
+            .add_virtio(Box::new(Block::new(
+                Box::new(shared.clone()),
+                true,
+                IMAGE_DISK_ID,
+            )))
+            .map_err(|e| e.to_string())?;
+        self.image = Some((slot, shared));
+        Ok(())
+    }
+
+    fn chunked(&self, which: WhichDisk) -> Option<&(usize, Shared<ChunkedDisk>)> {
+        match which {
+            WhichDisk::Root => self.disk.as_ref(),
+            WhichDisk::Image => self.image.as_ref(),
+        }
+    }
+
+    /// The image disk's identity: its manifest's id.
+    #[must_use]
+    pub fn image_identity(&self) -> Option<[u8; 32]> {
+        use rvpod_storage::OverlayDisk;
+        self.image.as_ref().map(|(_, disk)| disk.base_id())
     }
 
     /// Attaches the rng and the agent's channel, once. They go after the
@@ -405,16 +505,23 @@ impl Vm {
         // Until the reseed is answered the guest's writes are the host's.
         marker.lock().begin_host_phase();
         let mut handle = disk.clone();
-        let mut slots = [DiskSlot {
+        let mut image_handle = self
+            .image
+            .as_ref()
+            .map(|(slot, disk)| (*slot, disk.clone()));
+        let mut slots = vec![DiskSlot {
             slot: *slot,
             disk: &mut handle,
         }];
+        if let Some((slot, disk)) = image_handle.as_mut() {
+            slots.push(DiskSlot { slot: *slot, disk });
+        }
         let clean = !self.ram_dirty;
         self.ram_dirty = true;
         parsed
             .restore_with(
                 &mut self.machine,
-                &mut slots,
+                &mut slots[..],
                 RestoreOptions {
                     ram: how,
                     // Nothing has run or booted here, so RAM is as `Machine::new`
@@ -475,16 +582,51 @@ impl Vm {
                 }
                 AgentEvent::Reseeded { credited, reseeded }
             }
-            Ok(Response::Error { message, .. }) => AgentEvent::Failed(message),
+            Ok(Response::Error { id, message }) => AgentEvent::Failed { id, message },
+            Ok(Response::Exited {
+                id,
+                status,
+                stdout,
+                stderr,
+                ..
+            }) => AgentEvent::Exited {
+                id,
+                status,
+                stdout,
+                stderr,
+            },
+            Ok(Response::Started { id, session }) => AgentEvent::Started { id, session },
+            Ok(Response::Output { session, data }) => AgentEvent::Output { session, data },
+            Ok(Response::InputTaken { session, bytes }) => {
+                AgentEvent::InputTaken { session, bytes }
+            }
+            Ok(Response::SessionExited { session, status }) => {
+                AgentEvent::SessionExited { session, status }
+            }
+            Ok(Response::Done { id }) => AgentEvent::Done { id },
             Ok(_) | Err(_) => AgentEvent::Other,
+        }
+    }
+
+    /// Sends `request` to the guest's agent. Requests are small and the
+    /// channel's buffer is a mebibyte, so a refusal means the host has sent
+    /// far more than the credit windows allow.
+    ///
+    /// # Errors
+    /// Returns a message if the channel is full.
+    pub fn agent_send(&mut self, request: &Request) -> Result<(), String> {
+        let bytes = frame(&request.encode());
+        if self.machine.agent_send(&bytes) == bytes.len() {
+            Ok(())
+        } else {
+            Err("the agent's channel is full".into())
         }
     }
 
     /// The chunks of the disk's base image the host should fetch now. A
     /// guest request waits, queued, until they have been supplied.
-    pub fn take_wanted_chunks(&mut self) -> Vec<usize> {
-        self.disk
-            .as_ref()
+    pub fn take_wanted_chunks(&mut self, which: WhichDisk) -> Vec<usize> {
+        self.chunked(which)
             .map_or_else(Vec::new, |(_, disk)| disk.lock().take_wanted())
     }
 
@@ -494,28 +636,34 @@ impl Vm {
     ///
     /// # Errors
     /// Returns a message if the chunk is wrong or cannot be cached.
-    pub fn supply_chunk(&mut self, index: usize, bytes: &[u8]) -> Result<(), String> {
-        let Some((slot, disk)) = &self.disk else {
+    pub fn supply_chunk(
+        &mut self,
+        which: WhichDisk,
+        index: usize,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        let Some((slot, disk)) = self.chunked(which) else {
             return Err("no disk is attached".into());
         };
+        let slot = *slot;
         disk.lock()
             .supply(index, bytes)
             .map_err(|e| e.to_string())?;
-        self.machine.kick_virtio(*slot, 0);
+        self.machine.kick_virtio(slot, 0);
         Ok(())
     }
 
     /// Releases a chunk the host could not fetch, so a later read asks again.
-    pub fn give_up_chunk(&mut self, index: usize) {
-        if let Some((_, disk)) = &self.disk {
+    pub fn give_up_chunk(&mut self, which: WhichDisk, index: usize) {
+        if let Some((_, disk)) = self.chunked(which) {
             disk.lock().give_up(index);
         }
     }
 
     /// The name chunk `index` is served under (its SHA-256 in hex).
     #[must_use]
-    pub fn chunk_name(&self, index: usize) -> Option<String> {
-        let (_, disk) = self.disk.as_ref()?;
+    pub fn chunk_name(&self, which: WhichDisk, index: usize) -> Option<String> {
+        let (_, disk) = self.chunked(which)?;
         disk.lock().chunk_name(index)
     }
 
@@ -526,6 +674,9 @@ impl Vm {
     /// # Errors
     /// Returns a message if the storage fails.
     pub fn flush_disk(&mut self) -> Result<(), String> {
+        if let Some((_, disk)) = &self.image {
+            disk.lock().persist_cache().map_err(|e| e.to_string())?;
+        }
         match &self.disk {
             Some((_, disk)) => disk.lock().persist().map_err(|e| e.to_string()),
             None => Ok(()),
@@ -537,8 +688,8 @@ impl Vm {
     ///
     /// # Errors
     /// Returns a message if the storage fails.
-    pub fn persist_disk(&mut self) -> Result<(), String> {
-        match &self.disk {
+    pub fn persist_disk(&mut self, which: WhichDisk) -> Result<(), String> {
+        match self.chunked(which) {
             Some((_, disk)) => disk.lock().persist_cache().map_err(|e| e.to_string()),
             None => Ok(()),
         }
@@ -546,8 +697,8 @@ impl Vm {
 
     /// Counters for the page, if a disk is attached.
     #[must_use]
-    pub fn disk_stats(&self) -> Option<(DiskStats, usize)> {
-        let (_, disk) = self.disk.as_ref()?;
+    pub fn disk_stats(&self, which: WhichDisk) -> Option<(DiskStats, usize)> {
+        let (_, disk) = self.chunked(which)?;
         let disk = disk.lock();
         Some((disk.stats(), disk.outstanding()))
     }
@@ -555,6 +706,11 @@ impl Vm {
     /// The last storage failure the guest could only see as an I/O error.
     #[must_use]
     pub fn disk_error(&self) -> Option<String> {
+        if let Some((_, image)) = &self.image
+            && let Some(error) = image.lock().last_error()
+        {
+            return Some(error.to_owned());
+        }
         let (_, disk) = self.disk.as_ref()?;
         let from_disk = disk.lock().last_error().map(str::to_owned);
         from_disk.or_else(|| {
@@ -709,8 +865,8 @@ mod tests {
     #[test]
     fn a_disk_is_attached_once_and_reports_its_counters() {
         let mut vm = Vm::new(1, None).unwrap();
-        assert!(vm.disk_stats().is_none());
-        assert!(vm.take_wanted_chunks().is_empty());
+        assert!(vm.disk_stats(WhichDisk::Root).is_none());
+        assert!(vm.take_wanted_chunks(WhichDisk::Root).is_empty());
         vm.attach_disk(test_disk(), Box::new(MemoryStore::new()))
             .unwrap();
         assert!(
@@ -718,16 +874,22 @@ mod tests {
                 .is_err(),
             "only one root disk"
         );
-        let (stats, outstanding) = vm.disk_stats().unwrap();
+        let (stats, outstanding) = vm.disk_stats(WhichDisk::Root).unwrap();
         assert_eq!(
             (stats.chunks_total, stats.chunks_fetched, outstanding),
             (2, 0, 0)
         );
-        assert!(vm.chunk_name(0).is_some());
-        assert!(vm.chunk_name(1).is_none(), "a zero chunk has no file");
+        assert!(vm.chunk_name(WhichDisk::Root, 0).is_some());
+        assert!(
+            vm.chunk_name(WhichDisk::Root, 1).is_none(),
+            "a zero chunk has no file"
+        );
         // A chunk nobody asked for, or with the wrong bytes, is refused.
-        assert!(vm.supply_chunk(0, &[0; 16 * 1024]).is_err());
-        assert!(vm.supply_chunk(1, &[]).is_err());
+        assert!(
+            vm.supply_chunk(WhichDisk::Root, 0, &[0; 16 * 1024])
+                .is_err()
+        );
+        assert!(vm.supply_chunk(WhichDisk::Root, 1, &[]).is_err());
         assert!(vm.disk_error().is_none());
         vm.flush_disk().unwrap();
     }

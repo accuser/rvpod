@@ -6,16 +6,17 @@
 
 use std::cell::RefCell;
 
+use rvpod_agent_protocol::Request;
 use rvpod_devices::virtio::Entropy;
 use rvpod_snapshot::{Phase, RamCheck};
 use rvpod_storage::manifest::to_hex;
-use rvpod_storage::{ChunkedDisk, DiskFiles, Manifest, Start, Store, StoreError};
+use rvpod_storage::{ChunkedDisk, DiskFiles, Manifest, MemoryStore, Start, Store, StoreError};
 use wasm_bindgen::prelude::*;
 
 use rvpod_machine::TIMEBASE_HZ;
 
 use crate::overlay_state::OverlayState;
-use crate::{AgentEvent, Status, Vm, ticks_to_ms, wait_ticks_for};
+use crate::{AgentEvent, Status, Vm, WhichDisk, ticks_to_ms, wait_ticks_for};
 
 #[wasm_bindgen]
 extern "C" {
@@ -153,6 +154,29 @@ pub struct WebVm {
     vm: Vm,
     /// What the agent said when it refused a request.
     agent_error: String,
+    /// The details of the last [`WebVm::poll_agent`] event that has any:
+    /// the request's id, a session, a status, and bytes (output, or a
+    /// command's standard output and error).
+    last: Last,
+}
+
+/// What the last agent event carried, for the getters.
+#[derive(Debug, Default)]
+struct Last {
+    id: u32,
+    session: u32,
+    status: i32,
+    bytes: u32,
+    data: Vec<u8>,
+    errors: Vec<u8>,
+}
+
+fn which(disk: u8) -> WhichDisk {
+    if disk == 0 {
+        WhichDisk::Root
+    } else {
+        WhichDisk::Image
+    }
 }
 
 #[wasm_bindgen]
@@ -171,6 +195,7 @@ impl WebVm {
         Ok(Self {
             vm: Vm::new(ram_mib, Some(Box::new(WebEntropy)))?,
             agent_error: String::new(),
+            last: Last::default(),
         })
     }
 
@@ -221,6 +246,46 @@ impl WebVm {
             Start::Damaged => 3,
         };
         Ok(code(opened.overlay) | code(opened.cache) << 2)
+    }
+
+    /// Attaches an image's disk, read-only, as the second disk: the base
+    /// image described by `manifest`, with its chunk cache in two files of the
+    /// worker's handle table. Its overlay is in memory (the guest cannot write
+    /// to it). Call after [`WebVm::attach_disk`], before [`WebVm::boot`] or
+    /// [`WebVm::restore`]. Returns what opening the cache found, as
+    /// [`WebVm::attach_disk`] does (bits 0-1).
+    ///
+    /// # Errors
+    /// Returns a message if the manifest is malformed or storage fails.
+    #[wasm_bindgen(js_name = attachImageDisk)]
+    pub fn attach_image_disk(
+        &mut self,
+        manifest: &[u8],
+        cache_data: u32,
+        cache_map: u32,
+    ) -> Result<u8, String> {
+        let manifest = Manifest::parse(manifest).map_err(|e| e.to_string())?;
+        let files = DiskFiles {
+            cache_data: Box::new(OpfsFile(cache_data)),
+            cache_map: Box::new(OpfsFile(cache_map)),
+            overlay_data: Box::new(MemoryStore::new()),
+            overlay_map: Box::new(MemoryStore::new()),
+        };
+        let (disk, opened) = ChunkedDisk::open(manifest, files).map_err(|e| e.to_string())?;
+        self.vm.attach_image_disk(disk)?;
+        Ok(match opened.cache {
+            Start::Resumed => 0,
+            Start::Created => 1,
+            Start::NewImage => 2,
+            Start::Damaged => 3,
+        })
+    }
+
+    /// The image disk's identity (its manifest's id, in hex).
+    #[wasm_bindgen(js_name = imageIdentity)]
+    #[must_use]
+    pub fn image_identity(&self) -> Option<String> {
+        self.vm.image_identity().map(|id| to_hex(&id))
     }
 
     /// The root disk's identity (its manifest's id, in hex), which a snapshot
@@ -305,23 +370,69 @@ impl WebVm {
 
     /// The next message from the guest's agent: 0 none, 1 `Ready`, 2 `Pong`,
     /// 3 `Reseeded` (bit 4 set if the kernel credited the entropy, bit 5 if
-    /// its generator reseeded at once), 4 the agent refused (see
-    /// [`WebVm::agent_error`]), 5 anything else.
+    /// its generator reseeded at once), 4 the agent refused a request (see
+    /// [`WebVm::agent_error`]), 5 anything else, 6 `Started`, 7 `Output`,
+    /// 8 `InputTaken`, 9 `SessionExited`, 10 a `Run` has ended, 11 `Done`.
+    /// The ones with details leave them for [`WebVm::agent_id`],
+    /// [`WebVm::agent_session`], [`WebVm::agent_status`],
+    /// [`WebVm::agent_bytes`], [`WebVm::agent_data`] and [`WebVm::agent_errors`].
     #[wasm_bindgen(js_name = pollAgent)]
     pub fn poll_agent(&mut self) -> u32 {
-        match self.vm.poll_agent() {
+        let mut last = Last::default();
+        let code = match self.vm.poll_agent() {
             AgentEvent::None => 0,
             AgentEvent::Ready => 1,
             AgentEvent::Pong => 2,
             AgentEvent::Reseeded { credited, reseeded } => {
                 3 | u32::from(credited) << 4 | u32::from(reseeded) << 5
             }
-            AgentEvent::Failed(message) => {
+            AgentEvent::Failed { id, message } => {
                 self.agent_error = message;
+                last.id = id;
                 4
             }
+            AgentEvent::Started { id, session } => {
+                last.id = id;
+                last.session = session;
+                6
+            }
+            AgentEvent::Output { session, data } => {
+                last.session = session;
+                last.data = data;
+                7
+            }
+            AgentEvent::InputTaken { session, bytes } => {
+                last.session = session;
+                last.bytes = bytes;
+                8
+            }
+            AgentEvent::SessionExited { session, status } => {
+                last.session = session;
+                last.status = status;
+                9
+            }
+            AgentEvent::Exited {
+                id,
+                status,
+                stdout,
+                stderr,
+            } => {
+                last.id = id;
+                last.status = status;
+                last.data = stdout;
+                last.errors = stderr;
+                10
+            }
+            AgentEvent::Done { id } => {
+                last.id = id;
+                11
+            }
             AgentEvent::Other => 5,
+        };
+        if code != 0 {
+            self.last = last;
         }
+        code
     }
 
     /// What the agent said when it refused a request.
@@ -331,13 +442,165 @@ impl WebVm {
         self.agent_error.clone()
     }
 
+    /// The request id of the last event that had one.
+    #[wasm_bindgen(js_name = agentId)]
+    #[must_use]
+    pub fn agent_id(&self) -> u32 {
+        self.last.id
+    }
+
+    /// The session of the last event that had one.
+    #[wasm_bindgen(js_name = agentSession)]
+    #[must_use]
+    pub fn agent_session(&self) -> u32 {
+        self.last.session
+    }
+
+    /// The exit status of the last `Run` or session that ended.
+    #[wasm_bindgen(js_name = agentStatus)]
+    #[must_use]
+    pub fn agent_status(&self) -> i32 {
+        self.last.status
+    }
+
+    /// The bytes of input the agent took, for `InputTaken`.
+    #[wasm_bindgen(js_name = agentBytes)]
+    #[must_use]
+    pub fn agent_bytes(&self) -> u32 {
+        self.last.bytes
+    }
+
+    /// A session's output, or a command's standard output.
+    #[wasm_bindgen(js_name = agentData)]
+    #[must_use]
+    pub fn agent_data(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.last.data)
+    }
+
+    /// A command's standard error.
+    #[wasm_bindgen(js_name = agentErrors)]
+    #[must_use]
+    pub fn agent_errors(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.last.errors)
+    }
+
+    /// Runs a command in the guest (`Run`, answered with event 10). `argv`
+    /// is the arguments joined by NUL bytes.
+    ///
+    /// # Errors
+    /// Returns a message if the channel is full.
+    #[wasm_bindgen(js_name = agentRun)]
+    pub fn agent_run(&mut self, id: u32, argv: &str, timeout_ms: u32) -> Result<(), String> {
+        self.vm.agent_send(&Request::Run {
+            id,
+            argv: argv.split('\0').map(str::to_owned).collect(),
+            timeout_ms,
+        })
+    }
+
+    /// Starts the container `name` from the bundle at `bundle` as a session
+    /// (`Container`, answered with event 6).
+    ///
+    /// # Errors
+    /// Returns a message if the channel is full.
+    #[wasm_bindgen(js_name = agentContainer)]
+    pub fn agent_container(
+        &mut self,
+        id: u32,
+        name: &str,
+        bundle: &str,
+        rows: u16,
+        cols: u16,
+    ) -> Result<(), String> {
+        self.vm.agent_send(&Request::Container {
+            id,
+            name: name.to_owned(),
+            bundle: bundle.to_owned(),
+            rows,
+            cols,
+        })
+    }
+
+    /// Types `data` into a session (`Input`; the agent answers with event 8
+    /// when it has written it). The caller keeps within the 64 KiB window.
+    ///
+    /// # Errors
+    /// Returns a message if the channel is full.
+    #[wasm_bindgen(js_name = agentInput)]
+    pub fn agent_input(&mut self, id: u32, session: u32, data: &[u8]) -> Result<(), String> {
+        self.vm.agent_send(&Request::Input {
+            id,
+            session,
+            data: data.to_vec(),
+        })
+    }
+
+    /// Tells the agent the host has taken `bytes` of a session's output.
+    ///
+    /// # Errors
+    /// Returns a message if the channel is full.
+    #[wasm_bindgen(js_name = agentOutputTaken)]
+    pub fn agent_output_taken(&mut self, session: u32, bytes: u32) -> Result<(), String> {
+        self.vm.agent_send(&Request::OutputTaken { session, bytes })
+    }
+
+    /// Sets a session's terminal size.
+    ///
+    /// # Errors
+    /// Returns a message if the channel is full.
+    #[wasm_bindgen(js_name = agentResize)]
+    pub fn agent_resize(
+        &mut self,
+        id: u32,
+        session: u32,
+        rows: u16,
+        cols: u16,
+    ) -> Result<(), String> {
+        self.vm.agent_send(&Request::Resize {
+            id,
+            session,
+            rows,
+            cols,
+        })
+    }
+
+    /// Sends signal `signal` to a session's program.
+    ///
+    /// # Errors
+    /// Returns a message if the channel is full.
+    #[wasm_bindgen(js_name = agentSignal)]
+    pub fn agent_signal(&mut self, id: u32, session: u32, signal: u32) -> Result<(), String> {
+        self.vm.agent_send(&Request::Signal {
+            id,
+            session,
+            signal,
+        })
+    }
+
+    /// Runs `crun kill NAME SIGNAL` (answered with event 10).
+    ///
+    /// # Errors
+    /// Returns a message if the channel is full.
+    #[wasm_bindgen(js_name = agentContainerKill)]
+    pub fn agent_container_kill(&mut self, id: u32, name: &str, signal: u32) -> Result<(), String> {
+        self.vm.agent_send(&Request::ContainerKill {
+            id,
+            name: name.to_owned(),
+            signal,
+        })
+    }
+
     /// The indices of the base-image chunks to fetch now, each at most once.
     /// The guest's waiting disk requests resume as they are supplied.
     #[wasm_bindgen(js_name = takeWantedChunks)]
-    pub fn take_wanted_chunks(&mut self) -> Vec<u32> {
+    pub fn take_wanted_chunks(&mut self, disk: u8) -> Vec<u32> {
         // Chunk counts are far below 2^32.
         #[allow(clippy::cast_possible_truncation)]
-        let indices = self.vm.take_wanted_chunks().into_iter().map(|i| i as u32);
+        let indices = self
+            .vm
+            .take_wanted_chunks(which(disk))
+            .into_iter()
+            .map(|i| i as u32);
         indices.collect()
     }
 
@@ -347,21 +610,21 @@ impl WebVm {
     /// # Errors
     /// Returns a message if it does not match, or cannot be cached.
     #[wasm_bindgen(js_name = supplyChunk)]
-    pub fn supply_chunk(&mut self, index: u32, bytes: &[u8]) -> Result<(), String> {
-        self.vm.supply_chunk(index as usize, bytes)
+    pub fn supply_chunk(&mut self, disk: u8, index: u32, bytes: &[u8]) -> Result<(), String> {
+        self.vm.supply_chunk(which(disk), index as usize, bytes)
     }
 
     /// Releases a chunk that could not be fetched.
     #[wasm_bindgen(js_name = giveUpChunk)]
-    pub fn give_up_chunk(&mut self, index: u32) {
-        self.vm.give_up_chunk(index as usize);
+    pub fn give_up_chunk(&mut self, disk: u8, index: u32) {
+        self.vm.give_up_chunk(which(disk), index as usize);
     }
 
     /// The name chunk `index` is served under: its SHA-256 in hex.
     #[wasm_bindgen(js_name = chunkName)]
     #[must_use]
-    pub fn chunk_name(&self, index: u32) -> Option<String> {
-        self.vm.chunk_name(index as usize)
+    pub fn chunk_name(&self, disk: u8, index: u32) -> Option<String> {
+        self.vm.chunk_name(which(disk), index as usize)
     }
 
     /// Makes everything durable now, the guest's writes included. A best
@@ -380,25 +643,27 @@ impl WebVm {
     /// # Errors
     /// Returns a message if the storage fails.
     #[wasm_bindgen(js_name = persistDisk)]
-    pub fn persist_disk(&mut self) -> Result<(), String> {
-        self.vm.persist_disk()
+    pub fn persist_disk(&mut self, disk: u8) -> Result<(), String> {
+        self.vm.persist_disk(which(disk))
     }
 
     /// `[chunks cached, chunks fetched this session, chunks with data,
     /// overlay bytes, chunks outstanding]`, or empty without a disk.
     #[wasm_bindgen(js_name = diskStats)]
     #[must_use]
-    pub fn disk_stats(&self) -> Vec<f64> {
+    pub fn disk_stats(&self, disk: u8) -> Vec<f64> {
         #[allow(clippy::cast_precision_loss)] // counts, and bytes below 2^53
-        self.vm.disk_stats().map_or_else(Vec::new, |(s, out)| {
-            vec![
-                s.chunks_cached as f64,
-                s.chunks_fetched as f64,
-                s.chunks_total as f64,
-                s.overlay_bytes as f64,
-                out as f64,
-            ]
-        })
+        self.vm
+            .disk_stats(which(disk))
+            .map_or_else(Vec::new, |(s, out)| {
+                vec![
+                    s.chunks_cached as f64,
+                    s.chunks_fetched as f64,
+                    s.chunks_total as f64,
+                    s.overlay_bytes as f64,
+                    out as f64,
+                ]
+            })
     }
 
     /// The last storage failure, which the guest saw only as an I/O error.
