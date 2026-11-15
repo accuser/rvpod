@@ -13,7 +13,7 @@
 //!                    [--max-layer-mib N] [--max-image-mib N]
 //!                    [--precompile [--kernel FILE] [--root-disk FILE]]
 //! rvpod image resolve <ref> [--platform OS/ARCH] [--cache DIR]
-//! rvpod image digest <ref>
+//! rvpod image digest <ref> [--primary-only]
 //! ```
 //!
 //! `chunk-image` cuts a disk image into content-addressed chunks and a
@@ -24,7 +24,8 @@
 //! the browser; `image resolve` prints the manifest digest a reference
 //! resolves to, which pins the build; `image digest` asks the registry what a
 //! tag names now with a request Docker Hub does not count against its pull
-//! limits, to name a cache by. All are native only. A build refuses an image
+//! limits, to name a cache by (and says so if only the mirror answered, or
+//! refuses to with `--primary-only`). All are native only. A build refuses an image
 //! whose compressed layers are over 2 GiB each or 4 GiB in all (as the
 //! manifest declares them) before downloading, unless told otherwise with
 //! `--max-layer-mib` and `--max-image-mib`.
@@ -92,7 +93,7 @@ const USAGE: &str = "usage:
                      [--max-layer-mib N] [--max-image-mib N]
                      [--precompile [--kernel FILE] [--root-disk FILE]]
   rvpod image resolve <ref> [--platform OS/ARCH] [--cache DIR]
-  rvpod image digest <ref>";
+  rvpod image digest <ref> [--primary-only]";
 
 const DEFAULT_CMDLINE: &str = "console=ttyS0 earlycon=sbi";
 /// Steps between console flushes and input polls in `linux` mode.

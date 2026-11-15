@@ -132,7 +132,7 @@ jobs:
         id: image
         run: |
           cargo build --release -p rvpod-cli
-          digest=$(target/release/rvpod image digest python:3-alpine)
+          digest=$(target/release/rvpod image digest python:3-alpine --primary-only)
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "python:3-alpine is \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
       - name: Cache the image disk

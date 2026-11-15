@@ -50,6 +50,9 @@ pub struct Registry {
     /// answered `429`, so the rest of a build does not spend requests on a
     /// registry that is refusing this address.
     first: Cell<usize>,
+    /// The host that answered the last request that succeeded, so that an
+    /// error about what it sent can say who sent it.
+    answered: Cell<usize>,
 }
 
 /// One server of the registry's API, with the token it issued (a token is
@@ -80,6 +83,8 @@ impl Host {
 enum Failure {
     /// The host answered `429`: this address has used its pulls.
     RateLimited(Error),
+    /// The host answered `404`: a mirror may not hold what the registry does.
+    NotFound(Error),
     Other(Error),
 }
 
@@ -168,6 +173,7 @@ impl Registry {
             agent: ureq::Agent::new_with_config(config),
             hosts: hosts.iter().map(|h| Host::new(h)).collect(),
             first: Cell::new(0),
+            answered: Cell::new(0),
         }
     }
 
@@ -189,9 +195,11 @@ impl Registry {
         self.request(false, path, accept, repository)
     }
 
-    /// [`Self::get`], or a HEAD if `head`. If the registry answers `429` and
-    /// has a mirror, the same request goes to the mirror, and so do the
-    /// requests after it.
+    /// [`Self::get`], or a HEAD if `head`. If the registry answers `429`
+    /// (from the registry itself or from its token service) and has a mirror,
+    /// the same request goes to the mirror, and so do the requests after it.
+    /// If the mirror answers `404`, which it does for what it has not cached,
+    /// that one request goes to the registry; the mirror stays first.
     fn request(
         &self,
         head: bool,
@@ -199,23 +207,63 @@ impl Registry {
         accept: Option<&str>,
         repository: &str,
     ) -> Result<ureq::http::Response<ureq::Body>> {
-        let mut last = None;
-        for index in self.first.get()..self.hosts.len() {
-            match self.request_at(&self.hosts[index], head, path, accept, repository) {
-                Ok(response) => return Ok(response),
-                Err(Failure::RateLimited(error)) if index + 1 < self.hosts.len() => {
+        // The hosts from the first one on, then (if that is the mirror) the
+        // registry, last: for a `404` only.
+        let mut order: Vec<usize> = (self.first.get()..self.hosts.len()).collect();
+        if self.first.get() > 0 {
+            order.push(0);
+        }
+        let mut earlier: Vec<String> = Vec::new();
+        for (position, &index) in order.iter().enumerate() {
+            let host = &self.hosts[index];
+            let next = order.get(position + 1).map(|&n| &self.hosts[n]);
+            let failure = match self.request_at(host, head, path, accept, repository) {
+                Ok(response) => {
+                    self.answered.set(index);
+                    return Ok(response);
+                }
+                Err(failure) => failure,
+            };
+            match (failure, next) {
+                (Failure::RateLimited(error), Some(next)) => {
                     eprintln!(
                         "rvpod: {} is rate limiting this address (429); trying {} for {repository}",
-                        self.hosts[index].base,
-                        self.hosts[index + 1].base
+                        host.base, next.base
                     );
-                    self.first.set(index + 1);
-                    last = Some(error);
+                    // The registry's refusal moves everything on to its
+                    // mirror; the mirror's own refusal, at the end of the
+                    // order, only moves this one request back.
+                    if index + 1 < self.hosts.len() {
+                        self.first.set(index + 1);
+                    }
+                    earlier.push(error.to_string());
                 }
-                Err(Failure::RateLimited(error) | Failure::Other(error)) => return Err(error),
+                (Failure::NotFound(error), Some(next)) => {
+                    eprintln!(
+                        "rvpod: {} does not have {path}; trying {} instead",
+                        host.base, next.base
+                    );
+                    earlier.push(error.to_string());
+                }
+                (
+                    Failure::RateLimited(error) | Failure::NotFound(error) | Failure::Other(error),
+                    _,
+                ) => {
+                    return Err(if earlier.is_empty() {
+                        error
+                    } else {
+                        Error::Http(format!("{error} (after {})", earlier.join("; ")))
+                    });
+                }
             }
         }
-        Err(last.unwrap_or_else(|| Error::Http(format!("no registry host for {path}"))))
+        Err(Error::Http(format!("no registry host for {path}")))
+    }
+
+    /// The base URL of the host that answered the last request that
+    /// succeeded, for messages.
+    fn answered_by(&self) -> &str {
+        &self.hosts[self.answered.get()].base
     }
 
     /// One request to one host, with its bearer challenge answered.
@@ -259,9 +307,7 @@ impl Registry {
                         "{method} {url}: the registry wants credentials, and rvpod only pulls anonymously"
                     )))
                 })?;
-            let token = self
-                .fetch_token(&challenge, repository)
-                .map_err(Failure::Other)?;
+            let token = self.fetch_token(&challenge, repository)?;
             response = send(Some(&token))?;
             *host.token.borrow_mut() = Some((challenge.scope.unwrap_or_default(), token));
         }
@@ -272,7 +318,7 @@ impl Registry {
                     "{method} {url}: access denied; the image may be private, which rvpod cannot pull"
                 ))))
             }
-            StatusCode::NOT_FOUND => Err(Failure::Other(Error::Http(format!(
+            StatusCode::NOT_FOUND => Err(Failure::NotFound(Error::Http(format!(
                 "{method} {url}: not found"
             )))),
             StatusCode::TOO_MANY_REQUESTS => Err(Failure::RateLimited(Error::Http(format!(
@@ -302,20 +348,26 @@ impl Registry {
             .and_then(|v| v.to_str().ok())
             .ok_or_else(|| {
                 Error::Registry(format!(
-                    "HEAD {path}: the registry sent no Docker-Content-Digest"
+                    "HEAD {}{path}: the registry sent no Docker-Content-Digest",
+                    self.answered_by()
                 ))
             })?;
         Digest::parse(header)
+            .map_err(|e| Error::Registry(format!("HEAD {}{path}: {e}", self.answered_by())))
     }
 
     /// Asks the challenge's token service for an anonymous pull token.
-    fn fetch_token(&self, challenge: &Challenge, repository: &str) -> Result<String> {
+    fn fetch_token(
+        &self,
+        challenge: &Challenge,
+        repository: &str,
+    ) -> std::result::Result<String, Failure> {
         #[derive(Deserialize)]
         struct Token {
             token: Option<String>,
             access_token: Option<String>,
         }
-        check_realm(&challenge.realm)?;
+        check_realm(&challenge.realm).map_err(Failure::Other)?;
         let scope = challenge
             .scope
             .clone()
@@ -328,26 +380,36 @@ impl Registry {
             .agent
             .get(&url)
             .call()
-            .map_err(|e| Error::Http(format!("GET {url}: {e}")))?;
+            .map_err(|e| Failure::Other(Error::Http(format!("GET {url}: {e}"))))?;
+        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+            // The token service has limits of its own, which count against
+            // the same address.
+            return Err(Failure::RateLimited(Error::Http(format!(
+                "GET {url}: the token service is rate limiting this address; try again later"
+            ))));
+        }
         if !response.status().is_success() {
-            return Err(Error::Http(format!(
+            return Err(Failure::Other(Error::Http(format!(
                 "GET {url}: the token service answered {}",
                 response.status()
-            )));
+            ))));
         }
         let body = response
             .body_mut()
             .with_config()
             .limit(1 << 20)
             .read_to_vec()
-            .map_err(|e| Error::Http(format!("GET {url}: {e}")))?;
+            .map_err(|e| Failure::Other(Error::Http(format!("GET {url}: {e}"))))?;
         let token: Token = serde_json::from_slice(&body).map_err(|e| {
-            Error::Registry(format!("the token service's answer is not valid: {e}"))
+            Failure::Other(Error::Registry(format!(
+                "{url}: the token service's answer is not valid: {e}"
+            )))
         })?;
-        token
-            .token
-            .or(token.access_token)
-            .ok_or_else(|| Error::Registry("the token service sent no token".to_owned()))
+        token.token.or(token.access_token).ok_or_else(|| {
+            Failure::Other(Error::Registry(format!(
+                "{url}: the token service sent no token"
+            )))
+        })
     }
 }
 
@@ -365,7 +427,7 @@ impl Source for Registry {
             .with_config()
             .limit(MANIFEST_LIMIT)
             .read_to_vec()
-            .map_err(|e| Error::Http(format!("GET {path}: {e}")))?;
+            .map_err(|e| Error::Http(format!("GET {}{path}: {e}", self.answered_by())))?;
         Ok(RawManifest { body, content_type })
     }
 
@@ -638,6 +700,106 @@ mod tests {
             mirror.join().unwrap(),
             vec!["GET /v2/library/app/manifests/latest HTTP/1.1"; 2]
         );
+    }
+
+    /// A server on localhost that answers its next requests with the given
+    /// `(status line, extra header, body)`, one each, and returns the request
+    /// lines it saw.
+    fn serve_each(
+        replies: Vec<(&'static str, String, &'static str)>,
+    ) -> (u16, thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let mut seen = Vec::new();
+            for (status, header, body) in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).unwrap();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                seen.push(request_line.trim_end().to_owned());
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            seen
+        });
+        (port, handle)
+    }
+
+    /// Docker Hub's token service rate limits as well as its registry. A
+    /// `429` from the token endpoint is the same refusal, and the mirror
+    /// (which wants no token) answers instead.
+    #[test]
+    fn falls_back_on_the_mirror_when_the_token_service_rate_limits() {
+        let (token_port, token) = serve(1, "429 Too Many Requests", "");
+        let challenge = format!(
+            "WWW-Authenticate: Bearer realm=\"http://127.0.0.1:{token_port}/token\",service=\"test\"\r\n"
+        );
+        let (hub_port, hub) = serve_each(vec![("401 Unauthorized", challenge, "")]);
+        let (mirror_port, mirror) = serve(1, "200 OK", "{\"manifest\": true}");
+        let registry = Registry::with_hosts(&[
+            &format!("127.0.0.1:{hub_port}"),
+            &format!("127.0.0.1:{mirror_port}"),
+        ]);
+        let image = Reference::parse("localhost:1/library/app:latest").unwrap();
+        let manifest = registry.manifest(&image, "latest").unwrap();
+        assert_eq!(manifest.body, b"{\"manifest\": true}");
+        assert!(registry.using_mirror());
+        assert_eq!(token.join().unwrap().len(), 1);
+        assert_eq!(hub.join().unwrap().len(), 1);
+        assert_eq!(mirror.join().unwrap().len(), 1);
+    }
+
+    /// A mirror holds only what it has been asked for before. Its `404` is
+    /// no verdict on the registry: that request goes there, and the mirror
+    /// stays first for the next.
+    #[test]
+    fn a_mirror_that_has_not_got_it_sends_the_request_to_the_registry() {
+        let (hub_port, hub) = serve_each(vec![
+            ("429 Too Many Requests", String::new(), ""),
+            ("200 OK", String::new(), "{\"manifest\": true}"),
+        ]);
+        let (mirror_port, mirror) = serve_each(vec![
+            ("200 OK", String::new(), "{\"manifest\": true}"),
+            ("404 Not Found", String::new(), ""),
+        ]);
+        let registry = Registry::with_hosts(&[
+            &format!("127.0.0.1:{hub_port}"),
+            &format!("127.0.0.1:{mirror_port}"),
+        ]);
+        let image = Reference::parse("localhost:1/library/app:latest").unwrap();
+        registry.manifest(&image, "latest").unwrap();
+        assert!(registry.using_mirror());
+        let manifest = registry.manifest(&image, "latest").unwrap();
+        assert_eq!(manifest.body, b"{\"manifest\": true}");
+        assert!(registry.using_mirror());
+        assert_eq!(hub.join().unwrap().len(), 2);
+        assert_eq!(mirror.join().unwrap().len(), 2);
+    }
+
+    /// An error says which host it came from.
+    #[test]
+    fn an_error_names_the_host_that_sent_it() {
+        let (port, server) = serve(1, "200 OK", "{}");
+        let registry = Registry::with_hosts(&[&format!("127.0.0.1:{port}")]);
+        let image = Reference::parse("localhost:1/library/app:latest").unwrap();
+        let error = registry.top_digest(&image).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("http://127.0.0.1:{port}/v2/")),
+            "{error}"
+        );
+        server.join().unwrap();
     }
 
     /// A registry that fails for any other reason is not retried elsewhere:
