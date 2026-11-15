@@ -5,8 +5,9 @@ minimal Linux kernel in a browser tab, and runs unmodified riscv64 OCI
 containers with `crun` — entirely client-side.
 
 > **Status: phase 7a (containers in the guest) and 7b (pre-built OCI images)
-> are in; 7c, running them in the browser, is under way: its first half, Python
-> that starts in reasonable time natively ("Images"), is in this tree. Phase 6a (snapshots: the format, save and restore of the whole
+> are in; 7c, running them in the browser, is in two parts: Python that starts
+> in reasonable time natively ("Images"), and the browser running it ("Containers
+> in the browser"). Phase 6a (snapshots: the format, save and restore of the whole
 > machine, and the native builder) and 6b (restoring in the browser) are in;
 > 6c, publishing to Cloudflare from CI and measuring the 2 s target there
 > ("Deploying"), is next to be checked on the real site. Phase 5 (browser) is complete bar one manual check: Alpine boots
@@ -1214,6 +1215,62 @@ a normal Safari window (not a Private one, which refuses OPFS: the page says so)
 Note the Safari version, the macOS version and anything that differs from the
 above. The tests in CI cover the same things in WebKit on Linux, so a
 difference points at Safari or macOS, and is worth a note in the issue tracker.
+
+### Containers in the browser
+
+Phase 7c-2 runs the Python image in the page. The image's disk (see "Images")
+is cut into chunks like the root disk (`scripts/build-image-web.sh`, into
+`target/web/images/python/`) and attached as a second, read-only, chunked disk,
+`/dev/vdb`, with its own manifest, fetched and verified the same way. It has no
+OPFS overlay: nothing writes to it, and the container's own writes go to an
+overlay in the guest's RAM. The machine's layout, which a snapshot must match,
+includes that disk: its size, its read-only flag and its manifest id.
+
+The page offers "Alpine shell" or "Python 3 (container)", remembered in
+`localStorage`. The terminal is wired to the agent's pty session (input, output,
+resize, with the protocol's 64 KiB credit windows honoured); the serial console
+is a second pane behind a toggle. When the container exits, "Run again" starts
+it again.
+
+The same thing from TypeScript:
+
+```ts
+const vm = new RvpodVm({ ..., images: { python: { manifestUrl: "/image/manifest.json",
+  snapshot: { descriptorUrl: "/image/snapshot/snapshot.json" } } } });
+await vm.start({ image: "python" });
+const session = await vm.runContainer({ image: "python", args: ["python3", "-c", "print(6*7)"],
+  env: { PYTHONUNBUFFERED: "1" } });          // entrypoint?, rows? and cols? too
+session.attach(terminal);                      // or: onData(cb), write(text), resize(rows, cols)
+const code = await session.exited;             // session.kill() asks the container to stop
+```
+
+`runContainer` takes `{ image, args?, entrypoint?, env?, rows?, cols? }` and
+returns a `ContainerSession` (`write`, `resize`, `onData`, `onExit`, `attach`,
+`kill`, and the promises `started` and `exited`). One container runs at a time;
+an image the machine was not started with, or a second container, is refused
+with the reason.
+
+**Snapshots.** `build-image-web.sh` also takes a snapshot of the machine with
+the image disk attached, the container started and Python waiting at `>>> `;
+its descriptor carries the container's name, bundle, session and screen. The
+page restores it, adopts the session and replays the screen, so the REPL is
+there without the kernel's boot, the image's start or any chunk of the image
+disk (the interpreter's pages are in the snapshot). A command or environment
+other than the image's own stops the adopted container and starts the one asked
+for. When no snapshot matches the layout, the page boots cold.
+
+| Time to `>>> ` (CI-class host, chromium) | |
+|---|---|
+| from the snapshot | about 0.8 s |
+| cold (boot, bundle the image, start Python) | about 110 to 120 s |
+
+The cold start is about 750 million guest instructions of Python's start-up on
+top of the Alpine boot, which is why the snapshot is the way in. `web/tests/
+container.spec.ts` checks both in all three engines, and
+`web/deploy-tests/deployed.spec.ts` against the live site, with both times in
+its table. Deploys build the image disk (cached by the image's digest) and its
+snapshot, and publish them as content-addressed blobs under `images/python/`
+in the release, so an unchanged image is not uploaded again.
 
 ### Deploying
 

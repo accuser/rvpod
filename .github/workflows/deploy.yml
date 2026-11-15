@@ -46,6 +46,8 @@ on:
       - "scripts/build-web.sh"
       - "scripts/chunk-rootfs.sh"
       - "scripts/build-snapshot.sh"
+      - "scripts/build-image-web.sh"
+      - "scripts/build-image.sh"
       - "crates/rvpod-web/**"
   workflow_dispatch:
 
@@ -107,7 +109,7 @@ jobs:
     needs: gate
     if: needs.gate.outputs.go == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     outputs:
       release: ${{ steps.stage.outputs.release }}
     steps:
@@ -150,6 +152,29 @@ jobs:
         run: bash scripts/build-web.sh
       - name: Build the browser snapshot
         run: bash scripts/build-snapshot.sh
+
+      # The Python image: the same key as ci.yml's, so that this is a hit
+      # whenever CI has built it for the same inputs, and a miss builds it
+      # (about twenty minutes, mostly the bytecode compile) and saves it.
+      - name: Look up python:3-alpine
+        id: image
+        run: |
+          cargo build --release -p rvpod-cli
+          echo "digest=$(target/release/rvpod image digest python:3-alpine)" >> "$GITHUB_OUTPUT"
+      - name: Cache the image disk
+        id: image-cache
+        uses: actions/cache@v4
+        with:
+          path: target/images
+          key: image-${{ runner.os }}-python-3-alpine-${{ steps.image.outputs.digest }}-${{ hashFiles('crates/rvpod-oci/**', 'crates/rvpod-cli/src/precompile.rs', 'crates/rvpod-cli/src/image.rs', 'scripts/build-image.sh', 'scripts/build-linux.sh', 'scripts/build-rootfs.sh', 'guest/**', 'crates/rvpod-agent/**', 'crates/rvpod-agent-protocol/**', '.cargo/config.toml') }}
+      - name: Build the image disk (cache miss)
+        if: steps.image-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q e2fsprogs fakeroot
+          bash scripts/build-image.sh python:3-alpine
+      - name: Build the Python image's chunks and snapshot
+        run: bash scripts/build-image-web.sh
 
       - uses: actions/setup-node@v5
         with:
@@ -224,6 +249,7 @@ jobs:
             target/linux/Image
             target/web/rootfs/
             target/web/snapshot/
+            target/web/images/
             target/deploy/
           if-no-files-found: error
           retention-days: 1
