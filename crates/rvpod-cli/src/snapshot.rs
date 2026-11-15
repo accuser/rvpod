@@ -646,7 +646,15 @@ fn start_container(
         }
     }
     // Whatever the program printed after its prompt (a terminal query, say)
-    // is taken too, so nothing is left in flight.
+    // is taken too, so nothing is left in flight. This is by count (200 turns
+    // of the machine, which is far more than a prompt's trailing output
+    // needs), not by quiet: a program that went on printing would be cut
+    // off, and its screen would be of the middle.
+    //
+    // Both this and the wait above are for an image whose prompt is known
+    // (`--wait-for`, `>>> ` for Python): the first match of the text ends the
+    // wait, so an image that prints the same text earlier (a banner, a
+    // doctest) needs a more particular one.
     for _ in 0..200 {
         board.pump()?;
         while let Some(response) = agent.poll(&mut board.machine) {
@@ -720,40 +728,39 @@ pub fn descriptor_with(
 ) -> Result<String, String> {
     let snapshot = Snapshot::parse(bytes).map_err(|e| e.to_string())?;
     let info = snapshot.info().map_err(|e| e.to_string())?;
-    let disks: Vec<String> = info
+    let disks: Vec<serde_json::Value> = info
         .disks
         .iter()
         .map(|d| {
-            format!(
-                "{{\"slot\": {}, \"id\": \"{}\", \"size\": {}, \"overlayBlocks\": {}}}",
-                d.slot,
-                to_hex(&d.base_id),
-                d.image_size,
-                d.blocks
-            )
+            serde_json::json!({
+                "slot": d.slot,
+                "id": to_hex(&d.base_id),
+                "size": d.image_size,
+                "overlayBlocks": d.blocks,
+            })
         })
         .collect();
-    let container = container.map_or_else(String::new, |c| {
-        format!(
-            ",\n  \"container\": {{\"name\": {:?}, \"bundle\": {:?}, \"session\": {}, \"screen\": \"{}\"}}",
-            c.name,
-            c.bundle,
-            c.session,
-            base64(&c.screen)
-        )
+    let mut descriptor = serde_json::json!({
+        "format": rvpod_snapshot::FORMAT_VERSION,
+        "file": file,
+        "bytes": bytes.len(),
+        "sha256": to_hex(&rvpod_storage::manifest::sha256(bytes)),
+        "emulator": info.emulator,
+        "identity": rvpod_snapshot::identity_of(&info.emulator),
+        "ramMiB": (info.ram.pages * 4096) >> 20,
+        "disks": disks,
     });
-    Ok(format!(
-        "{{\n  \"format\": {},\n  \"file\": {:?},\n  \"bytes\": {},\n  \"sha256\": \"{}\",\n  \
-         \"emulator\": {:?},\n  \"identity\": \"{}\",\n  \"ramMiB\": {},\n  \"disks\": [{}]{container}\n}}\n",
-        rvpod_snapshot::FORMAT_VERSION,
-        file,
-        bytes.len(),
-        to_hex(&rvpod_storage::manifest::sha256(bytes)),
-        info.emulator,
-        rvpod_snapshot::identity_of(&info.emulator),
-        (info.ram.pages * 4096) >> 20,
-        disks.join(", "),
-    ))
+    if let Some(c) = container {
+        descriptor["container"] = serde_json::json!({
+            "name": c.name,
+            "bundle": c.bundle,
+            "session": c.session,
+            "screen": base64(&c.screen),
+        });
+    }
+    let mut text = serde_json::to_string_pretty(&descriptor).map_err(|e| e.to_string())?;
+    text.push('\n');
+    Ok(text)
 }
 
 /// Standard base64, with padding: the descriptor's way of holding bytes.

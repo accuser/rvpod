@@ -23,6 +23,8 @@ rvpod-machine.workspace = true
 rvpod-storage.workspace = true
 rvpod-snapshot.workspace = true
 rvpod-agent-protocol.workspace = true
+# The snapshot's descriptor is JSON: written by a serialiser, not by hand.
+serde_json = "1"
 
 # The C zstd library compresses snapshots about a third smaller than the
 # pure-Rust encoder does (see rvpod-snapshot's `compress`). It is for the
