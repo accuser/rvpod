@@ -206,7 +206,8 @@ impl Registry {
                 Err(Failure::RateLimited(error)) if index + 1 < self.hosts.len() => {
                     eprintln!(
                         "rvpod: {} is rate limiting this address (429); trying {} for {repository}",
-                        self.hosts[index].base, self.hosts[index + 1].base
+                        self.hosts[index].base,
+                        self.hosts[index + 1].base
                     );
                     self.first.set(index + 1);
                     last = Some(error);

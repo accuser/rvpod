@@ -82,27 +82,39 @@ pub fn rerun_under_fakeroot(args: &[OsString]) -> Result<u8> {
 /// The tool `mke2fs`, from `MKE2FS`, the `PATH` or the places a user's `PATH`
 /// often leaves out.
 fn mke2fs() -> PathBuf {
-    if let Some(path) = std::env::var_os("MKE2FS") {
+    tool("MKE2FS", "mke2fs")
+}
+
+/// The tool `debugfs`, found as [`mke2fs`] is (`DEBUGFS` overrides).
+fn debugfs() -> PathBuf {
+    tool("DEBUGFS", "debugfs")
+}
+
+fn tool(variable: &str, name: &str) -> PathBuf {
+    if let Some(path) = std::env::var_os(variable) {
         return path.into();
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&path)
         .chain(["/usr/sbin", "/sbin"].map(PathBuf::from))
-        .map(|dir| dir.join("mke2fs"))
+        .map(|dir| dir.join(name))
         .find(|p| p.is_file())
-        .unwrap_or_else(|| PathBuf::from("mke2fs"))
+        .unwrap_or_else(|| PathBuf::from(name))
 }
 
 /// How big the tree is, as ext4 will count it.
 struct Measure {
     inodes: u64,
     blocks: u64,
+    /// The latest modification time of any node, in seconds.
+    latest: u64,
 }
 
 fn measure(tree: &Tree) -> Measure {
     let mut m = Measure {
         inodes: 0,
         blocks: 0,
+        latest: 0,
     };
     let mut seen = HashSet::new();
     let mut work = vec![ROOT];
@@ -111,6 +123,7 @@ fn measure(tree: &Tree) -> Measure {
             continue;
         }
         m.inodes += 1;
+        m.latest = m.latest.max(tree.node(id).meta.mtime);
         match &tree.node(id).kind {
             Kind::Dir(children) => {
                 // A directory entry is 8 bytes and the name, padded to 4.
@@ -355,6 +368,11 @@ fn build_in(
     fs::set_permissions(staging, fs::Permissions::from_mode(0o755)).map_err(io_at(staging))?;
 
     let measured = measure(tree);
+    // The two the layers say nothing of are given the same time as the rest
+    // (see [`stamp_times`]).
+    let built_at = measured.latest.max(1);
+    set_mtime(&config_path, built_at).map_err(io_at(&config_path))?;
+    set_mtime(staging, built_at).map_err(io_at(staging))?;
     let inodes = measured.inodes + 3; // the root, config.json and rootfs's parent
     let config_blocks = (config_json.len() as u64).div_ceil(BLOCK) + 1;
     let partial = private.join("image.part");
@@ -393,6 +411,10 @@ fn build_in(
             .arg("-E")
             .arg(format!("hash_seed={}", uuid_from(&options.identity)))
             .args(["-N", &(inodes + inodes / 8 + 64).to_string()])
+            // The superblock, and each inode's creation time, are stamped with
+            // the time of the build unless told otherwise.
+            .env("SOURCE_DATE_EPOCH", built_at.to_string())
+            .env("E2FSPROGS_FAKE_TIME", built_at.to_string())
             .arg("-d")
             .arg(staging)
             .arg(&partial)
@@ -400,6 +422,7 @@ fn build_in(
             .output()
             .map_err(|e| Error::Tool(format!("could not run mke2fs ({e}); install e2fsprogs")))?;
         if output.status.success() {
+            stamp_times(&partial, private, built_at, measured.inodes + 2)?;
             fs::rename(&partial, out).map_err(io_at(out))?;
             // (`private` is removed by the caller, with the staging in it.)
             return Ok(Report {
@@ -429,6 +452,51 @@ fn build_in(
         size_mib += size_mib / 4 + 2;
     }
     unreachable!("the last attempt returns")
+}
+
+/// Gives every inode of the disk the same change and access time, `time`.
+///
+/// `mke2fs -d` copies those two from the staging directory, where they are
+/// the moment the build wrote each file, and no process can set a change
+/// time. Left alone they would make every disk of the same image different,
+/// in every block of the inode tables, and so every rebuild's chunks new to
+/// whatever has published the last one's. `debugfs` writes them afterwards (and
+/// the inodes' checksums with them). `used` is how many inodes there are
+/// beyond the reserved ones, which `mke2fs` numbers from 11, and the root
+/// (2) is done as well.
+fn stamp_times(disk: &Path, private: &Path, time: u64, used: u64) -> Result<()> {
+    use std::fmt::Write as _;
+    let script = private.join("stamp.debugfs");
+    let mut commands = String::new();
+    for inode in std::iter::once(2).chain(11..=10 + used) {
+        for field in ["ctime", "atime"] {
+            let _ = writeln!(commands, "sif <{inode}> {field} @{time}");
+        }
+    }
+    fs::write(&script, commands).map_err(io_at(&script))?;
+    let output = Command::new(debugfs())
+        .arg("-w")
+        .arg("-f")
+        .arg(&script)
+        .arg(disk)
+        .env("E2FSPROGS_FAKE_TIME", time.to_string())
+        .output()
+        .map_err(|e| Error::Tool(format!("could not run debugfs ({e}); install e2fsprogs")))?;
+    // debugfs reports a command that failed on its standard output and still
+    // exits 0, so its words are the only evidence.
+    let said = String::from_utf8_lossy(&output.stdout);
+    let errors: Vec<&str> = said
+        .lines()
+        .filter(|l| l.contains("sif:") || l.contains("rror"))
+        .collect();
+    if !output.status.success() || !errors.is_empty() {
+        return Err(Error::Tool(format!(
+            "debugfs could not set the disk's times: {}{}",
+            errors.join("; "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -661,6 +729,46 @@ mod tests {
             check.status.success(),
             "{}",
             String::from_utf8_lossy(&check.stdout)
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The same tree is the same bytes, however long after and wherever it
+    /// is built: what makes a rebuilt image's chunks the ones already
+    /// published. (The staging directory's own times differ between builds:
+    /// the build clamps them.)
+    #[test]
+    fn the_same_tree_builds_the_same_disk_bytes() {
+        if needs_fakeroot() || !have("mke2fs") {
+            eprintln!(
+                "skipping: needs mke2fs, and root or fakeroot (run: fakeroot -- cargo test -p rvpod-oci disk)"
+            );
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("rvpod-oci-same-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let options = Options {
+            size_mib: None,
+            label: "rvpod-image".to_owned(),
+            identity: Digest::of(b"test"),
+        };
+        let mut disks = Vec::new();
+        for name in ["first", "second"] {
+            let image = dir.join(format!("{name}.ext4"));
+            build(&tree(), br#"{"ociVersion": "1.0.0"}"#, &image, &options).unwrap();
+            disks.push(fs::read(&image).unwrap());
+            // The second build's staging files are made a second later.
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+        }
+        assert!(
+            disks[0] == disks[1],
+            "two builds of one tree differ ({} bytes differ)",
+            disks[0]
+                .iter()
+                .zip(&disks[1])
+                .filter(|(a, b)| a != b)
+                .count()
         );
         fs::remove_dir_all(&dir).unwrap();
     }
