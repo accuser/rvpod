@@ -32,19 +32,16 @@ fn run(config: &str, mode: &str, args: &[&str]) -> Option<Vec<String>> {
     );
     std::fs::write(&source, config).unwrap();
     std::fs::write(&script, script_python()).unwrap();
-    let status = match Command::new("python3")
+    let Ok(status) = Command::new("python3")
         .arg("-I")
         .arg(&script)
         .args([&source, &target])
         .arg(mode)
         .args(args)
         .status()
-    {
-        Ok(status) => status,
-        Err(_) => {
-            eprintln!("skipping: no python3");
-            return None;
-        }
+    else {
+        eprintln!("skipping: no python3");
+        return None;
     };
     assert!(status.success());
     let out: serde_json::Value =
