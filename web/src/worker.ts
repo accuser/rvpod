@@ -16,6 +16,7 @@ import {
   type Adopted,
   type AgentLink,
   type AgentMessage,
+  ChannelFull,
   ContainerRun,
   type ContainerSpec,
 } from "./container.ts";
@@ -102,6 +103,15 @@ let agentLive = false;
 let wantedContainer: ContainerRequest | undefined;
 /** A container the snapshot had started, until a run takes it over. */
 let adopted: Adopted | undefined;
+/**
+ * What the agent said while no run was there to hear it (a restored machine's
+ * container is running before the page has asked for it). The agent counts
+ * the output it has sent and the page has not acknowledged, so dropping it
+ * would leave its window short for good. Kept for the run, in order, with a
+ * limit well above what a window of output or a session's few messages make.
+ */
+const unclaimed: AgentMessage[] = [];
+const UNCLAIMED_LIMIT = 4096;
 /** The container's conversation with the agent. */
 let run: ContainerRun | undefined;
 /** Something was sent to the agent since the last slice: the guest must run before it sleeps. */
@@ -203,14 +213,25 @@ function guard(act: () => void): void {
 
 /** The agent's requests, as the container's conversation sends them. */
 function agentLink(vm: WebVm): AgentLink {
+  // A full channel is the guest being slow to read, not a failed container:
+  // the run keeps what it was sending and tries again (`ContainerRun.retry`).
+  // The Rust side sends a request whole or not at all, so trying again is safe.
+  const send = (act: () => void): void => {
+    try {
+      act();
+    } catch (error) {
+      const message = String(error instanceof Error ? error.message : error);
+      throw message.includes("channel is full") ? new ChannelFull(message) : error;
+    }
+  };
   return {
-    run: (id, argv, timeoutMs) => vm.agentRun(id, argv.join("\0"), timeoutMs),
-    container: (id, name, bundle, rows, cols) => vm.agentContainer(id, name, bundle, rows, cols),
-    input: (id, session, data) => vm.agentInput(id, session, data),
-    outputTaken: (session, bytes) => vm.agentOutputTaken(session, bytes),
-    resize: (id, session, rows, cols) => vm.agentResize(id, session, rows, cols),
-    signal: (id, session, signal) => vm.agentSignal(id, session, signal),
-    containerKill: (id, name, signal) => vm.agentContainerKill(id, name, signal),
+    run: (id, argv, timeoutMs) => send(() => vm.agentRun(id, argv.join("\0"), timeoutMs)),
+    container: (id, name, bundle, rows, cols) => send(() => vm.agentContainer(id, name, bundle, rows, cols)),
+    input: (id, session, data) => send(() => vm.agentInput(id, session, data)),
+    outputTaken: (session, bytes) => send(() => vm.agentOutputTaken(session, bytes)),
+    resize: (id, session, rows, cols) => send(() => vm.agentResize(id, session, rows, cols)),
+    signal: (id, session, signal) => send(() => vm.agentSignal(id, session, signal)),
+    containerKill: (id, name, signal) => send(() => vm.agentContainerKill(id, name, signal)),
   };
 }
 
@@ -238,6 +259,8 @@ function startContainerIfWanted(vm: WebVm): void {
     taken,
   );
   guard(() => run?.begin(request.rows, request.cols));
+  // What the agent said before there was a run to say it to, in order.
+  for (const message of unclaimed.splice(0)) guard(() => run?.handle(message));
 }
 
 function isCustomSpec(spec: ContainerSpec): boolean {
@@ -283,8 +306,13 @@ function serveAgent(vm: WebVm): void {
         message = { kind: "done", id: vm.agentId() };
         break;
     }
-    if (message && run) guard(() => run?.handle(message));
+    if (!message) continue;
+    if (run) guard(() => run?.handle(message));
+    else if (unclaimed.length < UNCLAIMED_LIMIT) unclaimed.push(message);
   }
+  // The channel had no room for something the run sent: now that the guest has
+  // run, there may be.
+  if (run?.blocked) guard(() => run?.retry());
 }
 
 /** Yields to the event loop without the clamping `setTimeout` suffers. */

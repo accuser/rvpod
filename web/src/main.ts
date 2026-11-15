@@ -183,8 +183,17 @@ function describeStart(report: BootReport | undefined): void {
     }
   } else {
     element("start").textContent = coldNote(report.reason ?? "disabled", report.detail);
+    if (container) {
+      // Python's start-up is most of a minute of emulated work, and the
+      // terminal is blank until then: say so, and what to expect.
+      element("start").textContent += `. Python takes about ${COLD_PYTHON_NOTE} to start without a snapshot`;
+      document.body.dataset.coldContainer = "true";
+    }
   }
 }
+
+/** How long Python takes from a cold boot, as the page tells a visitor (measured: 2 minutes in CI). */
+const COLD_PYTHON_NOTE = "two minutes";
 
 /** The prompt, as the guest prints it, for the time-to-prompt figure. */
 const PROMPT = "rvpod# ";
@@ -430,7 +439,11 @@ resetButton.addEventListener("click", () => {
 });
 
 setState("booting");
-(container ? runPython() : vm.start())
+// `?run=manual` (a development page only: see params.ts) leaves the machine
+// unstarted, for a script to call `vm.runContainer` itself as the first thing
+// that is asked of a restored machine (tests/container.spec.ts).
+const manualRun = container && params.get("run") === "manual";
+(manualRun ? Promise.resolve() : container ? runPython() : vm.start())
   .then(() => {
     element("transport").textContent =
       vm.transport === "rings" ? "shared-memory rings" : "postMessage (not cross-origin isolated)";

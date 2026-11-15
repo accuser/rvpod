@@ -10,6 +10,7 @@ import {
   type AgentLink,
   BUNDLE_PATH,
   bundleArgv,
+  ChannelFull,
   ContainerRun,
   type ContainerSpec,
   INPUT_CHUNK,
@@ -203,4 +204,91 @@ test("a custom command replaces the adopted container: it is killed, then the bu
   run.handle({ kind: "sessionExited", session: 1, status: 137 });
   assert.deepEqual(kinds(sent), ["kill", "run"]);
   assert.deepEqual(h.seen.exited, [], "the old one's end is not this run's");
+});
+
+test("a kill while the adopted container is being cleared away ends the run instead of starting a new one", () => {
+  const { link, sent } = fake();
+  const h = hooks();
+  const run = new ContainerRun(link, { args: ["sh"] }, h.hooks, { session: 1, name: "image", bundle: BUNDLE_PATH, screen: none });
+  run.begin(24, 80);
+  run.kill();
+  run.handle({ kind: "exited", id: sent[0]?.[1] as number, status: 0, stdout: none, stderr: none });
+  run.handle({ kind: "sessionExited", session: 1, status: 137 });
+  assert.deepEqual(kinds(sent), ["kill"], "no bundle was made");
+  assert.deepEqual(h.seen.exited, [137]);
+  assert.equal(run.finished, true);
+});
+
+/** A link whose input, acknowledgements, resizes and kills throw `ChannelFull` while `full` is set. */
+function crowded() {
+  const state = { full: false };
+  const { link, sent } = fake();
+  const guarded = <T extends unknown[]>(send: (...args: T) => void) => (...args: T) => {
+    if (state.full) throw new ChannelFull("agent channel is full");
+    send(...args);
+  };
+  const crowdedLink: AgentLink = {
+    ...link,
+    input: guarded(link.input),
+    outputTaken: guarded(link.outputTaken),
+    resize: guarded(link.resize),
+    containerKill: guarded(link.containerKill),
+  };
+  return { state, link: crowdedLink, sent };
+}
+
+function runningCrowded() {
+  const c = crowded();
+  const h = hooks();
+  const run = new ContainerRun(c.link, {}, h.hooks);
+  run.begin(30, 100);
+  run.handle({ kind: "exited", id: c.sent[0]?.[1] as number, status: 0, stdout: none, stderr: none });
+  run.handle({ kind: "started", id: c.sent[1]?.[1] as number, session: 7 });
+  c.sent.length = 0;
+  return { run, ...c, ...h };
+}
+
+test("a full channel holds input, acknowledgements, a resize and a kill until there is room, and loses none", () => {
+  const { run, state, sent, seen } = runningCrowded();
+  state.full = true;
+  run.write(new TextEncoder().encode("1+1\n"));
+  run.acknowledge(10);
+  run.resize(40, 120);
+  run.kill();
+  assert.equal(sent.length, 0);
+  assert.deepEqual(seen.failed, [], "the container is still running");
+  assert.equal(run.running, true);
+  assert.equal(run.blocked, true);
+  state.full = false;
+  run.retry();
+  assert.equal(run.blocked, false);
+  assert.deepEqual(kinds(sent), ["resize", "outputTaken", "kill", "input"]);
+  assert.deepEqual(sent[0]?.slice(2), [7, 40, 120]);
+  assert.deepEqual(sent[1], ["outputTaken", 7, 10]);
+  assert.equal(new TextDecoder().decode(sent[3]?.[3] as Uint8Array), "1+1\n");
+  // And the input is not sent twice.
+  run.retry();
+  assert.equal(sent.length, 4);
+});
+
+test("input that finds the channel full is counted once it has gone, not before", () => {
+  const { run, state, sent } = runningCrowded();
+  state.full = true;
+  run.write(new Uint8Array(SESSION_WINDOW));
+  state.full = false;
+  run.retry();
+  assert.equal(sent.length, Math.ceil(SESSION_WINDOW / INPUT_CHUNK));
+  run.write(new Uint8Array([1]));
+  assert.equal(sent.length, Math.ceil(SESSION_WINDOW / INPUT_CHUNK), "the window is full: the byte waits");
+});
+
+test("an error that is not a full channel still ends the run", () => {
+  const { link, sent } = fake();
+  const failing: AgentLink = { ...link, input: () => { throw new Error("broken"); } };
+  const h = hooks();
+  const run = new ContainerRun(failing, {}, h.hooks);
+  run.begin(24, 80);
+  run.handle({ kind: "exited", id: sent[0]?.[1] as number, status: 0, stdout: none, stderr: none });
+  run.handle({ kind: "started", id: sent[1]?.[1] as number, session: 7 });
+  assert.throws(() => run.write(new Uint8Array([1])), /broken/);
 });

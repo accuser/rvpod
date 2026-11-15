@@ -432,6 +432,22 @@ export class RvpodVm {
           : `the machine was started with the image "${this.imageName}": stop() it first`,
       );
     }
+    // Refused here, before anything is started, with the reason: the guest
+    // would otherwise split an argument at a NUL (they travel joined by it),
+    // fail an `entrypoint` with nothing to run as "could not prepare the
+    // image", or truncate a size to 16 bits.
+    const args = options.args;
+    if (args?.some((arg) => typeof arg !== "string" || arg.includes("\0"))) {
+      throw new Error("an argument must be a string with no NUL character");
+    }
+    if (options.entrypoint && (args?.length ?? 0) === 0) {
+      throw new Error("entrypoint needs args: the command to run in place of the image's own");
+    }
+    for (const [name, value] of [["rows", options.rows], ["cols", options.cols]] as const) {
+      if (value !== undefined && (!Number.isInteger(value) || value < 1 || value > 65535)) {
+        throw new Error(`${name} must be a whole number from 1 to 65535, not ${String(value)}`);
+      }
+    }
     const env = Object.entries(options.env ?? {}).map(([name, value]) => {
       if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || /[\r\n\0]/.test(value)) {
         throw new Error(`the environment variable ${JSON.stringify(name)} cannot be set`);

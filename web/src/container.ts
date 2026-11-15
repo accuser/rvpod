@@ -34,7 +34,15 @@ export const DEFAULT_COLS = 80;
 /** `SIGKILL`, which a container's first process cannot ignore. */
 const SIGKILL = 9;
 
-/** What the conversation sends. Each call is one request to the agent. */
+/**
+ * What a link throws when the agent's channel has no room for a request. It
+ * is not a failure of the container: the guest is running, and has only to
+ * take what is there. The conversation keeps what it was sending and tries
+ * again (see [`ContainerRun.retry`]).
+ */
+export class ChannelFull extends Error {}
+
+/** What the conversation sends. Each call is one request to the agent. Any may throw [`ChannelFull`]. */
 export interface AgentLink {
   run(id: number, argv: string[], timeoutMs: number): void;
   container(id: number, name: string, bundle: string, rows: number, cols: number): void;
@@ -115,7 +123,16 @@ export class ContainerRun {
   private readonly hooks: ContainerHooks;
   private readonly spec: ContainerSpec;
   private readonly adopted?: Adopted;
+  /** A kill was asked for before there was a container to kill. */
   private killRequested = false;
+  /** Output taken by the page, not yet told to the agent (its channel was full). */
+  private ackOwed = 0;
+  /** A terminal size not yet sent (the channel was full). */
+  private resizeOwed = false;
+  /** A kill not yet sent (the channel was full). */
+  private killOwed = false;
+  /** Something is waiting for room in the agent's channel: [`ContainerRun.retry`] sends it. */
+  private blockedOnChannel = false;
   /** Bytes of the terminal's old contents that were shown again: the agent never sent these, so they are not acknowledged. */
   private replayed = 0;
   /** While clearing the adopted container: `crun kill` has answered, and its session has ended. */
@@ -157,7 +174,7 @@ export class ContainerRun {
       this.hooks.started();
       // The program is already running at a terminal of another size: tell it
       // the real one (it redraws on SIGWINCH), and show what it had shown.
-      this.link.resize(this.id(), this.session, rows, cols);
+      this.resize(rows, cols);
       if (this.adopted.screen.length > 0) {
         this.replayed = this.adopted.screen.length;
         this.hooks.output(this.adopted.screen.slice());
@@ -173,9 +190,17 @@ export class ContainerRun {
     this.bundle();
   }
 
-  /** Both halves of the old container's end are in: make the new bundle. */
+  /** Both halves of the old container's end are in: make the new bundle, unless it was killed meanwhile. */
   private clearedMaybe(): void {
-    if (this.killAnswered && this.oldEnded) this.bundle();
+    if (!this.killAnswered || !this.oldEnded) return;
+    if (this.killRequested) {
+      // Asked to stop while the old one was being cleared away: there is
+      // nothing to start. Ended as a `SIGKILL` ends a program.
+      this.phase = "ended";
+      this.hooks.exited(128 + SIGKILL);
+      return;
+    }
+    this.bundle();
   }
 
   private id(): number {
@@ -215,7 +240,7 @@ export class ContainerRun {
         this.session = message.session;
         this.phase = "running";
         this.hooks.started();
-        if (this.killRequested) this.link.containerKill(this.id(), CONTAINER_NAME, SIGKILL);
+        if (this.killRequested) this.kill();
         this.pump();
         return true;
       case "failed":
@@ -262,9 +287,48 @@ export class ContainerRun {
     while (this.pending.length > 0 && this.inFlight < SESSION_WINDOW) {
       const room = Math.min(SESSION_WINDOW - this.inFlight, INPUT_CHUNK, this.pending.length);
       const chunk = this.pending.slice(0, room);
+      try {
+        this.link.input(this.id(), this.session, chunk);
+      } catch (error) {
+        if (!(error instanceof ChannelFull)) throw error;
+        // Not sent: it stays where it is, to go when there is room.
+        this.blockedOnChannel = true;
+        return;
+      }
       this.pending = this.pending.subarray(room);
       this.inFlight += chunk.length;
-      this.link.input(this.id(), this.session, chunk);
+    }
+  }
+
+  /** Whether something waits for room in the agent's channel, so that [`ContainerRun.retry`] is due. */
+  get blocked(): boolean {
+    return this.blockedOnChannel;
+  }
+
+  /**
+   * Sends again what the channel had no room for: the terminal's size, the
+   * acknowledgements, the kill and the typed input, in that order. The
+   * worker calls it after every slice the guest has run while [`blocked`] is
+   * true, so a full channel costs a slice, not the container.
+   */
+  retry(): void {
+    this.blockedOnChannel = false;
+    if (this.phase !== "running") return;
+    if (this.resizeOwed) this.resize(this.rows, this.cols);
+    this.flushAcknowledgements();
+    if (this.killOwed) this.kill();
+    this.pump();
+  }
+
+  /** Tells the agent of output the page has taken, if it has not been told. */
+  private flushAcknowledgements(): void {
+    if (this.ackOwed <= 0 || this.session === 0) return;
+    try {
+      this.link.outputTaken(this.session, this.ackOwed);
+      this.ackOwed = 0;
+    } catch (error) {
+      if (!(error instanceof ChannelFull)) throw error;
+      this.blockedOnChannel = true;
     }
   }
 
@@ -275,25 +339,55 @@ export class ContainerRun {
     this.replayed -= owed;
     bytes -= owed;
     if (this.session === 0 || bytes <= 0) return;
-    this.link.outputTaken(this.session, bytes);
+    this.ackOwed += bytes;
+    this.flushAcknowledgements();
   }
 
   /** The terminal's size has changed. */
   resize(rows: number, cols: number): void {
     this.rows = rows;
     this.cols = cols;
-    if (this.phase === "running") this.link.resize(this.id(), this.session, rows, cols);
+    if (this.phase !== "running") return;
+    try {
+      this.link.resize(this.id(), this.session, rows, cols);
+      this.resizeOwed = false;
+    } catch (error) {
+      if (!(error instanceof ChannelFull)) throw error;
+      this.resizeOwed = true;
+      this.blockedOnChannel = true;
+    }
   }
 
   /** Signals the program (`SIGINT` is also what `^C` types, so this is for the others). */
   signal(signal: number): void {
-    if (this.phase === "running") this.link.signal(this.id(), this.session, signal);
+    if (this.phase !== "running") return;
+    try {
+      this.link.signal(this.id(), this.session, signal);
+    } catch (error) {
+      // A signal that cannot be sent now is not worth sending late: `^C` is
+      // typed, and `kill` is kept.
+      if (!(error instanceof ChannelFull)) throw error;
+    }
   }
 
-  /** Kills the container. If it has not started yet, as soon as it has. */
+  /**
+   * Kills the container. If it has not started yet (it is being cleared
+   * away, bundled or started), as soon as it has, or, if it was being cleared,
+   * instead of starting it.
+   */
   kill(): void {
-    if (this.phase === "running") this.link.containerKill(this.id(), CONTAINER_NAME, SIGKILL);
-    else if (this.phase === "starting" || this.phase === "bundling") this.killRequested = true;
+    if (this.phase === "running") {
+      try {
+        this.link.containerKill(this.id(), CONTAINER_NAME, SIGKILL);
+        this.killOwed = false;
+      } catch (error) {
+        if (!(error instanceof ChannelFull)) throw error;
+        this.killOwed = true;
+        this.blockedOnChannel = true;
+      }
+    } else if (this.phase === "clearing" || this.phase === "starting" || this.phase === "bundling") {
+      this.killRequested = true;
+    }
   }
 
   private fail(message: string): void {

@@ -91,6 +91,8 @@ test("Python cold: the guest boots, the image is bundled and the REPL starts", a
   const came = await replUp(page);
   expect(came.start).toBe("cold");
   expect(came.reason).toBe("disabled");
+  // The page says what to expect, rather than leaving a blank terminal.
+  expect(came.note).toContain("Python takes about two minutes");
   await page.locator("#terminal").click();
   await evaluate(page, "6*7", "42");
   expect(seen.count("/assets/Image")).toBe(1);
@@ -154,6 +156,94 @@ test("runContainer takes arguments and an environment, after the REPL has exited
   });
   expect(out.status).toBe(0);
   expect(out.text).toContain("got hello 42");
+});
+
+type Demo = { rvpodDemo: { vm: import("../src/vm.ts").RvpodVm } };
+
+/**
+ * The first thing a user of the API will try: the machine comes up from the
+ * snapshot with the REPL already running, and the first `runContainer` asks for
+ * a command of its own. The REPL is killed, its bundle taken apart (the guest's
+ * `rvpod-image-bundle` waits for the mounts to be free) and made again with the
+ * command and environment, and the new container runs. The REPL is not exited
+ * first, as the test above does. Then the image's own command runs again on
+ * the same machine, on a bundle made a second time over.
+ */
+test("runContainer with a command and an environment, as the first request of a restored machine", async ({ page }) => {
+  test.setTimeout(300_000);
+  const seen = watch(page);
+  await page.goto("/?machine=python&run=manual");
+  const first = await page.evaluate(async () => {
+    const demo = (window as unknown as Demo).rvpodDemo;
+    const session = await demo.vm.runContainer({
+      image: "python",
+      args: ["python3", "-c", "import os; print('got', os.environ['GREETING'], 6 * 7)"],
+      entrypoint: true,
+      env: { GREETING: "hello" },
+    });
+    const text: string[] = [];
+    const decoder = new TextDecoder();
+    session.onData((data) => text.push(decoder.decode(data)));
+    const status = await session.exited;
+    return { status, text: text.join("") };
+  });
+  expect(first.text).toContain("got hello 42");
+  expect(first.status).toBe(0);
+  // It was the snapshot's machine, not a cold boot.
+  expect(await page.evaluate(() => document.body.dataset.start)).toBe("restored");
+  expect(seen.count("/assets/Image")).toBe(0);
+
+  // And again, on the same machine: the bundle is made over the one before
+  // it, with another command and variable, and the old container is gone.
+  const second = await page.evaluate(async () => {
+    const demo = (window as unknown as Demo).rvpodDemo;
+    const session = await demo.vm.runContainer({
+      image: "python",
+      args: ["python3", "-c", "import os; print(os.environ['GREETING'] + '!')"],
+      env: { GREETING: "again" },
+    });
+    const text: string[] = [];
+    const decoder = new TextDecoder();
+    session.onData((data) => text.push(decoder.decode(data)));
+    const status = await session.exited;
+    return { status, text: text.join("") };
+  });
+  expect(second.text).toContain("again!");
+  expect(second.status).toBe(0);
+  expect(seen.errors).toEqual([]);
+});
+
+test("runContainer refuses what the guest could not take, before it starts anything", async ({ page }) => {
+  await page.goto("/?machine=python&run=manual");
+  const refusals = await page.evaluate(async () => {
+    const vm = (window as unknown as Demo).rvpodDemo.vm;
+    const attempts: Array<Parameters<typeof vm.runContainer>[0]> = [
+      { image: "python", args: ["python3", "-c", "a\0b"] },
+      { image: "python", entrypoint: true },
+      { image: "python", entrypoint: true, args: [] },
+      { image: "python", rows: 0 },
+      { image: "python", cols: 70000 },
+      { image: "python", rows: 24.5 },
+      { image: "python", env: { "A B": "1" } },
+    ];
+    const said: string[] = [];
+    for (const options of attempts) {
+      try {
+        await vm.runContainer(options);
+        said.push("started");
+      } catch (error) {
+        said.push(String(error));
+      }
+    }
+    return said;
+  });
+  expect(refusals[0]).toContain("NUL");
+  expect(refusals[1]).toContain("entrypoint needs args");
+  expect(refusals[2]).toContain("entrypoint needs args");
+  expect(refusals[3]).toContain("rows must be");
+  expect(refusals[4]).toContain("cols must be");
+  expect(refusals[5]).toContain("rows must be");
+  expect(refusals[6]).toContain("cannot be set");
 });
 
 test("a container on a machine started with another image is refused, with the reason", async ({ page }) => {
