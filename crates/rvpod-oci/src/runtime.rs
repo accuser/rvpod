@@ -200,6 +200,15 @@ pub fn working_dir(image: &ImageConfig) -> String {
     }
 }
 
+/// The annotations in `config.json` that keep the image's Entrypoint and Cmd
+/// apart (each a JSON array of strings, in a string, as annotations are
+/// strings), because `process.args` has them joined. The guest's
+/// `rvpod-image-bundle` uses them so that arguments replace the Cmd, as
+/// `docker run IMAGE ARG...` does, and not the Entrypoint with it.
+pub const ANNOTATION_ENTRYPOINT: &str = "uk.co.agilearn.rvpod.entrypoint";
+/// See [`ANNOTATION_ENTRYPOINT`].
+pub const ANNOTATION_CMD: &str = "uk.co.agilearn.rvpod.cmd";
+
 /// crun's `config.json` for `image`, with the root filesystem `tree`
 /// (which users and groups are resolved in), the container's `hostname` and
 /// its cgroup `limits`.
@@ -235,8 +244,13 @@ pub fn config_json(
     if !user.additional_gids.is_empty() {
         process_user["additionalGids"] = json!(user.additional_gids);
     }
+    let list = |l: &Option<Vec<String>>| json!(l.clone().unwrap_or_default()).to_string();
     Ok(json!({
         "ociVersion": "1.0.0",
+        "annotations": {
+            ANNOTATION_ENTRYPOINT: list(&run.entrypoint),
+            ANNOTATION_CMD: list(&run.cmd),
+        },
         "process": {
             "terminal": true,
             "user": process_user,
@@ -343,8 +357,15 @@ mod tests {
             string_list(&both["process"]["args"]),
             ["/entry.sh", "--flag", "python3"]
         );
+        let notes = |v: &Value, key: &str| -> Vec<String> {
+            serde_json::from_str(v["annotations"][key].as_str().unwrap()).unwrap()
+        };
+        assert_eq!(notes(&both, ANNOTATION_ENTRYPOINT), ["/entry.sh", "--flag"]);
+        assert_eq!(notes(&both, ANNOTATION_CMD), ["python3"]);
         let cmd = cfg(r#"{"config": {"Cmd": ["python3"], "Entrypoint": null}}"#).unwrap();
         assert_eq!(string_list(&cmd["process"]["args"]), ["python3"]);
+        assert!(notes(&cmd, ANNOTATION_ENTRYPOINT).is_empty());
+        assert_eq!(notes(&cmd, ANNOTATION_CMD), ["python3"]);
         let none = cfg(r#"{"config": {}}"#).unwrap_err();
         assert!(
             none.to_string().contains("neither an Entrypoint nor a Cmd"),
