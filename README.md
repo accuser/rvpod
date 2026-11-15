@@ -336,7 +336,7 @@ crun run --bundle "$(rvpod-image-bundle)" py                                    
 `rvpod image build <ref> --out FILE [--size MIB] [--platform OS/ARCH] [--cache DIR]
 [--max-layer-mib N] [--max-image-mib N] [--precompile [--kernel FILE] [--root-disk FILE]]` needs `e2fsprogs` and, unless it runs as root, `fakeroot` (it runs itself again
 under it). `rvpod image resolve <ref>` prints the digest of the `linux/riscv64`
-manifest a reference resolves to, and `rvpod image digest <ref>` the digest of
+manifest a reference resolves to, and `rvpod image digest <ref> [--primary-only]` the digest of
 whatever the reference names now, by a HEAD request (which Docker Hub does not
 count against its pull limits): CI keys its cache on that. The build logs every
 digest it resolves, and prints the manifest's last, alone. To pin an image,
@@ -431,9 +431,10 @@ REPL starts without compiling anything:
 2. The guest the `linux` command boots (`target/linux/Image` and
    `rootfs.ext4`, or `--kernel` and `--root-disk`) is started with that disk
    read-only as `/dev/vdb` and an empty scratch disk as `/dev/vdc`. The agent runs
-   `rvpod-image-bundle` with the compile as the container's command:
-   `python3 -m compileall -q -j1 --invalidation-mode unchecked-hash
-   /usr/local/lib/python3.N`.
+   `rvpod-image-bundle` with the compile as the container's command: the
+   image's `python3` running `compileall.compile_dir` over
+   `/usr/local/lib/python3.N` (one process, quiet, the library as
+   `unchecked-hash` and its `site-packages` as `checked-hash`; see below).
 3. The compile writes into the overlay's upper layer (memory), and `tar` copies
    its `.pyc` files to the scratch disk.
 4. The host reads that archive, keeps only regular, non-empty
@@ -451,10 +452,29 @@ guest, the guest's output is a list of files that the host can check, and the
 host still writes the one disk the one way. The cost is a second write of the
 tree (the scratch disk).
 
-`unchecked-hash` means Python never looks at the source's modification time or
-size: the disk is read-only and the `.py` files are the ones that were compiled,
-so there is nothing to go stale, and the check is time saved. Marshal output is
-deterministic, so the same image and the same Python give the same `.pyc` bytes.
+The bytecode carries a hash of its source and no timestamp, which is what makes
+it deterministic and independent of the build's clock. Two kinds are written
+(`rvpod_oci::precompile::command`):
+
+- The standard library is `unchecked-hash`: Python never compares the bytecode
+  with its source, which saves reading the source on every import. The library is
+  not something a container normally changes. **The consequence**: if anything in a
+  running container rewrites a `.py` file of the standard library in place
+  (a patch, say) without removing its `__pycache__` entry, the old bytecode is
+  used and Python does not notice. Python's own tools do not do that to the
+  library; if you do, delete the `.pyc` as well.
+- `site-packages` is `checked-hash`: Python hashes the source when it imports
+  a module and recompiles if the bytecode is not for it, so a reinstalled or
+  patched package works. The cost is one read and hash of the source per import,
+  and the REPL imports nothing from there: the prompt still comes after 753
+  million instructions, as it did with every file `unchecked-hash`. The disk is
+  as deterministic as before.
+
+Marshal output is deterministic, so the same image and the same Python give the
+same `.pyc` bytes.
+
+A build that is killed part-way leaves its scratch disk, `.rvpod-precompile-*`,
+beside `--out` (a normal exit or error removes it); it can be deleted.
 
 The compile is the slow part of the build (it is the whole of Python's library
 run through Python's compiler at emulator speed: for `python:3-alpine`, 1098 modules and 19 MiB of bytecode in 33 billion instructions, about 17 minutes of a release build), and is run once
@@ -485,8 +505,18 @@ request on `mirror.gcr.io`, Google's public mirror of Docker Hub, and keeps usin
 the mirror for the rest of the run. Only a `429` moves to the mirror (a `404`
 or a `401` from the registry is the answer), the registry's token is never sent
 to the mirror, and every blob and manifest is still checked against the digest
-asked for, so a mirror can only fail, not substitute. Images from other
-registries are not affected.
+asked for, so a mirror can only fail, not substitute. A `429` from the token
+service (`auth.docker.io`, which has limits of its own) counts the same.
+The mirror holds only what has been pulled through it, so a `404` from the mirror
+is tried again on the registry (and the mirror stays first for the next
+request). Errors name the host that sent them. Images from other registries are
+not affected.
+
+A mirror may hold a tag from before the registry moved it. A digest never
+changes, but what a tag names does, so `rvpod image digest` (which names CI's
+cache) says so on stderr when only the mirror answered, and `--primary-only`
+(which CI passes) makes it an error: a cache is never keyed on a digest that may
+be stale.
 
 #### In the guest
 
