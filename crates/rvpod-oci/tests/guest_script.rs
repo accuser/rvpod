@@ -93,3 +93,40 @@ fn an_image_without_an_entrypoint_runs_just_the_arguments() {
     let old = r#"{"process": {"args": ["python3"]}}"#;
     assert_eq!(run(old, "cmd", &["sh"]).unwrap(), ["sh"]);
 }
+
+/// `--env NAME=VALUE`: added, or replacing the image's variable of that name,
+/// and the command left as it was when there are no arguments.
+#[test]
+fn environment_is_added_or_replaced_and_the_command_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let (source, target, script) = (
+        dir.path().join("in.json"),
+        dir.path().join("out.json"),
+        dir.path().join("args.py"),
+    );
+    std::fs::write(
+        &source,
+        r#"{"process": {"args": ["python3"], "env": ["PATH=/bin", "A=1"]}}"#,
+    )
+    .unwrap();
+    std::fs::write(&script, script_python()).unwrap();
+    let Ok(status) = Command::new("python3")
+        .arg("-I")
+        .arg(&script)
+        .args([&source, &target])
+        .arg("cmd")
+        .env("RVPOD_ENV", "A=2\nB=x=y\n")
+        .status()
+    else {
+        eprintln!("skipping: no python3");
+        return;
+    };
+    assert!(status.success());
+    let out: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(target).unwrap()).unwrap();
+    assert_eq!(out["process"]["args"], serde_json::json!(["python3"]));
+    assert_eq!(
+        out["process"]["env"],
+        serde_json::json!(["PATH=/bin", "A=2", "B=x=y"])
+    );
+}

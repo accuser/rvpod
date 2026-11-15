@@ -1,5 +1,5 @@
 #!/bin/sh
-# rvpod-image-bundle [DEV [DIR]] [--entrypoint] [-- ARG...]: makes an OCI
+# rvpod-image-bundle [DEV [DIR]] [--env NAME=VALUE]... [--entrypoint] [-- ARG...]: makes an OCI
 # bundle from the disk `rvpod image build` made, and prints the bundle's path.
 #
 # The disk (default /dev/vdb) holds config.json and rootfs/ on an ext4
@@ -20,7 +20,10 @@
 # Entrypoint stays and ARG... replaces its Cmd, so the process runs
 # "Entrypoint ARG...". An image without an Entrypoint runs just ARG...
 # With --entrypoint, ARG... is the whole command and the image's Entrypoint
-# is dropped, as `docker run --entrypoint` does. (The disk's config.json
+# is dropped, as `docker run --entrypoint` does. `--env NAME=VALUE` adds to the
+# container's environment, or replaces the image's variable of that name, as
+# `docker run -e` does (it may be given more than once; a value has no newline).
+# (The disk's config.json
 # keeps the two apart in annotations, uk.co.agilearn.rvpod.entrypoint and
 # .cmd, JSON arrays in strings; a disk without them is treated as having no
 # Entrypoint.) With no ARG..., the image's own command runs.
@@ -31,7 +34,7 @@
 set -eu
 
 usage() {
-    echo "usage: rvpod-image-bundle [DEV [DIR]] [--entrypoint] [-- ARG...]" >&2
+    echo "usage: rvpod-image-bundle [DEV [DIR]] [--env NAME=VALUE]... [--entrypoint] [-- ARG...]" >&2
     exit 64
 }
 
@@ -39,10 +42,21 @@ dev=/dev/vdb
 dir=/run/image
 mode=cmd
 positional=0
+envs=
 while [ $# -gt 0 ]; do
     case $1 in
         --) shift; break ;;
         --entrypoint) mode=entrypoint ;;
+        --env)
+            [ $# -ge 2 ] || usage
+            case $2 in
+                [A-Za-z_]*=*) ;;
+                *) echo "rvpod-image-bundle: --env needs NAME=VALUE, not '$2'" >&2; exit 64 ;;
+            esac
+            envs="$envs$2
+"
+            shift
+            ;;
         -*) usage ;;
         *)
             case $positional in
@@ -84,9 +98,10 @@ mount -t overlay overlay \
     -o "lowerdir=$dir/lower/rootfs,upperdir=$dir/upper,workdir=$dir/work" \
     "$dir/bundle/rootfs"
 
-if [ $# -gt 0 ]; then
-    python3 - "$dir/lower/config.json" "$dir/bundle/config.json" "$mode" "$@" << 'PY'
+if [ $# -gt 0 ] || [ -n "$envs" ]; then
+    RVPOD_ENV=$envs python3 - "$dir/lower/config.json" "$dir/bundle/config.json" "$mode" "$@" << 'PY'
 import json
+import os
 import sys
 
 source, target, mode, *args = sys.argv[1:]
@@ -95,7 +110,14 @@ with open(source) as f:
 notes = config.get("annotations", {})
 entrypoint = json.loads(notes.get("uk.co.agilearn.rvpod.entrypoint", "[]"))
 # `docker run IMAGE ARG...` replaces the Cmd; `--entrypoint` replaces both.
-config["process"]["args"] = args if mode == "entrypoint" else entrypoint + args
+if args:
+    config["process"]["args"] = args if mode == "entrypoint" else entrypoint + args
+# `docker run -e`: a variable of the same name is replaced, others are added.
+env = config["process"].get("env", [])
+for entry in os.environ.get("RVPOD_ENV", "").splitlines():
+    name = entry.split("=", 1)[0]
+    env = [e for e in env if e.split("=", 1)[0] != name] + [entry]
+config["process"]["env"] = env
 with open(target, "w") as f:
     json.dump(config, f, indent=2)
 PY
