@@ -496,6 +496,68 @@ fn stamp_times(disk: &Path, private: &Path, time: u64, used: u64) -> Result<()> 
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
+    check_stamped(disk, time, used)
+}
+
+/// Asks the disk what [`stamp_times`] did, because the range of inodes it
+/// stamps is arithmetic (`mke2fs` numbers the files from 11 on, one after
+/// another) and not something it was told: if a different `mke2fs` numbered
+/// them otherwise, a missed inode would only show as a disk that differs from
+/// one built a second later, long after the build. Here it fails the build.
+///
+/// The disk's inodes in use (by its own count: the ten the format reserves
+/// and the files) must be no more than were stamped, the last of them (taken
+/// to be numbered one after another) must be a real inode with the time, and
+/// the one after it must be unused. Stamping a few more than there are is
+/// harmless, and happens (special files `mke2fs` does not make); stamping
+/// fewer is what this is for. The root's inode is checked by its time too.
+fn check_stamped(disk: &Path, time: u64, used: u64) -> Result<()> {
+    let ask = |command: String| -> Result<String> {
+        let output = Command::new(debugfs())
+            .arg("-R")
+            .arg(command)
+            .arg(disk)
+            .output()
+            .map_err(|e| Error::Tool(format!("could not run debugfs ({e}); install e2fsprogs")))?;
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+    let stamped = 10 + used;
+    let said = ask("stats".to_owned())?;
+    let number = |label: &str| {
+        said.lines()
+            .find_map(|l| l.strip_prefix(label))
+            .and_then(|rest| rest.trim().parse::<u64>().ok())
+    };
+    let (Some(total), Some(free)) = (number("Inode count:"), number("Free inodes:")) else {
+        return Err(Error::Tool(
+            "debugfs did not say how many inodes the disk has in use".to_owned(),
+        ));
+    };
+    let in_use = total.saturating_sub(free);
+    if in_use > stamped {
+        return Err(Error::Tool(format!(
+            "the disk has {in_use} inodes in use, and only {stamped} had their times set: mke2fs numbered the files differently from what the build assumes"
+        )));
+    }
+    let hex = format!("0x{:08x}:", time & 0xffff_ffff);
+    for inode in [2, in_use] {
+        let said = ask(format!("stat <{inode}>"))?;
+        let has = |field: &str| {
+            said.lines()
+                .any(|l| l.trim_start().starts_with(field) && l.contains(&hex))
+        };
+        if said.contains("bad type") || !has("ctime:") || !has("atime:") {
+            return Err(Error::Tool(format!(
+                "inode {inode} of the disk does not have the build's time after debugfs set it"
+            )));
+        }
+    }
+    if !ask(format!("stat <{}>", in_use + 1))?.contains("bad type") {
+        return Err(Error::Tool(format!(
+            "inode {} of the disk is in use, past the files counted: mke2fs numbered the files differently from what the build assumes",
+            in_use + 1
+        )));
+    }
     Ok(())
 }
 

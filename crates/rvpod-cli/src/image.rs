@@ -23,6 +23,8 @@ struct Args {
     /// The guest to do it in (see [`Guest`]).
     kernel: Option<String>,
     root_disk: Option<String>,
+    /// `digest --primary-only`: fail rather than take the mirror's word.
+    primary_only: bool,
 }
 
 /// A positive number of MiB, as bytes.
@@ -45,6 +47,7 @@ fn parse(mut args: impl Iterator<Item = String>, build: bool) -> Result<Args, St
         precompile: false,
         kernel: None,
         root_disk: None,
+        primary_only: false,
     };
     let value = |args: &mut dyn Iterator<Item = String>, flag: &str| {
         args.next().ok_or_else(|| format!("{flag} needs a value"))
@@ -70,6 +73,7 @@ fn parse(mut args: impl Iterator<Item = String>, build: bool) -> Result<Args, St
             "--precompile" if build => parsed.precompile = true,
             "--kernel" if build => parsed.kernel = Some(value(&mut args, "--kernel")?),
             "--root-disk" if build => parsed.root_disk = Some(value(&mut args, "--root-disk")?),
+            "--primary-only" if !build => parsed.primary_only = true,
             "--platform" => {
                 parsed.platform =
                     Platform::parse(&value(&mut args, "--platform")?).map_err(|e| e.to_string())?;
@@ -111,7 +115,7 @@ fn cache_dir(arg: Option<&str>) -> Result<PathBuf, String> {
 /// `rvpod image build <ref> --out FILE [--size MIB] [--platform P] [--cache DIR]
 /// [--max-layer-mib N] [--max-image-mib N] [--precompile [--kernel FILE] [--root-disk FILE]]`,
 /// `rvpod image resolve <ref> [--platform P] [--cache DIR]` and
-/// `rvpod image digest <ref>`.
+/// `rvpod image digest <ref> [--primary-only]`.
 pub fn run(mut args: impl Iterator<Item = String>) -> Result<ExitCode, String> {
     match args.next().as_deref() {
         Some("build") => build(args),
@@ -122,15 +126,34 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<ExitCode, String> {
     }
 }
 
-/// `rvpod image digest <ref>`: the digest of what the reference names now
-/// (the index's, for a multi-platform image), from a HEAD request, which
-/// Docker Hub does not count against its pull limits. For naming a cache.
+/// `rvpod image digest <ref> [--primary-only]`: the digest of what the
+/// reference names now (the index's, for a multi-platform image), from a HEAD
+/// request, which Docker Hub does not count against its pull limits. For
+/// naming a cache.
+///
+/// If the registry refused with `429` and the mirror answered, the digest may
+/// be of a tag the registry has since moved (a mirror keeps what it was
+/// asked for). That is said on stderr, loudly; with `--primary-only` (which CI
+/// passes, so that a cache is never keyed on a stale digest) it is an error.
 fn digest(args: impl Iterator<Item = String>) -> Result<ExitCode, String> {
     let args = parse(args, false)?;
     let image = Reference::parse(&args.reference).map_err(|e| e.to_string())?;
-    let digest = Registry::new(&image)
-        .top_digest(&image)
-        .map_err(|e| e.to_string())?;
+    let registry = Registry::new(&image);
+    let digest = registry.top_digest(&image).map_err(|e| e.to_string())?;
+    if registry.using_mirror() {
+        if args.primary_only {
+            return Err(format!(
+                "{} resolved through the mirror, which may hold a tag the registry has since moved; \
+                 not using {digest} (--primary-only). Try again later, or pin the image by digest",
+                args.reference
+            ));
+        }
+        eprintln!(
+            "rvpod: WARNING: {} was resolved through the mirror, not the registry: {digest} may be \
+             stale, and a cache named by it may be of an older image",
+            args.reference
+        );
+    }
     println!("{digest}");
     Ok(ExitCode::SUCCESS)
 }
@@ -214,7 +237,7 @@ fn precompile_python(
     let dirs = python::python_dirs(&prepared.tree);
     if dirs.is_empty() {
         return Err(
-            "--precompile is for an image with Python (/usr/local/lib/python3.N or /usr/lib/python3.N), and this has none"
+            "--precompile is for an image with Python (/usr/local/lib/python3.N or /usr/lib/python3.N), and this has none (for an image without Python, leave out --precompile; scripts/build-image.sh takes PRECOMPILE=0)"
                 .to_owned(),
         );
     }
