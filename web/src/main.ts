@@ -10,6 +10,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 
+import type { ContainerSession } from "./vm.ts";
 import type { BootReport, DiskInfo, Stats } from "./protocol.ts";
 import { resolveParams } from "./params.ts";
 import { probeTimedWaits } from "./ring.ts";
@@ -18,7 +19,37 @@ import { RvpodVm } from "./vm.ts";
 
 declare global {
   interface Window {
-    rvpodDemo?: { term: Terminal; vm: RvpodVm; probeTimedWaits: typeof probeTimedWaits };
+    rvpodDemo?: {
+      /** The main terminal: the Alpine shell, or the container. */
+      term: Terminal;
+      /** The serial console's terminal: the same as `term` for the Alpine shell, a second pane for a container. */
+      consoleTerm: Terminal;
+      vm: RvpodVm;
+      session?: ContainerSession;
+      probeTimedWaits: typeof probeTimedWaits;
+    };
+  }
+}
+
+/** What the page runs: the Alpine shell, or an image's container. */
+type MachineChoice = "alpine" | "python";
+const MACHINE_KEY = "rvpod.machine";
+
+/** The remembered choice. Storage can be missing or throw (private windows, blocked site data). */
+function rememberedMachine(): MachineChoice | undefined {
+  try {
+    const value = localStorage.getItem(MACHINE_KEY);
+    return value === "python" || value === "alpine" ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function remember(choice: MachineChoice): void {
+  try {
+    localStorage.setItem(MACHINE_KEY, choice);
+  } catch {
+    // Not remembered; the next visit starts with the default.
   }
 }
 
@@ -96,6 +127,12 @@ const snapshotParam = params.get("snapshot");
 const SNAPSHOT_ENABLED = snapshotParam !== "off";
 const SNAPSHOT_URL =
   snapshotParam && snapshotParam !== "off" ? snapshotParam : under("snapshot/snapshot.json", "/snapshot/snapshot.json");
+/**
+ * The Python image's disk, chunked (`scripts/build-image-web.sh`), and the
+ * snapshot taken with it and its REPL running, beside it.
+ */
+const IMAGE_MANIFEST_URL = params.get("image") ?? under("images/python/manifest.json", "/image/manifest.json");
+const IMAGE_SNAPSHOT_URL = new URL("snapshot/snapshot.json", new URL(IMAGE_MANIFEST_URL, location.href)).href;
 const DISK_CMDLINE = "console=ttyS0 earlycon=sbi root=/dev/vda rw init=/sbin/rvpod-init";
 
 function showDisk(stats: Stats): void {
@@ -146,18 +183,29 @@ function describeStart(report: BootReport | undefined): void {
     }
   } else {
     element("start").textContent = coldNote(report.reason ?? "disabled", report.detail);
+    if (container) {
+      // Python's start-up is most of a minute of emulated work, and the
+      // terminal is blank until then: say so, and what to expect.
+      element("start").textContent += `. Python takes about ${COLD_PYTHON_NOTE} to start without a snapshot`;
+      document.body.dataset.coldContainer = "true";
+    }
   }
 }
 
+/** How long Python takes from a cold boot, as the page tells a visitor (measured: 2 minutes in CI). */
+const COLD_PYTHON_NOTE = "two minutes";
+
 /** The prompt, as the guest prints it, for the time-to-prompt figure. */
 const PROMPT = "rvpod# ";
+/** The Python REPL's, for a container. */
+const REPL_PROMPT = ">>> ";
 let promptSeen = false;
 let promptTail = "";
 /** Watches guest output for the first prompt and records when it appeared. */
-function watchForPrompt(bytes: Uint8Array): void {
+function watchForPrompt(bytes: Uint8Array, prompt: string): void {
   if (promptSeen) return;
   promptTail = (promptTail + new TextDecoder("latin1").decode(bytes)).slice(-4096);
-  if (!promptTail.includes(PROMPT)) return;
+  if (!promptTail.includes(prompt)) return;
   promptSeen = true;
   // Milliseconds since the navigation began: what a visitor waited.
   const ms = performance.now();
@@ -192,19 +240,57 @@ function describeDisk(info: DiskInfo | undefined): void {
 const wantDisk = params.get("boot") !== "initramfs";
 const hasDisk = wantDisk && (await fetch(MANIFEST_URL, { method: "HEAD" }).catch(() => undefined))?.ok === true;
 const fromDisk = wantDisk && hasDisk;
+const hasImage =
+  fromDisk && (await fetch(IMAGE_MANIFEST_URL, { method: "HEAD" }).catch(() => undefined))?.ok === true;
+const requested = params.get("machine");
+const choice: MachineChoice =
+  hasImage && ((requested ?? rememberedMachine()) === "python") ? "python" : "alpine";
+const container = choice === "python";
 document.body.dataset.boot = fromDisk ? "disk" : "initramfs";
+document.body.dataset.machine = choice;
+const machineSelect = element("machine") as HTMLSelectElement;
+machineSelect.value = choice;
+(machineSelect.querySelector('option[value="python"]') as HTMLOptionElement).disabled = !hasImage;
+machineSelect.addEventListener("change", () => {
+  remember(machineSelect.value === "python" ? "python" : "alpine");
+  // A different machine is a different set of disks: start the page over.
+  location.reload();
+});
 if (wantDisk && !hasDisk) {
   showNotice("No root disk to boot (run scripts/chunk-rootfs.sh): booting the initramfs instead.");
 }
 // `convertEol`: the early boot log (SBI earlycon) ends lines with a bare
 // "\n", which the guest's tty has not yet translated, so without it the
 // log staircases across the terminal.
-const term = new Terminal({ convertEol: true, cursorBlink: true, fontSize: 14 });
-const fit = new FitAddon();
-term.loadAddon(fit);
-term.open(element("terminal"));
-fit.fit();
-addEventListener("resize", () => fit.fit());
+const makeTerminal = (host: HTMLElement) => {
+  const terminal = new Terminal({ convertEol: true, cursorBlink: true, fontSize: 14 });
+  const fitting = new FitAddon();
+  terminal.loadAddon(fitting);
+  terminal.open(host);
+  fitting.fit();
+  addEventListener("resize", () => fitting.fit());
+  return { terminal, fitting };
+};
+// In the Alpine shell's page the serial console is the one terminal. With a
+// container it is a second pane, behind a toggle, and the main terminal is the
+// container's, which the agent's pty session carries.
+const { terminal: term, fitting: fit } = makeTerminal(element("terminal"));
+const consolePane = element("console-pane");
+const consoleToggle = element("console-toggle") as HTMLButtonElement;
+consoleToggle.hidden = !container;
+const secondary = container ? makeTerminal(element("console")) : undefined;
+const consoleTerm = secondary?.terminal ?? term;
+const showConsole = (shown: boolean) => {
+  consolePane.hidden = !shown;
+  consoleToggle.setAttribute("aria-pressed", String(shown));
+  document.body.dataset.consoleShown = String(shown);
+  if (shown) {
+    secondary?.fitting.fit();
+    consoleTerm.focus();
+  } else term.focus();
+};
+showConsole(false);
+consoleToggle.addEventListener("click", () => showConsole(Boolean(consolePane.hidden)));
 
 const vm = new RvpodVm(
   {
@@ -216,6 +302,9 @@ const vm = new RvpodVm(
           machine: params.get("machine") ?? "default",
           fetchTimeoutMs: params.has("fetchtimeout") ? Number(params.get("fetchtimeout")) : undefined,
         }
+      : undefined,
+    images: hasImage
+      ? { python: { manifestUrl: IMAGE_MANIFEST_URL, name: "python", snapshot: { descriptorUrl: IMAGE_SNAPSHOT_URL } } }
       : undefined,
     snapshot: fromDisk
       ? {
@@ -263,6 +352,7 @@ const vm = new RvpodVm(
     },
     onReset: () => {
       term.reset();
+      consoleTerm.reset();
       // The next machine's prompt is the one that counts.
       promptSeen = false;
       promptTail = "";
@@ -276,12 +366,60 @@ const vm = new RvpodVm(
 );
 vm.attach({
   write: (data, callback) => {
-    watchForPrompt(data);
-    term.write(data, callback);
+    if (!container) watchForPrompt(data, PROMPT);
+    consoleTerm.write(data, callback);
   },
-  onData: (listener) => term.onData(listener),
+  onData: (listener) => consoleTerm.onData(listener),
 });
-window.rvpodDemo = { term, vm, probeTimedWaits };
+const demo: NonNullable<Window["rvpodDemo"]> = { term, consoleTerm, vm, probeTimedWaits };
+window.rvpodDemo = demo;
+
+const againButton = element("again") as HTMLButtonElement;
+
+/** Draws the container's terminal; the REPL's prompt is what time-to-prompt measures. */
+function terminalFor(session: ContainerSession) {
+  return {
+    write: (data: Uint8Array, callback?: () => void) => {
+      watchForPrompt(data, REPL_PROMPT);
+      term.write(data, callback);
+    },
+    onData: (listener: (data: string) => void) => term.onData(listener),
+    session,
+  };
+}
+
+/** Runs the image's container, with the terminal's own size, and connects its terminal. */
+async function runPython(): Promise<void> {
+  againButton.hidden = true;
+  delete document.body.dataset.container;
+  const session = await vm.runContainer({ image: "python", rows: term.rows, cols: term.cols });
+  demo.session = session;
+  session.attach(terminalFor(session));
+  document.body.dataset.container = "starting";
+  session.started.then(
+    () => {
+      document.body.dataset.container = "running";
+    },
+    (error: unknown) => {
+      document.body.dataset.container = "failed";
+      term.write(`\r\n\x1b[31mrvpod: ${String(error)}\x1b[0m\r\n`);
+    },
+  );
+  session.onExit((status) => {
+    document.body.dataset.container = "exited";
+    document.body.dataset.containerStatus = String(status);
+    term.write(`\r\n\x1b[33mrvpod: the container exited (status ${status})\x1b[0m\r\n`);
+    againButton.hidden = false;
+  });
+}
+// The terminal's size is the container's: the program is told when it changes.
+term.onResize(({ rows, cols }) => demo.session?.resize(rows, cols));
+againButton.addEventListener("click", () => {
+  promptSeen = false;
+  promptTail = "";
+  term.reset();
+  runPython().catch((error: unknown) => term.write(`\r\n\x1b[31mrvpod: ${String(error)}\x1b[0m\r\n`));
+});
 
 const resetButton = element("reset") as HTMLButtonElement;
 resetButton.hidden = !fromDisk;
@@ -289,6 +427,7 @@ resetButton.addEventListener("click", () => {
   setState("booting");
   resetButton.disabled = true;
   vm.reset()
+    .then(() => (container ? runPython() : undefined))
     .catch((error: unknown) => {
       setState("error");
       term.write(`\r\n\x1b[31mrvpod: ${String(error)}\x1b[0m\r\n`);
@@ -300,7 +439,11 @@ resetButton.addEventListener("click", () => {
 });
 
 setState("booting");
-vm.start()
+// `?run=manual` (a development page only: see params.ts) leaves the machine
+// unstarted, for a script to call `vm.runContainer` itself as the first thing
+// that is asked of a restored machine (tests/container.spec.ts).
+const manualRun = container && params.get("run") === "manual";
+(manualRun ? Promise.resolve() : container ? runPython() : vm.start())
   .then(() => {
     element("transport").textContent =
       vm.transport === "rings" ? "shared-memory rings" : "postMessage (not cross-origin isolated)";

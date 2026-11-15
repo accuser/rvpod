@@ -3,6 +3,11 @@
 #
 #   bash scripts/build-image.sh python:3-alpine
 #   bash scripts/build-image.sh docker.io/library/alpine:3.20 target/images/alpine.ext4
+#   bash scripts/build-image.sh lock:python
+#
+# `lock:NAME` is an image of guest/images.lock (scripts/image-lock.sh): built
+# from the digest it pins, to the path its tag names. CI, the deploy and the
+# nightly run all build this way, so what is tested is what is released.
 #
 # Pulls the linux/riscv64 image REF from its registry (anonymously), checks every
 # blob against its digest, and writes an ext4 disk holding the crun bundle
@@ -40,8 +45,15 @@ set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
 
-ref=${1:?usage: build-image.sh REF [OUT]}
-name=$(printf '%s' "$ref" | tr -c 'A-Za-z0-9' '-' | sed 's/-*$//')
+ref=${1:?usage: build-image.sh REF|lock:NAME [OUT]}
+named=$ref
+case $ref in
+    lock:*)
+        named=$(bash "$root/scripts/image-lock.sh" "${ref#lock:}" tag)
+        ref=$(bash "$root/scripts/image-lock.sh" "${ref#lock:}" ref)
+        ;;
+esac
+name=$(printf '%s' "$named" | tr -c 'A-Za-z0-9' '-' | sed 's/-*$//')
 out=${2:-target/images/$name.ext4}
 cache=${RVPOD_OCI_CACHE:-target/oci-cache}
 

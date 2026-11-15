@@ -415,9 +415,39 @@ pub struct Build<'a> {
     /// text (the shell's prompt, for a snapshot a person will be given: the
     /// agent's `Ready` can come before the shell has printed it).
     pub wait_for: Option<&'a str>,
+    /// Start the image's container (on the second disk) and run on until its
+    /// terminal shows the text: the snapshot is then of a machine with the
+    /// program running, which the page adopts.
+    pub container: Option<ContainerBuild<'a>>,
     pub limits_wall: Duration,
     pub max_steps: u64,
 }
+
+/// The container to snapshot running.
+#[derive(Clone, Copy, Debug)]
+pub struct ContainerBuild<'a> {
+    /// Run on until the container's terminal output ends with this (the
+    /// REPL's `>>> `).
+    pub wait_for: &'a str,
+}
+
+/// A container the snapshot was taken with running, as the descriptor tells
+/// the page: what its terminal showed (to draw again) and where it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerInfo {
+    pub name: String,
+    pub bundle: String,
+    pub session: u32,
+    pub screen: Vec<u8>,
+}
+
+/// Where the guest's `rvpod-image-bundle` is told to make the bundle, and
+/// what the container is called: the page (`web/src/container.ts`) uses the same.
+pub const BUNDLE_DIR: &str = "/run/image";
+pub const CONTAINER_NAME: &str = "image";
+/// The terminal the container is started on, until the page resizes it.
+const ROWS: u16 = 24;
+const COLS: u16 = 80;
 
 /// A snapshot and what making it cost.
 #[derive(Debug)]
@@ -431,6 +461,8 @@ pub struct Built {
     pub boot: Duration,
     /// Wall time to write the snapshot, compressing included.
     pub save: Duration,
+    /// The container that was running, if one was asked for.
+    pub container: Option<ContainerInfo>,
 }
 
 /// Boots the guest until its agent reports ready, optionally has it `sync`,
@@ -508,6 +540,17 @@ pub fn build(
             console(&board.machine.console_output());
         }
     }
+    let container = match spec.container {
+        Some(wanted) => Some(start_container(
+            &mut board,
+            &mut agent,
+            limits,
+            wanted.wait_for,
+            &mut console,
+        )?),
+        None => None,
+    };
+    console(&board.machine.console_output());
     drop(board.machine.agent_receive());
     // And nothing in flight: a disk read waiting for a chunk finishes first.
     for _ in 0..1000 {
@@ -528,6 +571,103 @@ pub fn build(
         guest_ticks: board.machine.time(),
         boot,
         save: saving.elapsed(),
+        container,
+    })
+}
+
+/// Makes the image's bundle, starts its container on a terminal and runs on
+/// until the terminal's output ends with `wait_for`, acknowledging the output
+/// as the host does, so that the agent's window is whole in the snapshot.
+fn start_container(
+    board: &mut Board,
+    agent: &mut Agent,
+    limits: Limits,
+    wait_for: &str,
+    console: &mut dyn FnMut(&[u8]),
+) -> Result<ContainerInfo, String> {
+    Agent::send(
+        &mut board.machine,
+        &Request::Run {
+            id: 2,
+            argv: ["rvpod-image-bundle", "/dev/vdb", BUNDLE_DIR]
+                .map(str::to_owned)
+                .into(),
+            timeout_ms: 120_000,
+        },
+    );
+    match wait_for_agent(board, agent, limits, "rvpod-image-bundle", console)? {
+        Response::Exited { status: 0, .. } => {}
+        Response::Exited {
+            status,
+            stdout,
+            stderr,
+            ..
+        } => {
+            return Err(format!(
+                "rvpod-image-bundle failed ({status}): {}{}",
+                String::from_utf8_lossy(&stdout),
+                String::from_utf8_lossy(&stderr)
+            ));
+        }
+        other => return Err(format!("rvpod-image-bundle: the agent answered {other:?}")),
+    }
+    let bundle = format!("{BUNDLE_DIR}/bundle");
+    Agent::send(
+        &mut board.machine,
+        &Request::Container {
+            id: 3,
+            name: CONTAINER_NAME.to_owned(),
+            bundle: bundle.clone(),
+            rows: ROWS,
+            cols: COLS,
+        },
+    );
+    let session = match wait_for_agent(board, agent, limits, "the container to start", console)? {
+        Response::Started { session, .. } => session,
+        other => return Err(format!("the container did not start: {other:?}")),
+    };
+    let mut screen = Vec::new();
+    let taken = |board: &mut Board, response: Response| match response {
+        Response::Output { session: s, data } if s == session => {
+            let bytes = u32::try_from(data.len()).unwrap_or(u32::MAX);
+            Agent::send(&mut board.machine, &Request::OutputTaken { session, bytes });
+            Ok(Some(data))
+        }
+        Response::SessionExited { status, .. } => Err(format!(
+            "the container exited (status {status}) before its terminal showed {wait_for:?}"
+        )),
+        Response::Error { message, .. } => Err(format!("the agent refused: {message}")),
+        _ => Ok(None),
+    };
+    while !ends_with_text(&screen, wait_for.as_bytes()) {
+        let response = wait_for_agent(board, agent, limits, wait_for, console)?;
+        if let Some(data) = taken(board, response)? {
+            screen.extend_from_slice(&data);
+        }
+    }
+    // Whatever the program printed after its prompt (a terminal query, say)
+    // is taken too, so nothing is left in flight. This is by count (200 turns
+    // of the machine, which is far more than a prompt's trailing output
+    // needs), not by quiet: a program that went on printing would be cut
+    // off, and its screen would be of the middle.
+    //
+    // Both this and the wait above are for an image whose prompt is known
+    // (`--wait-for`, `>>> ` for Python): the first match of the text ends the
+    // wait, so an image that prints the same text earlier (a banner, a
+    // doctest) needs a more particular one.
+    for _ in 0..200 {
+        board.pump()?;
+        while let Some(response) = agent.poll(&mut board.machine) {
+            if let Some(data) = taken(board, response)? {
+                screen.extend_from_slice(&data);
+            }
+        }
+    }
+    Ok(ContainerInfo {
+        name: CONTAINER_NAME.to_owned(),
+        bundle,
+        session,
+        screen,
     })
 }
 
@@ -573,33 +713,74 @@ fn ends_with_text(console: &[u8], text: &[u8]) -> bool {
 /// # Errors
 /// If `bytes` is not a snapshot of this build.
 pub fn descriptor(file: &str, bytes: &[u8]) -> Result<String, String> {
+    descriptor_with(file, bytes, None)
+}
+
+/// [`descriptor`], with the container the snapshot was taken with running:
+/// its session and what its terminal showed (base64).
+///
+/// # Errors
+/// If `bytes` is not a snapshot of this build.
+pub fn descriptor_with(
+    file: &str,
+    bytes: &[u8],
+    container: Option<&ContainerInfo>,
+) -> Result<String, String> {
     let snapshot = Snapshot::parse(bytes).map_err(|e| e.to_string())?;
     let info = snapshot.info().map_err(|e| e.to_string())?;
-    let disks: Vec<String> = info
+    let disks: Vec<serde_json::Value> = info
         .disks
         .iter()
         .map(|d| {
-            format!(
-                "{{\"slot\": {}, \"id\": \"{}\", \"size\": {}, \"overlayBlocks\": {}}}",
-                d.slot,
-                to_hex(&d.base_id),
-                d.image_size,
-                d.blocks
-            )
+            serde_json::json!({
+                "slot": d.slot,
+                "id": to_hex(&d.base_id),
+                "size": d.image_size,
+                "overlayBlocks": d.blocks,
+            })
         })
         .collect();
-    Ok(format!(
-        "{{\n  \"format\": {},\n  \"file\": {:?},\n  \"bytes\": {},\n  \"sha256\": \"{}\",\n  \
-         \"emulator\": {:?},\n  \"identity\": \"{}\",\n  \"ramMiB\": {},\n  \"disks\": [{}]\n}}\n",
-        rvpod_snapshot::FORMAT_VERSION,
-        file,
-        bytes.len(),
-        to_hex(&rvpod_storage::manifest::sha256(bytes)),
-        info.emulator,
-        rvpod_snapshot::identity_of(&info.emulator),
-        (info.ram.pages * 4096) >> 20,
-        disks.join(", "),
-    ))
+    let mut descriptor = serde_json::json!({
+        "format": rvpod_snapshot::FORMAT_VERSION,
+        "file": file,
+        "bytes": bytes.len(),
+        "sha256": to_hex(&rvpod_storage::manifest::sha256(bytes)),
+        "emulator": info.emulator,
+        "identity": rvpod_snapshot::identity_of(&info.emulator),
+        "ramMiB": (info.ram.pages * 4096) >> 20,
+        "disks": disks,
+    });
+    if let Some(c) = container {
+        descriptor["container"] = serde_json::json!({
+            "name": c.name,
+            "bundle": c.bundle,
+            "session": c.session,
+            "screen": base64(&c.screen),
+        });
+    }
+    let mut text = serde_json::to_string_pretty(&descriptor).map_err(|e| e.to_string())?;
+    text.push('\n');
+    Ok(text)
+}
+
+/// Standard base64, with padding: the descriptor's way of holding bytes.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[(n >> (18 - 6 * i) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 /// How a restore failed.

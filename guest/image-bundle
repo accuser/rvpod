@@ -1,5 +1,5 @@
 #!/bin/sh
-# rvpod-image-bundle [DEV [DIR]] [--entrypoint] [-- ARG...]: makes an OCI
+# rvpod-image-bundle [DEV [DIR]] [--env NAME=VALUE]... [--entrypoint] [-- ARG...]: makes an OCI
 # bundle from the disk `rvpod image build` made, and prints the bundle's path.
 #
 # The disk (default /dev/vdb) holds config.json and rootfs/ on an ext4
@@ -20,7 +20,10 @@
 # Entrypoint stays and ARG... replaces its Cmd, so the process runs
 # "Entrypoint ARG...". An image without an Entrypoint runs just ARG...
 # With --entrypoint, ARG... is the whole command and the image's Entrypoint
-# is dropped, as `docker run --entrypoint` does. (The disk's config.json
+# is dropped, as `docker run --entrypoint` does. `--env NAME=VALUE` adds to the
+# container's environment, or replaces the image's variable of that name, as
+# `docker run -e` does (it may be given more than once; a value has no newline).
+# (The disk's config.json
 # keeps the two apart in annotations, uk.co.agilearn.rvpod.entrypoint and
 # .cmd, JSON arrays in strings; a disk without them is treated as having no
 # Entrypoint.) With no ARG..., the image's own command runs.
@@ -31,18 +34,70 @@
 set -eu
 
 usage() {
-    echo "usage: rvpod-image-bundle [DEV [DIR]] [--entrypoint] [-- ARG...]" >&2
+    echo "usage: rvpod-image-bundle [DEV [DIR]] [--env NAME=VALUE]... [--entrypoint] [-- ARG...]" >&2
     exit 64
+}
+
+# How long to wait for a mount to be free: UNMOUNT_TRIES tries a tenth of a
+# second apart.
+UNMOUNT_TRIES=100
+
+# Deletes (killing, if need be) every container whose bundle is under DIR.
+# `crun list` prints NAME PID STATUS BUNDLE ...; nothing here can fail the
+# script: a container that is already gone is what is wanted.
+release_containers() {
+    command -v crun > /dev/null 2>&1 || return 0
+    crun list 2> /dev/null | while read -r name _ _ bundle _; do
+        case $bundle in
+            "$dir"/bundle | "$dir"/bundle/*) crun delete -f "$name" > /dev/null 2>&1 || true ;;
+        esac
+    done
+    return 0
+}
+
+# Unmounts $1 once it is free, trying again for a while if it is busy. Nothing
+# mounted there counts as done.
+unmount() {
+    tries=0
+    while mountpoint -q "$1"; do
+        if umount "$1" 2> /dev/null; then
+            return 0
+        fi
+        tries=$((tries + 1))
+        [ "$tries" -lt "$UNMOUNT_TRIES" ] || return 1
+        sleep 0.1 2> /dev/null || sleep 1
+    done
+    return 0
 }
 
 dev=/dev/vdb
 dir=/run/image
 mode=cmd
 positional=0
+envs=
 while [ $# -gt 0 ]; do
     case $1 in
         --) shift; break ;;
         --entrypoint) mode=entrypoint ;;
+        --env)
+            [ $# -ge 2 ] || usage
+            case $2 in
+                [A-Za-z_]*=*)
+                    # The name is letters, digits and underscores: the glob
+                    # above only checks how it starts.
+                    case ${2%%=*} in
+                        *[!A-Za-z0-9_]*)
+                            echo "rvpod-image-bundle: --env needs NAME=VALUE, and '${2%%=*}' is not a name" >&2
+                            exit 64
+                            ;;
+                    esac
+                    ;;
+                *) echo "rvpod-image-bundle: --env needs NAME=VALUE, not '$2'" >&2; exit 64 ;;
+            esac
+            envs="$envs$2
+"
+            shift
+            ;;
         -*) usage ;;
         *)
             case $positional in
@@ -65,11 +120,20 @@ if [ ! -b "$dev" ]; then
     exit 1
 fi
 
-# Start over if there is a bundle from before.
+# Start over if there is a bundle from before. The container that ran from it
+# may have only just been killed: its mounts go when its last process has
+# gone, and `crun` may not yet have deleted it, so this removes what is left
+# of it and waits for the mounts to be free, rather than failing on the first
+# `umount` that finds one busy. (`set -e` would end the script there, with
+# the bundle half taken apart.)
 if mountpoint -q "$dir"; then
-    umount "$dir/bundle/rootfs" 2> /dev/null || true
-    umount "$dir/lower" 2> /dev/null || true
-    umount "$dir"
+    release_containers
+    for mounted in "$dir/bundle/rootfs" "$dir/lower" "$dir"; do
+        if ! unmount "$mounted"; then
+            echo "rvpod-image-bundle: $mounted is still in use after $UNMOUNT_TRIES tries (is a container still running from the last bundle?)" >&2
+            exit 1
+        fi
+    done
 fi
 mkdir -p "$dir"
 mount -t tmpfs -o mode=755 tmpfs "$dir"
@@ -84,9 +148,10 @@ mount -t overlay overlay \
     -o "lowerdir=$dir/lower/rootfs,upperdir=$dir/upper,workdir=$dir/work" \
     "$dir/bundle/rootfs"
 
-if [ $# -gt 0 ]; then
-    python3 - "$dir/lower/config.json" "$dir/bundle/config.json" "$mode" "$@" << 'PY'
+if [ $# -gt 0 ] || [ -n "$envs" ]; then
+    RVPOD_ENV=$envs python3 - "$dir/lower/config.json" "$dir/bundle/config.json" "$mode" "$@" << 'PY'
 import json
+import os
 import sys
 
 source, target, mode, *args = sys.argv[1:]
@@ -95,7 +160,14 @@ with open(source) as f:
 notes = config.get("annotations", {})
 entrypoint = json.loads(notes.get("uk.co.agilearn.rvpod.entrypoint", "[]"))
 # `docker run IMAGE ARG...` replaces the Cmd; `--entrypoint` replaces both.
-config["process"]["args"] = args if mode == "entrypoint" else entrypoint + args
+if args:
+    config["process"]["args"] = args if mode == "entrypoint" else entrypoint + args
+# `docker run -e`: a variable of the same name is replaced, others are added.
+env = config["process"].get("env", [])
+for entry in os.environ.get("RVPOD_ENV", "").splitlines():
+    name = entry.split("=", 1)[0]
+    env = [e for e in env if e.split("=", 1)[0] != name] + [entry]
+config["process"]["env"] = env
 with open(target, "w") as f:
     json.dump(config, f, indent=2)
 PY

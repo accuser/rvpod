@@ -25,8 +25,9 @@
  *   ever overwritten with different content, and old releases and blobs stay,
  *   so a visitor whose page predates a deploy never loses a file it asks for.
  *
- * Chunks of the root disk are named by their hash already, so
- * `/r/<a release>/rootfs/chunks/<sha-256>` needs no lookup of its own: it is
+ * Chunks of the root disk (and of each image's, `images/<name>/chunks/`) are
+ * named by their hash already, so `/r/<a release>/rootfs/chunks/<sha-256>`
+ * needs no lookup of its own: it is
  * blob `<sha-256>`, under any release that exists (which is checked, from
  * memory after the first time, so an invented id costs no R2 read). That
  * keeps a chunk fetch to one R2 read.
@@ -64,7 +65,8 @@ export interface Release {
 const FORMAT = 1;
 const RELEASE_RE = /^[0-9a-f]{16}$/;
 const SHA_RE = /^[0-9a-f]{64}$/;
-const CHUNK_PATH = /^rootfs\/chunks\/([0-9a-f]{64})$/;
+/** The root disk's chunks, and each image's (`images/<name>/chunks/`). */
+const CHUNK_PATH = /^(?:rootfs|images\/[a-z0-9-]+)\/chunks\/([0-9a-f]{64})$/;
 
 /** A year, which is as long as a cache is asked to keep anything. */
 const IMMUTABLE = "public, max-age=31536000, immutable";

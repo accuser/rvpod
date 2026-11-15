@@ -510,6 +510,7 @@ dependencies = [
  "rvpod-snapshot",
  "rvpod-storage",
  "rvpod-web",
+ "serde_json",
  "tempfile",
  "zstd",
 ]

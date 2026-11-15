@@ -3,7 +3,7 @@ import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import type { BrowserContext } from "@playwright/test";
 
 import { expect, test, type Page } from "../tests/fixtures.ts";
-import { run, waitForPrompt } from "../tests/helpers.ts";
+import { run, screenLines, waitForPrompt } from "../tests/helpers.ts";
 
 // The smoke test of a deployment (see "Deploying" in the README). It runs
 // against the published site after every deploy, and is also the measurement
@@ -126,6 +126,9 @@ test("the deployment sends the headers the page needs", async ({ request, page }
     ["rootfs/manifest.json", "application/json"],
     ["snapshot/snapshot.json", "application/json"],
     ["snapshot/snapshot.bin", "application/octet-stream"],
+    ["images/python/manifest.json", "application/json"],
+    ["images/python/snapshot/snapshot.json", "application/json"],
+    ["images/python/snapshot/snapshot.bin", "application/octet-stream"],
   ] as const) {
     const response = await request.head(`${base}${path}`);
     expect(response.status(), path).toBe(200);
@@ -214,6 +217,119 @@ test("a first visit boots to a shell, and a second load restores from the cache 
   // warm one. Checked after the figures are written, so they are kept.
   expect([...violations, ...warmViolations]).toEqual([]);
   expect(cold.promptMs).toBeLessThan(60_000);
+  expect(warm.promptMs).toBeLessThan(LIMIT_MS);
+  await context.close();
+});
+
+/**
+ * What the page says about how a Python container came up, read once the
+ * REPL's `>>> ` is on the terminal (the page records when, from navigation).
+ */
+async function replVisit(page: Page, urls: string[], timeout: number): Promise<Visit> {
+  await expect(page.locator("body")).toHaveAttribute("data-container", "running", { timeout });
+  await expect
+    .poll(async () => (await screenLines(page)).some((line) => line.startsWith(">>> ")), {
+      message: "the REPL's prompt",
+      timeout,
+      intervals: [250],
+    })
+    .toBe(true);
+  await expect(page.locator("body")).toHaveAttribute("data-prompt-ms", /^\d+$/, { timeout: 30_000 });
+  return page.evaluate((requests) => {
+    const d = document.body.dataset;
+    const report = JSON.parse(d.timings ?? "null") as { totalMs?: number; restore?: Record<string, number | string> } | null;
+    return {
+      start: d.start,
+      reason: d.reason,
+      promptMs: Number(d.promptMs),
+      source: report?.restore?.source as string | undefined,
+      workerMs: report?.totalMs,
+      restore: report?.restore,
+      chunksFetched: Number(d.chunksFetched ?? 0),
+      requests,
+      isolated: crossOriginIsolated,
+    };
+  }, urls.length);
+}
+
+/** A context that has chosen "Python 3 (container)", as a visitor does with the page's selector (remembered in localStorage). */
+async function pythonContext(browser: import("@playwright/test").Browser) {
+  const context = await browser.newContext();
+  await context.addInitScript(() => {
+    try {
+      localStorage.setItem("rvpod.machine", "python");
+    } catch {
+      // The page falls back to the Alpine shell, and the test says so.
+    }
+  });
+  return context;
+}
+
+test("Python 3 (container): the REPL from a cold boot and from the snapshot, and 6*7 is 42", async ({ browser }, info) => {
+  test.setTimeout(900_000);
+  // Cold: `?snapshot=off` (the one public parameter) boots the guest, makes the
+  // bundle from the image disk and starts the REPL: Python's files are read
+  // from the image disk's chunks over the network.
+  const coldContext = await pythonContext(browser);
+  const violations = await watchPolicy(coldContext);
+  const coldPage = await coldContext.newPage();
+  const errors: string[] = [];
+  coldPage.on("pageerror", (error) => errors.push(String(error)));
+  const coldUrls = watch(coldPage);
+  await coldPage.goto("/?snapshot=off");
+  const cold = await replVisit(coldPage, coldUrls, 280_000);
+  expect(cold.start).toBe("cold");
+  await coldPage.locator("#terminal").click();
+  await coldPage.keyboard.type("6*7\n");
+  await expect.poll(async () => (await screenLines(coldPage)).includes("42"), { timeout: 60_000, intervals: [200] }).toBe(true);
+  await coldContext.close();
+
+  // From the snapshot: a fresh context's first load (the snapshot comes over
+  // the network), then a warm one (it is in OPFS).
+  const context = await pythonContext(browser);
+  const warmViolations = await watchPolicy(context);
+  const page1 = await context.newPage();
+  const urls1 = watch(page1);
+  page1.on("pageerror", (error) => errors.push(String(error)));
+  await page1.goto("/");
+  const first = await replVisit(page1, urls1, 120_000);
+  expect(first.start, `the first load's start (${first.reason ?? ""})`).toBe("restored");
+  expect(first.source).toBe("network");
+  await page1.locator("#terminal").click();
+  await page1.keyboard.type("6*7\n");
+  await expect.poll(async () => (await screenLines(page1)).includes("42"), { timeout: 60_000, intervals: [200] }).toBe(true);
+  await page1.close();
+
+  const page2 = await context.newPage();
+  const urls2 = watch(page2);
+  page2.on("pageerror", (error) => errors.push(String(error)));
+  await page2.goto("/");
+  const warm = await replVisit(page2, urls2, 120_000);
+  expect(warm.start, `the warm load's start (${warm.reason ?? ""})`).toBe("restored");
+  expect(warm.source).toBe("cache");
+  await page2.locator("#terminal").click();
+  await page2.keyboard.type("6*7\n");
+  await expect.poll(async () => (await screenLines(page2)).includes("42"), { timeout: 60_000, intervals: [200] }).toBe(true);
+  expect(errors).toEqual([]);
+
+  const ms = (v: unknown) => (typeof v === "number" ? v.toFixed(0) : "-");
+  figures["python cold"] = cold;
+  figures["python snapshot, first load"] = first;
+  figures["python snapshot, warm"] = warm;
+  note(
+    [
+      `### rvpod Python 3 (container): time to \`>>> \` (${info.project.use.baseURL})`,
+      "",
+      "| Load | Start | `>>> ` after navigation | Worker | Requests |",
+      "| --- | --- | --- | --- | --- |",
+      `| Cold boot (\`?snapshot=off\`) | ${cold.start} | ${cold.promptMs} ms | ${ms(cold.workerMs)} ms | ${cold.requests} |`,
+      `| From snapshot, first load | ${first.start} (${first.source ?? "-"}) | ${first.promptMs} ms | ${ms(first.workerMs)} ms | ${first.requests} |`,
+      `| **From snapshot, warm** | **${warm.start}** (${warm.source}) | **${warm.promptMs} ms** | ${ms(warm.workerMs)} ms | ${warm.requests} |`,
+      "",
+      "The snapshot has the REPL already running, so a restore needs no Python start-up; a cold boot starts the guest and Python from the image disk.",
+    ].join("\n"),
+  );
+  expect([...violations, ...warmViolations]).toEqual([]);
   expect(warm.promptMs).toBeLessThan(LIMIT_MS);
   await context.close();
 });

@@ -51,11 +51,13 @@ export class ChunkFetcher {
   private unsaved = 0;
   private lastSaved = performance.now();
 
+  /** `disk` is the machine's disk this fetches for: 0 the root disk, 1 the image disk. */
   constructor(
     private readonly vm: WebVm,
     private readonly baseUrl: string,
     private readonly hooks: FetcherHooks,
     private readonly timeoutMs = FETCH_TIMEOUT_MS,
+    private readonly disk: 0 | 1 = 0,
   ) {}
 
   /** Stops fetching; completions that arrive later are ignored. */
@@ -67,7 +69,7 @@ export class ChunkFetcher {
   /** Asks Rust what is missing and starts fetching it. Cheap when nothing is. */
   pump(): void {
     if (this.closed) return;
-    for (const index of this.vm.takeWantedChunks()) this.queue.push(index);
+    for (const index of this.vm.takeWantedChunks(this.disk)) this.queue.push(index);
     while (this.active < MAX_IN_FLIGHT && this.queue.length > 0) {
       const index = this.queue.shift();
       if (index !== undefined) void this.fetchOne(index);
@@ -77,7 +79,7 @@ export class ChunkFetcher {
   /** The counters for the page. */
   stats(): DiskStats | undefined {
     if (this.closed) return undefined;
-    const [cached, fetched, total, overlay, outstanding] = this.vm.diskStats();
+    const [cached, fetched, total, overlay, outstanding] = this.vm.diskStats(this.disk);
     if (total === undefined) return undefined;
     return {
       chunksCached: cached ?? 0,
@@ -110,13 +112,13 @@ export class ChunkFetcher {
   private async fetchOne(index: number): Promise<void> {
     this.active++;
     try {
-      const name = this.vm.chunkName(index);
+      const name = this.vm.chunkName(this.disk, index);
       if (name === undefined) throw new Error(`chunk ${index} has no name`);
       let bytes: Uint8Array;
       try {
         bytes = await this.download(name);
       } catch (error) {
-        if (!this.closed) this.vm.giveUpChunk(index);
+        if (!this.closed) this.vm.giveUpChunk(this.disk, index);
         throw new Error(`cannot fetch chunk ${index} (${name.slice(0, 12)}…): ${String(error)}`, {
           cause: error,
         });
@@ -124,7 +126,7 @@ export class ChunkFetcher {
       if (this.closed) return;
       this.bytesFetched += bytes.length;
       // Rust verifies the hash here, and throws if it does not match.
-      this.vm.supplyChunk(index, bytes);
+      this.vm.supplyChunk(this.disk, index, bytes);
     } catch (error) {
       if (!this.closed) this.hooks.fatal(String(error instanceof Error ? error.message : error));
       return;
@@ -145,7 +147,7 @@ export class ChunkFetcher {
       this.unsaved = 0;
       this.lastSaved = performance.now();
       try {
-        this.vm.persistDisk();
+        this.vm.persistDisk(this.disk);
       } catch (error) {
         this.hooks.fatal(`cannot save the disk cache: ${String(error)}`);
       }

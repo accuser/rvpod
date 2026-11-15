@@ -12,11 +12,22 @@
       header h1 { margin: 0; font-size: 1rem; }
       header span { font-variant-numeric: tabular-nums; }
       #terminal { flex: 1; min-height: 0; padding: 0.5rem 0 0 1rem; }
+      #console-pane { flex: 0 0 30%; min-height: 0; display: flex; flex-direction: column; border-top: 1px solid #2a2e36; }
+      #console-pane[hidden] { display: none; }
+      #console-pane h2 { margin: 0; padding: 0.25rem 1rem; font-size: 0.8rem; font-weight: normal; color: #9aa0ab; }
+      #console { flex: 1; min-height: 0; padding: 0 0 0 1rem; }
+      header label { display: inline-flex; gap: 0.4rem; align-items: baseline; }
     </style>
   </head>
   <body>
     <header>
       <h1>rvpod</h1>
+      <label>Machine
+        <select id="machine" title="What to run. Your choice is remembered in this browser.">
+          <option value="alpine">Alpine shell</option>
+          <option value="python">Python 3 (container)</option>
+        </select>
+      </label>
       <span>State: <b id="state">loading</b></span>
       <span>Console: <b id="transport">-</b></span>
       <span>Boot: <b id="boot">-</b></span>
@@ -25,9 +36,15 @@
       <span>Disk: <b id="disk">-</b></span>
       <span>Overlay: <b id="overlay">-</b></span>
       <button id="reset" type="button" title="Stop the machine, delete everything the guest has written to its disk, and boot again">Reset (deletes changes)</button>
+      <button id="again" type="button" hidden title="Run the container again">Run again</button>
+      <button id="console-toggle" type="button" aria-pressed="false" hidden title="Show the guest's serial console beside the container">Serial console</button>
       <span id="notice" role="status"></span>
     </header>
     <div id="terminal"></div>
+    <div id="console-pane" hidden>
+      <h2>Serial console (the guest's own: the container is on the pty above)</h2>
+      <div id="console"></div>
+    </div>
     <script type="module" src="/dist/main.js"></script>
   </body>
 </html>

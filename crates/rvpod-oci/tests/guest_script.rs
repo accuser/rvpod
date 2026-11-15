@@ -93,3 +93,76 @@ fn an_image_without_an_entrypoint_runs_just_the_arguments() {
     let old = r#"{"process": {"args": ["python3"]}}"#;
     assert_eq!(run(old, "cmd", &["sh"]).unwrap(), ["sh"]);
 }
+
+/// `--env NAME=VALUE`: added, or replacing the image's variable of that name,
+/// and the command left as it was when there are no arguments.
+#[test]
+fn environment_is_added_or_replaced_and_the_command_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let (source, target, script) = (
+        dir.path().join("in.json"),
+        dir.path().join("out.json"),
+        dir.path().join("args.py"),
+    );
+    std::fs::write(
+        &source,
+        r#"{"process": {"args": ["python3"], "env": ["PATH=/bin", "A=1"]}}"#,
+    )
+    .unwrap();
+    std::fs::write(&script, script_python()).unwrap();
+    let Ok(status) = Command::new("python3")
+        .arg("-I")
+        .arg(&script)
+        .args([&source, &target])
+        .arg("cmd")
+        .env("RVPOD_ENV", "A=2\nB=x=y\n")
+        .status()
+    else {
+        eprintln!("skipping: no python3");
+        return;
+    };
+    assert!(status.success());
+    let out: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(target).unwrap()).unwrap();
+    assert_eq!(out["process"]["args"], serde_json::json!(["python3"]));
+    assert_eq!(
+        out["process"]["env"],
+        serde_json::json!(["PATH=/bin", "A=2", "B=x=y"])
+    );
+}
+
+/// What the script refuses before it touches a mount, which is all of this
+/// runs on the host: an environment name that is not letters, digits and
+/// underscores (the shell's glob only checks how it starts), and
+/// `--entrypoint` with nothing to run. The exit status is `usage`'s.
+#[test]
+fn bad_arguments_are_refused_before_anything_is_mounted() {
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../guest/image-bundle");
+    let status = |args: &[&str]| {
+        Command::new("sh")
+            .arg(&script)
+            .args(args)
+            .output()
+            .ok()
+            .map(|o| {
+                (
+                    o.status.code(),
+                    String::from_utf8_lossy(&o.stderr).into_owned(),
+                )
+            })
+    };
+    for bad in ["A B=1", "A-B=1", "A.B=1", "1A", "=x", "A;B=1"] {
+        let Some((code, said)) = status(&["--env", bad]) else {
+            eprintln!("skipping: no sh");
+            return;
+        };
+        assert_eq!(code, Some(64), "--env {bad:?}: {said}");
+    }
+    let (code, said) = status(&["--entrypoint"]).unwrap();
+    assert_eq!(code, Some(64), "{said}");
+    assert!(said.contains("--entrypoint needs a command"), "{said}");
+    // A good name goes on to the next check, which is for the device.
+    let (code, said) = status(&["/dev/does-not-exist", "--env", "A_b1=x y"]).unwrap();
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("is not a block device"), "{said}");
+}

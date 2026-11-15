@@ -97,3 +97,38 @@ test("the snapshot script builds the machine the page boots", () => {
   assert.ok(ram, "RAM_MIB in build-snapshot.sh");
   assert.ok(page.includes(`(fromDisk ? ${ram} : `), "the page's RAM for a disk boot differs from the script's");
 });
+
+test("a machine with an image disk restores only a snapshot taken with that image's disk as its second", () => {
+  const IMAGE = "ef".repeat(32);
+  const withImage = { ...machine, imageId: IMAGE };
+  const two = [...descriptor.disks, { slot: 1, id: IMAGE, size: 1 << 20, overlayBlocks: 0 }];
+  assert.equal(refusal({ ...descriptor, disks: two }, withImage), undefined);
+  // The root disk's snapshot is not this machine's, nor is this one the root disk's.
+  assert.equal(refusal(descriptor, withImage)?.reason, "disk");
+  assert.equal(refusal({ ...descriptor, disks: two }, machine)?.reason, "disk");
+  // Another image.
+  const other = [...descriptor.disks, { slot: 1, id: ID, size: 1 << 20, overlayBlocks: 0 }];
+  assert.match(refusal({ ...descriptor, disks: other }, withImage)?.detail ?? "", /another image disk/);
+});
+
+test("a descriptor's container carries its terminal's contents, from base64", () => {
+  const text = JSON.stringify({
+    ...descriptor,
+    container: { name: "image", bundle: "/run/image/bundle", session: 1, screen: btoa(">>> ") },
+  });
+  const parsed = parseDescriptor(text);
+  assert.equal(parsed.container?.session, 1);
+  assert.equal(new TextDecoder().decode(parsed.container?.screen), ">>> ");
+  assert.throws(() => parseDescriptor(JSON.stringify({ ...descriptor, container: { name: "image" } })));
+});
+
+test("the image snapshot script builds the machine the page boots with an image", () => {
+  const script = readFileSync(join(here, "..", "..", "scripts", "build-image-web.sh"), "utf8");
+  const page = readFileSync(join(here, "..", "src", "main.ts"), "utf8");
+  const cmdline = /^CMDLINE="(.*)"$/m.exec(script)?.[1];
+  assert.ok(cmdline, "CMDLINE in build-image-web.sh");
+  assert.ok(page.includes(`const DISK_CMDLINE = "${cmdline}"`), "DISK_CMDLINE in main.ts differs from build-image-web.sh's");
+  const ram = /^RAM_MIB=(\d+)$/m.exec(script)?.[1];
+  assert.ok(ram, "RAM_MIB in build-image-web.sh");
+  assert.ok(page.includes(`(fromDisk ? ${ram} : `), "the page's RAM for a disk boot differs from build-image-web.sh's");
+});

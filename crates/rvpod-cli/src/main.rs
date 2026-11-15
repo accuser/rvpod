@@ -57,7 +57,12 @@
 //! guest on, after the sync, until its console ends with TEXT (the shell's
 //! prompt), so the saved console is not mid-boot; `--json FILE` writes the
 //! small descriptor the browser reads beside the snapshot (its size, SHA-256,
-//! emulator identity, RAM size and disk identities).
+//! emulator identity, RAM size and disk identities). `--container TEXT`, with an
+//! image disk (`rvpod image build`, `--chunked DIR,ro`) as the second disk, has the
+//! guest make the image's bundle, start its container on a terminal and run on
+//! until the terminal ends with TEXT (the REPL's `>>> `): the snapshot is of the
+//! program running, and the descriptor says which session it is and what its
+//! terminal showed, for the page to adopt.
 
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -86,7 +91,7 @@ const USAGE: &str = "usage:
   rvpod linux [<Image>] --restore FILE [--disk FILE[,ro]]... [--chunked DIR[,ro]]... [--exit-on TEXT]
   rvpod snapshot <Image> --out FILE [--json FILE] [--initrd FILE] [--disk FILE[,ro]]...
               [--chunked DIR[,ro]]... [--append CMDLINE] [--ram-mib N] [--no-sync]
-              [--wait-for TEXT] [--zstd-level N] [--max-steps N]
+              [--wait-for TEXT] [--container TEXT] [--zstd-level N] [--max-steps N]
   rvpod snapshot-info <file>
   rvpod chunk-image <image> <out-dir> [--chunk-kib N]
   rvpod image build <ref> --out FILE [--size MIB] [--platform OS/ARCH] [--cache DIR]
@@ -129,6 +134,9 @@ struct Args {
     json: Option<String>,
     /// `snapshot`: run on until the console ends with this.
     wait_for: Option<String>,
+    /// `snapshot`: start the image's container (on the second disk) and run on
+    /// until its terminal ends with this.
+    container: Option<String>,
     no_sync: bool,
     zstd_level: Option<i32>,
 }
@@ -167,6 +175,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--out" => parsed.out = Some(value(args.next(), "--out")?),
             "--json" => parsed.json = Some(value(args.next(), "--json")?),
             "--wait-for" => parsed.wait_for = Some(value(args.next(), "--wait-for")?),
+            "--container" => parsed.container = Some(value(args.next(), "--container")?),
             "--no-sync" => parsed.no_sync = true,
             "--zstd-level" => parsed.zstd_level = Some(number(args.next(), "--zstd-level")?),
             "--exit-on" => parsed.exit_on = Some(value(args.next(), "--exit-on")?),
@@ -189,6 +198,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         .any(|d| matches!(d.source, DiskSource::Chunked(_)));
     if chunked && parsed.command == "linux" && parsed.restore.is_none() {
         return Err("--chunked is for `snapshot` and `linux --restore`".into());
+    }
+    if parsed.container.is_some() && (parsed.command != "snapshot" || parsed.disks.len() < 2) {
+        return Err("--container is for `snapshot` with an image disk as the second disk".into());
     }
     if parsed.exit_on.as_deref() == Some("") {
         return Err("--exit-on needs non-empty text".into());
@@ -521,6 +533,10 @@ fn run_snapshot(args: &Args) -> Result<ExitCode, String> {
             disks: &args.disks,
             sync: !args.no_sync,
             wait_for: args.wait_for.as_deref(),
+            container: args
+                .container
+                .as_deref()
+                .map(|wait_for| snapshot::ContainerBuild { wait_for }),
             limits_wall: BUILD_WALL,
             max_steps: args.max_steps.unwrap_or(u64::MAX),
         },
@@ -535,7 +551,7 @@ fn run_snapshot(args: &Args) -> Result<ExitCode, String> {
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| format!("{out}: no file name"))?;
-        let text = snapshot::descriptor(name, &built.bytes)?;
+        let text = snapshot::descriptor_with(name, &built.bytes, built.container.as_ref())?;
         std::fs::write(json, text).map_err(|e| format!("{json}: {e}"))?;
     }
     eprintln!(

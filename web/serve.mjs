@@ -1,7 +1,7 @@
 // A small dev server: the page, the bundles, the wasm and the boot assets,
 // with the headers that make the page cross-origin isolated.
 //
-//   node serve.mjs [--port 4173] [--no-isolation] [--assets DIR] [--disk DIR] [--snapshot DIR]
+//   node serve.mjs [--port 4173] [--no-isolation] [--assets DIR] [--disk DIR] [--snapshot DIR] [--image DIR]
 //
 // `--disk DIR` is the chunked root disk `scripts/chunk-rootfs.sh` makes
 // (`manifest.json` and `chunks/<sha-256>`), served under /disk/. Chunks are
@@ -14,6 +14,10 @@
 // finds a 404 and cold boots, saying so. The tests make variants of it (a
 // snapshot with a changed identity, a damaged one) in `<DIR>/../snapshot-variants/<name>/`,
 // which are served under /snapshot-variants/.
+//
+// `--image DIR` is an image's disk, chunked, with the snapshot taken with its
+// container running in `snapshot/` (`scripts/build-image-web.sh`), served under
+// /image/. Without one the page offers only the Alpine shell.
 //
 // `--no-isolation` leaves out Cross-Origin-Opener-Policy and
 // Cross-Origin-Embedder-Policy, so the page cannot use SharedArrayBuffer and
@@ -41,6 +45,7 @@ export function startServer({
   assets = join(here, "..", "target", "linux"),
   disk = join(here, "..", "target", "web", "rootfs"),
   snapshot = join(here, "..", "target", "web", "snapshot"),
+  image = join(here, "..", "target", "web", "images", "python"),
   host = "127.0.0.1",
 } = {}) {
   const routes = [
@@ -53,6 +58,12 @@ export function startServer({
     },
     // `snapshot.json` and the one file it names, which `build-snapshot.sh` calls `snapshot.bin`.
     { prefix: "/snapshot/", root: resolve(snapshot), only: (name) => /^snapshot\.(json|bin)$/.test(name) },
+    {
+      prefix: "/image/",
+      root: resolve(image),
+      only: (name) =>
+        name === "manifest.json" || /^chunks\/[0-9a-f]{64}$/.test(name) || /^snapshot\/snapshot\.(json|bin)$/.test(name),
+    },
     {
       prefix: "/snapshot-variants/",
       root: resolve(snapshot, "..", "snapshot-variants"),
@@ -122,6 +133,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     assets: option("--assets"),
     disk: option("--disk"),
     snapshot: option("--snapshot"),
+    image: option("--image"),
   });
   console.log(
     `rvpod: http://127.0.0.1:${port}/ (${isolated ? "cross-origin isolated" : "NOT cross-origin isolated"})`,

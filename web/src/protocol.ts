@@ -26,6 +26,33 @@ export interface DiskSpec {
 }
 
 /**
+ * An image's disk (`rvpod image build`, cut into chunks by `rvpod chunk-image`):
+ * the guest's second disk (`/dev/vdb`), read-only. Fetched in chunks like the
+ * root disk and cached in OPFS; the guest cannot write it, so it has no overlay
+ * of its own (the container's writes are in memory).
+ */
+export interface ImageDiskSpec {
+  /** The manifest's URL, absolute. */
+  manifestUrl: string;
+  /** Where chunks are served from, ending in `/`. */
+  chunkBaseUrl: string;
+  /** The disk's name, for its cache's file names. */
+  name: string;
+  /** For tests: how long a chunk fetch may take before it is retried. */
+  fetchTimeoutMs?: number;
+}
+
+/** What to run in the image: see `ContainerSpec` in `container.ts`. */
+export interface ContainerRequest {
+  args?: string[];
+  entrypoint?: boolean;
+  env?: string[];
+  /** The terminal's size, which the container starts with. */
+  rows: number;
+  cols: number;
+}
+
+/**
  * How RAM's frames are proved before a restore changes anything (see
  * `rvpod-snapshot`'s `RamCheck`): decode them all twice, keep the first
  * pass's output up to a budget, or trust the verified file and decode once.
@@ -42,6 +69,11 @@ export interface SnapshotSpec {
   check?: RamCheck;
   /** For `retain`: the budget in MiB. */
   retainMiB?: number;
+  /**
+   * Which cached snapshot this one replaces in OPFS: one is kept for each
+   * group (the Alpine shell's, and each image's). Defaults to `"root"`.
+   */
+  group?: string;
   /**
    * Set when an earlier worker died while restoring: do not try again, cold
    * boot and say this is why. The page retries once, with a fresh worker,
@@ -62,6 +94,15 @@ export interface StartMessage {
   initrd?: string | ArrayBuffer;
   /** The root disk, or `undefined` to boot without one. */
   disk?: DiskSpec;
+  /** The image disk, attached read-only as the second disk. Only with a disk. */
+  image?: ImageDiskSpec;
+  /**
+   * Run the image's container as soon as the guest's agent is up (after a
+   * cold boot's `Ready`, or a restore's reseed). Only with an image. The
+   * container's terminal is separate from the serial console, which goes on
+   * as before.
+   */
+  container?: ContainerRequest;
   /** A snapshot to restore if it fits. Only with a disk. */
   snapshot?: SnapshotSpec;
   cmdline: string;
@@ -104,7 +145,17 @@ export type ToWorker =
   /** Wake the worker: input has landed in the ring while it was asleep. */
   | { type: "wake" }
   /** The page is being hidden: make the disk durable now, as far as possible. */
-  | { type: "flush" };
+  | { type: "flush" }
+  /** Run the image's container now (the machine is up with the image disk). */
+  | ({ type: "container" } & ContainerRequest)
+  /** Keystrokes for the container's terminal. */
+  | { type: "session-input"; data: Uint8Array }
+  /** The page's terminal has taken `bytes` of the container's output. */
+  | { type: "session-ack"; bytes: number }
+  | { type: "session-resize"; rows: number; cols: number }
+  | { type: "session-signal"; signal: number }
+  /** Kill the container (`crun kill`, `SIGKILL`). */
+  | { type: "session-kill" };
 
 /** Counters for the disk, in the page's header. */
 export interface DiskStats {
@@ -136,6 +187,8 @@ export interface Stats {
   guestSeconds: number;
   /** The disk, if the machine has one. */
   disk?: DiskStats;
+  /** The image disk, if the machine has one. */
+  image?: DiskStats;
 }
 
 /**
@@ -257,6 +310,14 @@ export type FromWorker =
   | { type: "started"; bootMs: number; disk?: DiskInfo; boot: BootReport }
   /** The guest's agent said something (a cold boot's `Ready`), which the tests watch for. */
   | { type: "agent"; event: "ready" }
+  /** The container's terminal output, in order; acknowledge it with `session-ack`. */
+  | { type: "session-output"; data: Uint8Array }
+  /** The container is running. `adopted`: a snapshot had started it. */
+  | { type: "session-started"; adopted: boolean }
+  /** The container's program ended. */
+  | { type: "session-exit"; status: number }
+  /** The container could not be run. */
+  | { type: "session-failed"; message: string }
   /** From the probe worker: which timed waits the engine can be trusted with. */
   | { type: "waits"; mode: TimedWaits }
   | { type: "stats"; stats: Stats }

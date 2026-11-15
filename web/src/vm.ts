@@ -20,6 +20,7 @@
 
 import type {
   BootReport,
+  ContainerRequest,
   DiskInfo,
   ExitReason,
   RamCheck,
@@ -91,6 +92,13 @@ export interface VmOptions {
     /** For `"retain"`: the budget in MiB. */
     retainMiB?: number;
   };
+  /**
+   * Images the machine can run a container from, by name (see
+   * [`RvpodVm.runContainer`]). Each is a disk made by `rvpod image build` and
+   * cut into chunks; the machine that runs one has it as a read-only second
+   * disk. Needs `disk`.
+   */
+  images?: Record<string, ImageOptions>;
   /** Kernel command line. */
   cmdline?: string;
   /** Guest RAM in MiB. The Alpine initramfs is unpacked into RAM, so it needs room. */
@@ -119,6 +127,65 @@ export interface VmOptions {
   failReseedForTesting?: boolean;
 }
 
+/** An image the machine can run a container from. */
+export interface ImageOptions {
+  /** The disk's manifest URL; the chunks are in `chunks/` beside it. */
+  manifestUrl: string;
+  /** The disk's name, for its cache's file names. Defaults to the image's name in `images`. */
+  name?: string;
+  /**
+   * The snapshot taken with this image's disk attached (and, usually, its
+   * container running): its descriptor's URL. It replaces `VmOptions.snapshot`'s
+   * for a machine that has the image, since a snapshot is of one layout.
+   */
+  snapshot?: { descriptorUrl: string };
+  /** For tests: how long a chunk fetch may take before it is retried. */
+  fetchTimeoutMs?: number;
+}
+
+/** What to run: `docker run [--entrypoint] [-e] IMAGE [ARG...]`. */
+export interface RunContainerOptions {
+  /** A name in `VmOptions.images`. */
+  image: string;
+  /** Arguments: they replace the image's Cmd (or, with `entrypoint`, its whole command). */
+  args?: string[];
+  /** `args` is the whole command, replacing the image's Entrypoint too. */
+  entrypoint?: boolean;
+  /** Environment variables to add, or to replace the image's of the same name. */
+  env?: Record<string, string>;
+  /** The terminal's size, in characters. Defaults to 24 by 80; see [`ContainerSession.resize`]. */
+  rows?: number;
+  cols?: number;
+}
+
+/**
+ * A running container's terminal.
+ *
+ * Output is held in the guest until it is taken: with a terminal attached the
+ * guest is told it was taken when the terminal has written it, and with
+ * `onData` listeners when they have returned, so a program that prints
+ * faster than the page can draw waits (the protocol's 64 KiB window). Before
+ * anything listens, the output waits too.
+ */
+export interface ContainerSession {
+  /** Types into the container's terminal. A string is UTF-8 encoded. */
+  write(data: string | Uint8Array): void;
+  /** Sets the terminal's size; the program is signalled (`SIGWINCH`). */
+  resize(rows: number, cols: number): void;
+  /** Output, as it arrives. */
+  onData(listener: (data: Uint8Array) => void): { dispose(): void };
+  /** The program has ended, with its exit status. */
+  onExit(listener: (status: number) => void): { dispose(): void };
+  /** Connects an xterm.js `Terminal`: its keystrokes are written and the output drawn. */
+  attach(terminal: TerminalLike): void;
+  /** Kills the container (`SIGKILL`). */
+  kill(): void;
+  /** Resolves when the container is running; rejects if it could not be run. */
+  readonly started: Promise<void>;
+  /** Resolves with the exit status; rejects if the container could not be run or the machine stopped. */
+  readonly exited: Promise<number>;
+}
+
 export interface VmEvents {
   /**
    * The machine is running: booted from its kernel, or restored from a
@@ -140,6 +207,127 @@ export const DEFAULT_CMDLINE = "console=ttyS0 earlycon=sbi";
 /** What the worker is given for a URL: absolute, since the worker's own base is its script's. */
 function absolute(url: string): string {
   return new URL(url, location.href).href;
+}
+
+/** The page's end of a container's session. */
+class Session implements ContainerSession {
+  private readonly encoder = new TextEncoder();
+  private readonly dataListeners = new Set<(data: Uint8Array) => void>();
+  private readonly exitListeners = new Set<(status: number) => void>();
+  private terminal?: TerminalLike;
+  private subscription?: { dispose(): void };
+  /** Output that arrived before anything took it, unacknowledged. */
+  private backlog: Uint8Array[] = [];
+  private status?: number;
+  readonly started: Promise<void>;
+  readonly exited: Promise<number>;
+  private resolveStarted!: () => void;
+  private rejectStarted!: (error: Error) => void;
+  private resolveExited!: (status: number) => void;
+  private rejectExited!: (error: Error) => void;
+  private settled = false;
+
+  constructor(
+    private readonly vm: RvpodVm,
+    private readonly post: (message: ToWorker) => void,
+    private readonly requested: ContainerRequest,
+  ) {
+    this.started = new Promise((resolve, reject) => {
+      this.resolveStarted = resolve;
+      this.rejectStarted = reject;
+    });
+    this.exited = new Promise((resolve, reject) => {
+      this.resolveExited = resolve;
+      this.rejectExited = reject;
+    });
+    // A session nobody awaits must not report an unhandled rejection.
+    this.started.catch(() => undefined);
+    this.exited.catch(() => undefined);
+  }
+
+  /** What the container was asked to be. */
+  get request(): ContainerRequest {
+    return this.requested;
+  }
+
+  write(data: string | Uint8Array): void {
+    if (this.settled) return;
+    const bytes = typeof data === "string" ? this.encoder.encode(data) : data.slice();
+    this.post({ type: "session-input", data: bytes });
+  }
+
+  resize(rows: number, cols: number): void {
+    if (this.settled) return;
+    this.post({ type: "session-resize", rows, cols });
+  }
+
+  kill(): void {
+    if (!this.settled) this.post({ type: "session-kill" });
+  }
+
+  onData(listener: (data: Uint8Array) => void): { dispose(): void } {
+    this.dataListeners.add(listener);
+    this.drain();
+    return { dispose: () => this.dataListeners.delete(listener) };
+  }
+
+  onExit(listener: (status: number) => void): { dispose(): void } {
+    this.exitListeners.add(listener);
+    if (this.status !== undefined) listener(this.status);
+    return { dispose: () => this.exitListeners.delete(listener) };
+  }
+
+  attach(terminal: TerminalLike): void {
+    this.subscription?.dispose();
+    this.terminal = terminal;
+    this.subscription = terminal.onData((text) => this.write(text));
+    this.drain();
+  }
+
+  /** The worker's output: shown if something is listening, held (unacknowledged) if not. */
+  deliver(data: Uint8Array): void {
+    this.backlog.push(data);
+    this.drain();
+  }
+
+  private drain(): void {
+    if (!this.terminal && this.dataListeners.size === 0) return;
+    for (const data of this.backlog.splice(0)) {
+      const bytes = data.length;
+      const ack = () => this.post({ type: "session-ack", bytes });
+      if (this.terminal) this.terminal.write(data, ack);
+      if (this.dataListeners.size > 0) {
+        for (const listener of this.dataListeners) listener(data);
+        if (!this.terminal) ack();
+      }
+    }
+  }
+
+  /** No more output or exit is to come. */
+  get isFinished(): boolean {
+    return this.settled;
+  }
+
+  started_(): void {
+    this.resolveStarted();
+  }
+
+  ended(status: number): void {
+    if (this.settled) return;
+    this.settled = true;
+    this.status = status;
+    this.resolveStarted();
+    this.resolveExited(status);
+    for (const listener of this.exitListeners) listener(status);
+  }
+
+  failed(message: string): void {
+    if (this.settled) return;
+    this.settled = true;
+    const error = new Error(message);
+    this.rejectStarted(error);
+    this.rejectExited(error);
+  }
 }
 
 export class RvpodVm {
@@ -168,6 +356,9 @@ export class RvpodVm {
   private started = false;
   /** A worker that died while restoring has been replaced once already. */
   private retriedCold?: string;
+  /** The image the machine was started with, and the container run in it. */
+  private imageName?: string;
+  private session?: Session;
   private readonly onHide = () => {
     if (document.visibilityState === "hidden") this.post({ type: "flush" });
   };
@@ -189,9 +380,17 @@ export class RvpodVm {
     this.subscription = terminal.onData((text) => this.send(this.encoder.encode(text)));
   }
 
-  /** Fetches the boot assets, starts the worker and boots the guest. */
-  async start(): Promise<void> {
+  /**
+   * Fetches the boot assets, starts the worker and boots the guest. With
+   * `image` (a name in `VmOptions.images`), the image's disk is attached as the
+   * second disk; [`RvpodVm.runContainer`] does this for you.
+   */
+  async start(options: { image?: string } = {}): Promise<void> {
     if (this.starting || this.worker) throw new Error("the machine is already started");
+    if (options.image !== undefined && !this.options.images?.[options.image]) {
+      throw new Error(`no image called "${options.image}" in the machine's options`);
+    }
+    this.imageName = options.image;
     this.starting = true;
     this.cancelled = false;
     this.restoring = false;
@@ -205,8 +404,81 @@ export class RvpodVm {
     }
   }
 
+  /**
+   * Runs a container from one of the machine's `images`, as
+   * `docker run [--entrypoint] [-e] IMAGE [ARG...]` would, and returns its
+   * terminal. If the machine has not been started it is started with the
+   * image's disk (restoring the image's snapshot if there is one, which can
+   * have the container running already); if it was started with the same
+   * image, the container starts in the running guest. One container runs at a
+   * time.
+   *
+   * @example
+   * ```ts
+   * const python = await vm.runContainer({ image: "python" });
+   * python.attach(terminal);          // or onData / write for your own
+   * python.onExit((status) => console.log("exited", status));
+   * ```
+   */
+  async runContainer(options: RunContainerOptions): Promise<ContainerSession> {
+    if (!this.options.images?.[options.image]) {
+      throw new Error(`no image called "${options.image}" in the machine's options`);
+    }
+    if (this.session && !this.session.isFinished) throw new Error("a container is already running");
+    if (this.worker && this.imageName !== options.image) {
+      throw new Error(
+        this.imageName === undefined
+          ? "the machine was started without an image: stop() it, then runContainer starts it with one"
+          : `the machine was started with the image "${this.imageName}": stop() it first`,
+      );
+    }
+    // Refused here, before anything is started, with the reason: the guest
+    // would otherwise split an argument at a NUL (they travel joined by it),
+    // fail an `entrypoint` with nothing to run as "could not prepare the
+    // image", or truncate a size to 16 bits.
+    const args = options.args;
+    if (args?.some((arg) => typeof arg !== "string" || arg.includes("\0"))) {
+      throw new Error("an argument must be a string with no NUL character");
+    }
+    if (options.entrypoint && (args?.length ?? 0) === 0) {
+      throw new Error("entrypoint needs args: the command to run in place of the image's own");
+    }
+    for (const [name, value] of [["rows", options.rows], ["cols", options.cols]] as const) {
+      if (value !== undefined && (!Number.isInteger(value) || value < 1 || value > 65535)) {
+        throw new Error(`${name} must be a whole number from 1 to 65535, not ${String(value)}`);
+      }
+    }
+    const env = Object.entries(options.env ?? {}).map(([name, value]) => {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || /[\r\n\0]/.test(value)) {
+        throw new Error(`the environment variable ${JSON.stringify(name)} cannot be set`);
+      }
+      return `${name}=${value}`;
+    });
+    const request: ContainerRequest = {
+      args: options.args,
+      entrypoint: options.entrypoint,
+      env: env.length > 0 ? env : undefined,
+      rows: options.rows ?? 24,
+      cols: options.cols ?? 80,
+    };
+    const session = new Session(this, (message) => this.post(message), request);
+    this.session = session;
+    if (this.worker) {
+      this.post({ type: "container", ...request });
+    } else {
+      try {
+        await this.start({ image: options.image });
+      } catch (error) {
+        this.session = undefined;
+        throw error;
+      }
+    }
+    return session;
+  }
+
   private async launch(): Promise<void> {
     const { options } = this;
+    const image = this.imageName === undefined ? undefined : options.images?.[this.imageName];
     const wanted = options.transport ?? "auto";
     const isolated = typeof crossOriginIsolated !== "undefined" && crossOriginIsolated;
     if (wanted === "rings" || (wanted === "auto" && isolated)) {
@@ -271,6 +543,17 @@ export class RvpodVm {
       };
     }
     this.resetNext = false;
+    let imageDisk: StartMessage["image"];
+    if (disk && image && this.imageName !== undefined) {
+      imageDisk = {
+        manifestUrl: absolute(image.manifestUrl),
+        chunkBaseUrl: new URL("chunks/", new URL(image.manifestUrl, location.href)).href,
+        name: image.name ?? this.imageName,
+        fetchTimeoutMs: image.fetchTimeoutMs,
+      };
+    }
+    // A machine with an image disk restores the snapshot made with it, or none.
+    const snapshotOptions = image ? image.snapshot && { ...options.snapshot, ...image.snapshot } : options.snapshot;
     if (rings) this.watchProbe(worker, options);
     // The tab may be closed once it is hidden: ask the worker to make the
     // disk durable. Best effort; the guest's own flushes are what count.
@@ -282,13 +565,16 @@ export class RvpodVm {
         kernel,
         initrd,
         disk,
+        image: imageDisk,
+        container: this.session?.request,
         snapshot:
-          disk && options.snapshot
+          disk && snapshotOptions
             ? {
-                enabled: options.snapshot.enabled !== false,
-                descriptorUrl: absolute(options.snapshot.descriptorUrl),
-                check: options.snapshot.check,
-                retainMiB: options.snapshot.retainMiB,
+                enabled: options.snapshot?.enabled !== false,
+                descriptorUrl: absolute(snapshotOptions.descriptorUrl),
+                check: options.snapshot?.check,
+                retainMiB: options.snapshot?.retainMiB,
+                group: this.imageName,
                 failedBefore: this.retriedCold,
               }
             : undefined,
@@ -342,10 +628,11 @@ export class RvpodVm {
    * is kept: it holds the base image, not the guest's changes.
    */
   async reset(): Promise<void> {
+    const image = this.imageName;
     await this.stop();
     this.events.onReset?.();
     this.resetNext = true;
-    await this.start();
+    await this.start({ image });
   }
 
   /** Asks the machine to stop and resolves when the worker has exited. */
@@ -431,6 +718,18 @@ export class RvpodVm {
       case "agent":
         this.events.onAgent?.(message.event);
         break;
+      case "session-output":
+        this.session?.deliver(message.data);
+        break;
+      case "session-started":
+        this.session?.started_();
+        break;
+      case "session-exit":
+        this.session?.ended(message.status);
+        break;
+      case "session-failed":
+        this.session?.failed(message.message);
+        break;
       case "stats":
         this.events.onStats?.(message.stats);
         break;
@@ -469,6 +768,8 @@ export class RvpodVm {
   }
 
   private finish(reason: ExitReason, message?: string): void {
+    // The machine is gone, and the container with it.
+    this.session?.failed(`the machine stopped${message ? `: ${message}` : ""}`);
     // Take whatever the guest wrote last before reporting the exit.
     const ring = this.outputRing;
     if (ring) {

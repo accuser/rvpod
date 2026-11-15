@@ -215,6 +215,14 @@ impl Machine {
             .downcast_mut::<Console>()
     }
 
+    /// How many bytes [`Machine::agent_send`] would take now (0 without an
+    /// agent channel). A host that sends whole frames, which are of no use
+    /// cut short and would corrupt the stream if the rest were sent later,
+    /// checks this first.
+    pub fn agent_room(&mut self) -> usize {
+        self.agent().map_or(0, |agent| agent.input_room())
+    }
+
     /// Sends bytes to the guest agent, as many as its channel's buffer
     /// takes ([`console::BUFFER_LIMIT`]), and returns how many that was.
     /// Without an agent channel ([`Machine::add_agent_channel`]) nothing is

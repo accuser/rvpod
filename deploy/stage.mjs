@@ -11,6 +11,10 @@
 //   target/linux/Image                 the kernel (cold boots only)
 //   target/web/rootfs/                 the root disk's manifest and chunks
 //   target/web/snapshot/               the snapshot and its descriptor
+//   target/web/images/NAME/            each image's disk (manifest and chunks) and,
+//                                      in snapshot/, the snapshot taken with it
+//                                      (`scripts/build-image-web.sh`); optional: a
+//                                      page offers the images the release has
 //
 // and writes, in the output directory,
 //
@@ -26,8 +30,10 @@
 // hex digits of the SHA-256 of one line per file (`path sha-256`), the page's
 // template included. The same inputs always give the same id and the same
 // release file, so staging twice is harmless and a release is never
-// overwritten with something else. The root disk's chunks are covered by the
-// manifest, which names each by its hash; they are checked here, not trusted.
+// overwritten with something else. The disks' chunks are covered by their
+// manifests, which name each by its hash; they are checked here, not trusted.
+// Everything is a blob by its hash, so an image disk or a snapshot that has not
+// changed since the last release is not uploaded again.
 //
 // The initramfs is not published: the page boots it only for `?boot=initramfs`,
 // which a deployed page ignores (see web/src/params.ts).
@@ -38,6 +44,15 @@ import { dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+
+/**
+ * What an image's name may be: it is a directory of the release
+ * (`images/NAME/`) and a path the Worker serves. The same pattern is in
+ * upload.mjs's check of a plan and in the Worker's `CHUNK_PATH`
+ * (deploy/worker/src/index.ts); a test (deploy/test/deploy.test.mjs) fails if
+ * the three drift apart.
+ */
+export const IMAGE_NAME = "[a-z0-9-]+";
 
 const TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -106,6 +121,12 @@ function main() {
   need(join(snapshot, "snapshot.bin"), "run scripts/build-snapshot.sh");
   const template = readFileSync(need(join(base, "web", "index.html"), "web/index.html is missing"), "utf8");
 
+  // The images: `images/NAME/manifest.json`, its chunks, and its snapshot.
+  const imagesDir = join(base, "target", "web", "images");
+  const images = existsSync(imagesDir)
+    ? readdirSync(imagesDir).filter((n) => new RegExp(`^${IMAGE_NAME}$`).test(n) && existsSync(join(imagesDir, n, "manifest.json"))).sort()
+    : [];
+
   /** Path in the release -> file on disk. */
   const files = new Map();
   for (const name of names(dist)) files.set(`dist/${name}`, join(dist, name));
@@ -113,6 +134,15 @@ function main() {
   files.set("rootfs/manifest.json", manifestFile);
   files.set("snapshot/snapshot.json", join(snapshot, "snapshot.json"));
   files.set("snapshot/snapshot.bin", join(snapshot, "snapshot.bin"));
+  for (const name of images) {
+    const dir = join(imagesDir, name);
+    files.set(`images/${name}/manifest.json`, join(dir, "manifest.json"));
+    const there = join(dir, "snapshot");
+    need(join(there, "snapshot.json"), `run scripts/build-image-web.sh ${name}`);
+    need(join(there, "snapshot.bin"), `run scripts/build-image-web.sh ${name}`);
+    files.set(`images/${name}/snapshot/snapshot.json`, join(there, "snapshot.json"));
+    files.set(`images/${name}/snapshot/snapshot.bin`, join(there, "snapshot.bin"));
+  }
 
   // Blobs, by hash. Several paths may share one.
   const blobs = new Map(); // sha -> { file, bytes, type }
@@ -127,25 +157,36 @@ function main() {
     addBlob(sha, file, data.length, typeOf(path));
   }
 
-  // The disk: every chunk the manifest names is there, and is what its name
+  // The disks: every chunk a manifest names is there, and is what its name
   // says. The browser verifies chunks too, but a bad one found here costs
   // nothing and one found there is a broken page.
-  const manifest = JSON.parse(readFileSync(manifestFile, "utf8"));
-  if (!Array.isArray(manifest.chunks)) throw new Error("the disk manifest has no chunks");
-  const chunks = new Set(manifest.chunks.filter((c) => c !== "zero"));
-  for (const hash of chunks) {
-    if (!/^[0-9a-f]{64}$/.test(hash)) throw new Error(`the manifest names a chunk that is not a SHA-256: ${hash}`);
-    const file = join(disk, "chunks", hash);
-    need(file, "scripts/chunk-rootfs.sh did not make a chunk its manifest names");
-    const data = readFileSync(file);
-    if (sha256(data) !== hash) throw new Error(`chunk ${hash} does not hash to its name`);
-    addBlob(hash, file, data.length, "application/octet-stream");
-  }
+  const chunks = new Set();
+  const addChunks = (manifestPath, dir) => {
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    if (!Array.isArray(manifest.chunks)) throw new Error(`${manifestPath} has no chunks`);
+    for (const hash of manifest.chunks.filter((c) => c !== "zero")) {
+      if (!/^[0-9a-f]{64}$/.test(hash)) throw new Error(`the manifest names a chunk that is not a SHA-256: ${hash}`);
+      const file = join(dir, "chunks", hash);
+      need(file, "the script that chunked this disk (scripts/chunk-rootfs.sh or scripts/build-image-web.sh) did not make a chunk its manifest names");
+      const data = readFileSync(file);
+      if (sha256(data) !== hash) throw new Error(`chunk ${hash} does not hash to its name`);
+      chunks.add(hash);
+      addBlob(hash, file, data.length, "application/octet-stream");
+    }
+  };
+  addChunks(manifestFile, disk);
+  for (const name of images) addChunks(join(imagesDir, name, "manifest.json"), join(imagesDir, name));
 
   // The descriptor names the snapshot by hash; check it is the file beside it.
   const descriptor = JSON.parse(readFileSync(join(snapshot, "snapshot.json"), "utf8"));
   if (descriptor.sha256 !== entries["snapshot/snapshot.bin"].sha256) {
     throw new Error("snapshot.json's sha256 is not snapshot.bin's: rebuild with scripts/build-snapshot.sh");
+  }
+  for (const name of images) {
+    const there = JSON.parse(readFileSync(join(imagesDir, name, "snapshot", "snapshot.json"), "utf8"));
+    if (there.sha256 !== entries[`images/${name}/snapshot/snapshot.bin`].sha256) {
+      throw new Error(`images/${name}/snapshot/snapshot.json's sha256 is not its snapshot.bin's: rebuild with scripts/build-image-web.sh ${name}`);
+    }
   }
 
   const lines = Object.entries(entries).map(([path, e]) => `${path} ${e.sha256}`);
@@ -177,7 +218,8 @@ function main() {
 
   const total = objects.reduce((n, o) => n + o.bytes, 0);
   console.log(
-    `release ${id}: ${Object.keys(entries).length} files and ${chunks.size} disk chunks, ` +
+    `release ${id}: ${Object.keys(entries).length} files and ${chunks.size} disk chunks` +
+      `${images.length > 0 ? ` (images: ${images.join(", ")})` : ""}, ` +
       `${objects.length} objects, ${(total / 1e6).toFixed(1)} MB (plan in ${out})`,
   );
 }

@@ -34,6 +34,17 @@ export interface Descriptor {
   identity: string;
   ramMiB: number;
   disks: { slot: number; id: string; size: number; overlayBlocks: number }[];
+  /**
+   * A container the snapshot was taken with running (`rvpod snapshot
+   * --container`): its session, and the terminal's contents then.
+   */
+  container?: { name: string; bundle: string; session: number; screen: Uint8Array };
+}
+
+/** Bytes from base64, which the descriptor holds a terminal's contents in. */
+function fromBase64(text: string): Uint8Array {
+  const binary = atob(text);
+  return Uint8Array.from(binary, (c) => c.charCodeAt(0));
 }
 
 /** Reads a descriptor, refusing anything that is not one. */
@@ -59,8 +70,23 @@ export function parseDescriptor(text: string): Descriptor {
   if (!/^[0-9a-f]{64}$/.test(sha256)) throw new Error("sha256 is not 64 hex digits");
   const disks = d["disks"];
   if (!Array.isArray(disks)) throw new Error("disks is missing");
+  let container: Descriptor["container"];
+  const raw = d["container"];
+  if (raw !== undefined) {
+    const c = (raw ?? {}) as Record<string, unknown>;
+    if (
+      typeof c["name"] !== "string" ||
+      typeof c["bundle"] !== "string" ||
+      typeof c["session"] !== "number" ||
+      typeof c["screen"] !== "string"
+    ) {
+      throw new Error("container is malformed");
+    }
+    container = { name: c["name"], bundle: c["bundle"], session: c["session"], screen: fromBase64(c["screen"]) };
+  }
   return {
     format: DESCRIPTOR_FORMAT,
+    ...(container ? { container } : {}),
     file,
     bytes: num("bytes"),
     sha256,
@@ -91,6 +117,8 @@ export interface Machine {
   identity: string;
   /** The root disk's manifest id, in hex. */
   diskId: string;
+  /** The image disk's, if the machine has one. */
+  imageId?: string;
   ramMiB: number;
   overlay: OverlayState;
 }
@@ -113,16 +141,33 @@ export function refusal(descriptor: Descriptor, machine: Machine): Refusal | und
       detail: `the snapshot is from another build of the emulator (${descriptor.identity}, this is ${machine.identity})`,
     };
   }
-  // One root disk: the machine's first and only virtio-blk, in slot 0.
+  // The root disk is the machine's first virtio-blk, in slot 0; an image
+  // disk, if there is one, the second, in slot 1. Both are part of the layout.
+  const wanted = machine.imageId === undefined ? 1 : 2;
   const disk = descriptor.disks.find((d) => d.slot === 0);
-  if (descriptor.disks.length !== 1 || !disk) {
-    return { reason: "disk", detail: "the snapshot is not of a machine with one root disk" };
+  if (descriptor.disks.length !== wanted || !disk) {
+    return {
+      reason: "disk",
+      detail:
+        wanted === 1
+          ? "the snapshot is not of a machine with one root disk"
+          : "the snapshot is not of a machine with a root disk and an image disk",
+    };
   }
   if (disk.id !== machine.diskId) {
     return {
       reason: "disk",
       detail: `the snapshot was taken against another root disk (${disk.id.slice(0, 12)}…, this is ${machine.diskId.slice(0, 12)}…)`,
     };
+  }
+  if (machine.imageId !== undefined) {
+    const image = descriptor.disks.find((d) => d.slot === 1);
+    if (!image || image.id !== machine.imageId) {
+      return {
+        reason: "disk",
+        detail: `the snapshot was taken against another image disk (${image?.id.slice(0, 12) ?? "none"}…, this is ${machine.imageId.slice(0, 12)}…)`,
+      };
+    }
   }
   if (descriptor.ramMiB !== machine.ramMiB) {
     return {

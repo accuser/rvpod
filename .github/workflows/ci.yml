@@ -121,29 +121,23 @@ jobs:
 
       # The image disk: python:3-alpine, pulled from Docker Hub by `rvpod image
       # build`, with its Python bytecode compiled in the guest
-      # (`--precompile`). A tag moves, so the cache is keyed on the digest the
-      # tag names (the index's: one HEAD request, which Docker Hub does not
-      # count against its pull limits, so a cache hit pulls nothing) and on
-      # what builds the disk: the image pipeline, the CLI that runs the guest
-      # for it, the script, and the guest it runs in (the same inputs as the
-      # guest's own key, below: not the emulator, as with the guest). The
-      # build logs the linux/riscv64 manifest it resolved.
-      - name: Look up python:3-alpine
-        id: image
-        run: |
-          cargo build --release -p rvpod-cli
-          digest=$(target/release/rvpod image digest python:3-alpine --primary-only)
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
-          echo "python:3-alpine is \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
+      # (`--precompile`). It is built from the digest guest/images.lock pins
+      # (not from the tag, which moves: the deploy and the nightly run build
+      # the same image, so what is tested is what is released), and the cache
+      # is keyed on that file and on what builds the disk: the image pipeline,
+      # the CLI that runs the guest for it, the script, and the guest it runs
+      # in (the same inputs as the guest's own key, below: not the emulator, as
+      # with the guest). The build logs the linux/riscv64 manifest it
+      # resolved.
       - name: Cache the image disk
         id: image-cache
         uses: actions/cache@v4
         with:
           path: target/images
-          key: image-${{ runner.os }}-python-3-alpine-${{ steps.image.outputs.digest }}-${{ hashFiles('crates/rvpod-oci/**', 'crates/rvpod-cli/src/precompile.rs', 'crates/rvpod-cli/src/image.rs', 'scripts/build-image.sh', 'scripts/build-linux.sh', 'scripts/build-rootfs.sh', 'guest/**', 'crates/rvpod-agent/**', 'crates/rvpod-agent-protocol/**', '.cargo/config.toml') }}
+          key: image-${{ runner.os }}-python-${{ hashFiles('guest/images.lock', 'crates/rvpod-oci/**', 'crates/rvpod-cli/src/precompile.rs', 'crates/rvpod-cli/src/image.rs', 'scripts/build-image.sh', 'scripts/image-lock.sh', 'scripts/build-linux.sh', 'scripts/build-rootfs.sh', 'guest/**', 'crates/rvpod-agent/**', 'crates/rvpod-agent-protocol/**', '.cargo/config.toml') }}
       - name: Build the image disk (cache miss)
         if: steps.image-cache.outputs.cache-hit != 'true'
-        run: bash scripts/build-image.sh python:3-alpine
+        run: bash scripts/build-image.sh lock:python
 
       - name: Boot from the initramfs and from the Alpine root disk, drive the agent, and run Python (and its REPL) from an image disk
         env:
@@ -158,18 +152,19 @@ jobs:
         env:
           RVPOD_REQUIRE_LINUX: 1
         run: cargo test --release -p rvpod-cli --test snapshot -- --nocapture --test-threads 1
-      - name: Snapshots, the browser's machine restores the builder's (no browser)
+      - name: Snapshots, the browser's machine restores the builder's, REPL and all (no browser)
         env:
           RVPOD_REQUIRE_LINUX: 1
         run: cargo test --release -p rvpod-cli --test browser_machine -- --nocapture --test-threads 1
 
-  # The wasm module, the web bundle and the chunked root disk, built once for
-  # the engine jobs below (rather than three times, once in each).
+  # The wasm module, the web bundle, the chunked root disk, and the Python
+  # image's chunked disk and snapshot, built once for the engine jobs below
+  # (rather than three times, once in each).
   web:
     name: Build the web package
     runs-on: ubuntu-24.04
     needs: linux
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - name: Install toolchain from rust-toolchain.toml
@@ -217,6 +212,25 @@ jobs:
       - name: Build the browser snapshot
         run: bash scripts/build-snapshot.sh
 
+      # The Python image for the browser: its disk (the one the `linux` job
+      # built and cached, under the same key, so it is a hit unless it was
+      # evicted) cut into chunks, and the snapshot taken with that disk
+      # attached as the second disk and the REPL running at its prompt.
+      - name: Restore the image disk
+        id: image-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: target/images
+          key: image-${{ runner.os }}-python-${{ hashFiles('guest/images.lock', 'crates/rvpod-oci/**', 'crates/rvpod-cli/src/precompile.rs', 'crates/rvpod-cli/src/image.rs', 'scripts/build-image.sh', 'scripts/image-lock.sh', 'scripts/build-linux.sh', 'scripts/build-rootfs.sh', 'guest/**', 'crates/rvpod-agent/**', 'crates/rvpod-agent-protocol/**', '.cargo/config.toml') }}
+      - name: Build the image disk (cache miss)
+        if: steps.image-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q e2fsprogs fakeroot
+          bash scripts/build-image.sh lock:python
+      - name: Build the Python image's chunks and snapshot
+        run: bash scripts/build-image-web.sh
+
       - uses: actions/setup-node@v5
         with:
           node-version: 22
@@ -239,6 +253,7 @@ jobs:
             web/dist/
             target/web/rootfs/
             target/web/snapshot/
+            target/web/images/
           if-no-files-found: error
           retention-days: 3
 
@@ -249,7 +264,7 @@ jobs:
     name: Browser (${{ matrix.browser }})
     runs-on: ubuntu-24.04
     needs: web
-    timeout-minutes: 45
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -290,7 +305,7 @@ jobs:
       - name: Install ${{ matrix.browser }}
         working-directory: web
         run: npx playwright install --with-deps ${{ matrix.browser }}
-      - name: Boot to a shell in ${{ matrix.browser }} from the initramfs and from the root disk (cross-origin isolated, and not), and keep changes across a reload
+      - name: Boot to a shell in ${{ matrix.browser }} from the initramfs and from the root disk (cross-origin isolated, and not), keep changes across a reload, and run Python's REPL in a container
         working-directory: web
         run: npx playwright test --project=${{ matrix.browser }}-isolated --project=${{ matrix.browser }}-not-isolated
       - name: Upload traces and screenshots

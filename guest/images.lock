@@ -1,0 +1,15 @@
+# The images the browser runs, pinned: what CI, the deploy and the nightly run
+# build from, so that a tag that moves between one job and the next cannot put
+# an image into a release that nothing tested. Like guest/alpine.lock, it
+# changes only when someone changes it, in a commit of its own that CI
+# checks: `bash scripts/image-lock.sh --update NAME` rewrites a line, and the
+# nightly run opens an issue when a tag has moved on from its line.
+#
+# name  tag  index-digest  manifest-digest
+#
+# The tag is what the image is called on its registry. The index digest is what
+# the tag named when the line was written (the multi-platform index: what a
+# HEAD of the tag returns, which the nightly run compares). The manifest digest
+# is the linux/riscv64 image in that index, which is what is built, as
+# `python@sha256:...`: every blob and manifest is verified against it.
+python python:3-alpine sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd sha256:3c02904696951b216d5f3a2e41a58110852ccaa6cad0b4c2d3acbd8e9eb6bca8
