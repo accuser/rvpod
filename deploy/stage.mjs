@@ -45,6 +45,15 @@ import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
+/**
+ * What an image's name may be: it is a directory of the release
+ * (`images/NAME/`) and a path the Worker serves. The same pattern is in
+ * upload.mjs's check of a plan and in the Worker's `CHUNK_PATH`
+ * (deploy/worker/src/index.ts); a test (deploy/test/deploy.test.mjs) fails if
+ * the three drift apart.
+ */
+export const IMAGE_NAME = "[a-z0-9-]+";
+
 const TYPES = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
@@ -115,7 +124,7 @@ function main() {
   // The images: `images/NAME/manifest.json`, its chunks, and its snapshot.
   const imagesDir = join(base, "target", "web", "images");
   const images = existsSync(imagesDir)
-    ? readdirSync(imagesDir).filter((n) => /^[a-z0-9-]+$/.test(n) && existsSync(join(imagesDir, n, "manifest.json"))).sort()
+    ? readdirSync(imagesDir).filter((n) => new RegExp(`^${IMAGE_NAME}$`).test(n) && existsSync(join(imagesDir, n, "manifest.json"))).sort()
     : [];
 
   /** Path in the release -> file on disk. */
@@ -158,7 +167,7 @@ function main() {
     for (const hash of manifest.chunks.filter((c) => c !== "zero")) {
       if (!/^[0-9a-f]{64}$/.test(hash)) throw new Error(`the manifest names a chunk that is not a SHA-256: ${hash}`);
       const file = join(dir, "chunks", hash);
-      need(file, "scripts/chunk-rootfs.sh did not make a chunk its manifest names");
+      need(file, "the script that chunked this disk (scripts/chunk-rootfs.sh or scripts/build-image-web.sh) did not make a chunk its manifest names");
       const data = readFileSync(file);
       if (sha256(data) !== hash) throw new Error(`chunk ${hash} does not hash to its name`);
       chunks.add(hash);

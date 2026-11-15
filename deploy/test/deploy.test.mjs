@@ -11,7 +11,7 @@ import { dirname, join } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { releaseId, renderPage } from "../stage.mjs";
+import { IMAGE_NAME, releaseId, renderPage } from "../stage.mjs";
 import { r2, upload } from "../upload.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -508,4 +508,37 @@ test("an image snapshot that is unchanged is not uploaded again with the next re
   const fresh = planB.objects.map((o) => o.key).filter((k) => !aKeys.has(k));
   for (const key of imageKeys) assert.ok(aKeys.has(key) && !fresh.includes(key));
   assert.ok(fresh.includes(`blobs/${sha("kernel two")}`));
+});
+
+// The pattern for an image's name is in three places (the stager, the
+// upload's check of a plan, and the Worker's route for chunks), because the
+// Worker is bundled on its own. This is what keeps them the same.
+test("the stager, the upload check and the Worker agree on what an image may be called", () => {
+  const worker = readFileSync(join(here, "..", "worker", "src", "index.ts"), "utf8");
+  assert.ok(
+    worker.includes(`images\\/${IMAGE_NAME})`),
+    `the Worker's CHUNK_PATH does not use ${IMAGE_NAME} for an image's name`,
+  );
+  const upload = readFileSync(join(here, "..", "upload.mjs"), "utf8");
+  assert.ok(upload.includes("${IMAGE_NAME}"), "upload.mjs does not use the stager's IMAGE_NAME");
+});
+
+// An image the release ships is built from the digest guest/images.lock pins,
+// by every job that builds it: a job that built from the tag would test one
+// image and release another.
+test("the lock pins every image by digest, and the workflows build from it", () => {
+  const root = join(here, "..", "..");
+  const ref = execFileSync("bash", [join(root, "scripts", "image-lock.sh"), "python", "ref"], { encoding: "utf8" }).trim();
+  assert.match(ref, /^python@sha256:[0-9a-f]{64}$/);
+  const index = execFileSync("bash", [join(root, "scripts", "image-lock.sh"), "python", "index"], { encoding: "utf8" }).trim();
+  assert.match(index, /^sha256:[0-9a-f]{64}$/);
+  for (const file of ["ci.yml", "deploy.yml", "nightly.yml"]) {
+    const text = readFileSync(join(root, ".github", "workflows", file), "utf8");
+    assert.ok(!/build-image\.sh python:/.test(text), `${file} builds python from its tag`);
+    assert.ok(text.includes("build-image.sh lock:python"), `${file} does not build from the lock`);
+  }
+  for (const file of ["ci.yml", "deploy.yml"]) {
+    const text = readFileSync(join(root, ".github", "workflows", file), "utf8");
+    assert.ok(text.includes("hashFiles('guest/images.lock'"), `${file}'s image cache is not keyed on the lock`);
+  }
 });

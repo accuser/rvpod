@@ -43,6 +43,8 @@ import { readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { IMAGE_NAME } from "./stage.mjs";
+
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const CONCURRENCY = 12;
 const ATTEMPTS = 5;
@@ -217,7 +219,7 @@ export function verifyPlan(plan, base) {
     throw new Error("the page does not name this release");
   }
   // Every disk's manifest (the root disk's, and each image's) names only chunks that are in the plan.
-  for (const path of Object.keys(release.files).filter((p) => p === "rootfs/manifest.json" || /^images\/[a-z0-9-]+\/manifest\.json$/.test(p))) {
+  for (const path of Object.keys(release.files).filter((p) => p === "rootfs/manifest.json" || new RegExp(`^images/${IMAGE_NAME}/manifest\\.json$`).test(p))) {
     const manifest = JSON.parse(readFileSync(byKey.get(`blobs/${release.files[path].sha256}`).path, "utf8"));
     if (!Array.isArray(manifest.chunks)) throw new Error(`${path} has no chunks`);
     for (const chunk of manifest.chunks) {
