@@ -1,0 +1,105 @@
+#!/bin/sh
+# rvpod-image-bundle [DEV [DIR]] [--entrypoint] [-- ARG...]: makes an OCI
+# bundle from the disk `rvpod image build` made, and prints the bundle's path.
+#
+# The disk (default /dev/vdb) holds config.json and rootfs/ on an ext4
+# filesystem. It is mounted read-only, with an overlay over its rootfs whose
+# upper layer is in a tmpfs, so the container can write anywhere and none of
+# it reaches the disk: a container always starts from the image as built.
+# Everything is under DIR (default /run/image), which is a tmpfs of its own:
+#
+#     DIR/lower          the disk, read-only
+#     DIR/upper, work    the overlay's writable layer, in memory
+#     DIR/bundle         the bundle: config.json (a copy) and rootfs (the overlay)
+#
+# Run the container with the agent's Container request on that bundle, or with
+#
+#     crun run --bundle "$(rvpod-image-bundle)" NAME
+#
+# ARG... works as the arguments to `docker run IMAGE` do: the image's
+# Entrypoint stays and ARG... replaces its Cmd, so the process runs
+# "Entrypoint ARG...". An image without an Entrypoint runs just ARG...
+# With --entrypoint, ARG... is the whole command and the image's Entrypoint
+# is dropped, as `docker run --entrypoint` does. (The disk's config.json
+# keeps the two apart in annotations, uk.co.agilearn.rvpod.entrypoint and
+# .cmd, JSON arrays in strings; a disk without them is treated as having no
+# Entrypoint.) With no ARG..., the image's own command runs.
+#
+# Running this again starts over, as long as nothing is using the previous
+# bundle.
+
+set -eu
+
+usage() {
+    echo "usage: rvpod-image-bundle [DEV [DIR]] [--entrypoint] [-- ARG...]" >&2
+    exit 64
+}
+
+dev=/dev/vdb
+dir=/run/image
+mode=cmd
+positional=0
+while [ $# -gt 0 ]; do
+    case $1 in
+        --) shift; break ;;
+        --entrypoint) mode=entrypoint ;;
+        -*) usage ;;
+        *)
+            case $positional in
+                0) dev=$1 ;;
+                1) dir=$1 ;;
+                *) usage ;;
+            esac
+            positional=$((positional + 1))
+            ;;
+    esac
+    shift
+done
+if [ "$mode" = entrypoint ] && [ $# -eq 0 ]; then
+    echo "rvpod-image-bundle: --entrypoint needs a command after --" >&2
+    usage
+fi
+
+if [ ! -b "$dev" ]; then
+    echo "rvpod-image-bundle: $dev is not a block device" >&2
+    exit 1
+fi
+
+# Start over if there is a bundle from before.
+if mountpoint -q "$dir"; then
+    umount "$dir/bundle/rootfs" 2> /dev/null || true
+    umount "$dir/lower" 2> /dev/null || true
+    umount "$dir"
+fi
+mkdir -p "$dir"
+mount -t tmpfs -o mode=755 tmpfs "$dir"
+mkdir -p "$dir/lower" "$dir/upper" "$dir/work" "$dir/bundle/rootfs"
+
+mount -t ext4 -o ro,noatime "$dev" "$dir/lower"
+if [ ! -d "$dir/lower/rootfs" ] || [ ! -f "$dir/lower/config.json" ]; then
+    echo "rvpod-image-bundle: $dev has no config.json and rootfs (is it an image disk?)" >&2
+    exit 1
+fi
+mount -t overlay overlay \
+    -o "lowerdir=$dir/lower/rootfs,upperdir=$dir/upper,workdir=$dir/work" \
+    "$dir/bundle/rootfs"
+
+if [ $# -gt 0 ]; then
+    python3 - "$dir/lower/config.json" "$dir/bundle/config.json" "$mode" "$@" << 'PY'
+import json
+import sys
+
+source, target, mode, *args = sys.argv[1:]
+with open(source) as f:
+    config = json.load(f)
+notes = config.get("annotations", {})
+entrypoint = json.loads(notes.get("uk.co.agilearn.rvpod.entrypoint", "[]"))
+# `docker run IMAGE ARG...` replaces the Cmd; `--entrypoint` replaces both.
+config["process"]["args"] = args if mode == "entrypoint" else entrypoint + args
+with open(target, "w") as f:
+    json.dump(config, f, indent=2)
+PY
+else
+    cp "$dir/lower/config.json" "$dir/bundle/config.json"
+fi
+echo "$dir/bundle"

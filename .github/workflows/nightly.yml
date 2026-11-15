@@ -6,7 +6,8 @@ name: Nightly
 # - The guest built from nothing, without CI's cache, then booted. CI's cache
 #   key leaves out the emulator, so this is what notices a change that breaks
 #   provisioning inside rvpod. It also notices when a pinned Alpine download
-#   disappears from the mirrors.
+#   disappears from the mirrors. The image disk (python:3-alpine, from Docker
+#   Hub) is built afresh too.
 # - The benchmark (bench.yml): boot time and MIPS in each browser and natively.
 #   It records figures and never fails for being slow.
 #
@@ -135,7 +136,12 @@ jobs:
         run: |
           bash scripts/build-linux.sh
           bash scripts/build-rootfs.sh
-      - name: Boot from the initramfs and from the Alpine root disk, and drive the agent
+      # Also from nothing: python:3-alpine is pulled afresh (no blob cache), as
+      # whatever the tag is that night, so a change in the registry's or the
+      # image's format shows up here.
+      - name: Build the image disk
+        run: bash scripts/build-image.sh python:3-alpine
+      - name: Boot from the initramfs and from the Alpine root disk, drive the agent, and run Python from an image disk
         env:
           RVPOD_REQUIRE_LINUX: 1
         run: cargo test --release -p rvpod-machine --test linux_boot -- --nocapture --test-threads 1

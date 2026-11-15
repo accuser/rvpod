@@ -4,7 +4,8 @@ A riscv64 system emulator in Rust that compiles to WebAssembly, boots a
 minimal Linux kernel in a browser tab, and runs unmodified riscv64 OCI
 containers with `crun` — entirely client-side.
 
-> **Status: phase 6a (snapshots: the format, save and restore of the whole
+> **Status: phase 7a (containers in the guest) and 7b (pre-built OCI images)
+> are in; 7c, running them in the browser, is next. Phase 6a (snapshots: the format, save and restore of the whole
 > machine, and the native builder) and 6b (restoring in the browser) are in;
 > 6c, publishing to Cloudflare from CI and measuring the 2 s target there
 > ("Deploying"), is next to be checked on the real site. Phase 5 (browser) is complete bar one manual check: Alpine boots
@@ -47,8 +48,9 @@ containers with `crun` — entirely client-side.
 | `rvpod-storage` | Chunked, hash-verified base images with a copy-on-write overlay, behind virtio-blk's `Disk` trait. Plain Rust over a small `Store` trait; the browser supplies OPFS. |
 | `rvpod-state` | The small hand-written binary encoding components save their state with. `no_std`. |
 | `rvpod-snapshot` | The snapshot file: a versioned container with the machine's state, RAM (zero pages left out, the rest in zstd) and each disk's overlay. Pure Rust, so the browser can decode it. |
-| `rvpod-cli` | The native `rvpod` runner: bare-metal programs with tracing, Linux with a console, `snapshot` and `--restore`, and `chunk-image` for the browser's disk. |
+| `rvpod-cli` | The native `rvpod` runner: bare-metal programs with tracing, Linux with a console, `snapshot` and `--restore`, `chunk-image` for the browser's disk, and `image build`. |
 | `rvpod-web` | The wasm-bindgen interface the browser's worker calls: build, boot and run the machine in slices. Plain Rust on native targets. |
+| `rvpod-oci` | The image pipeline: pulls an OCI image from a registry, unpacks its layers, writes crun's `config.json` and builds the ext4 disk a guest runs it from. Native only. |
 | `rvpod-agent` | The guest agent: a static riscv64 musl binary that runs commands, terminal sessions and containers for the host. |
 | `rvpod-agent-protocol` | The framed request/response protocol the host and the agent share. `no_std`. |
 
@@ -188,7 +190,8 @@ cargo test --release -p rvpod-machine --test linux_boot -- --nocapture --test-th
 ### Containers
 
 Phase 7a puts a container runtime in the guest and teaches the agent to drive
-it. Images, and running containers in the browser, come in 7b and 7c.
+it. Phase 7b makes images for it ("Images", below). Running containers in the
+browser comes in 7c.
 
 #### What is in the guest
 
@@ -304,6 +307,158 @@ Known limits:
 - A container has a loopback interface and nothing else (phase 8).
 - User namespaces are in the kernel, but the guest runs containers as its
   root user, so they are not rootless.
+
+### Images
+
+Phase 7b turns an image from a registry into a disk the guest runs with crun.
+`rvpod image build` does it on the host, without root and without running
+anything from the image:
+
+```sh
+cargo run --release -p rvpod-cli -- image build python:3-alpine --out python.ext4
+# or: bash scripts/build-image.sh python:3-alpine   (target/images/python-3-alpine.ext4)
+```
+
+The disk is attached as a second disk beside the Alpine root disk, and the
+guest's `rvpod-image-bundle` makes a bundle from it:
+
+```sh
+cargo run --release -p rvpod-cli -- linux target/linux/Image --ram-mib 256 \
+  --disk target/linux/rootfs.ext4 --disk target/images/python-3-alpine.ext4,ro \
+  --append "console=ttyS0 root=/dev/vda rw init=/sbin/rvpod-init"
+# at the guest's prompt:
+crun run --bundle "$(rvpod-image-bundle /dev/vdb /run/image -- python3 -c 'print(6*7)')" py   # 42
+crun run --bundle "$(rvpod-image-bundle)" py                                                 # the image's own command
+```
+
+`rvpod image build <ref> --out FILE [--size MIB] [--platform OS/ARCH] [--cache DIR]
+[--max-layer-mib N] [--max-image-mib N]` needs `e2fsprogs` and, unless it runs as root, `fakeroot` (it runs itself again
+under it). `rvpod image resolve <ref>` prints the digest of the `linux/riscv64`
+manifest a reference resolves to, and `rvpod image digest <ref>` the digest of
+whatever the reference names now, by a HEAD request (which Docker Hub does not
+count against its pull limits): CI keys its cache on that. The build logs every
+digest it resolves, and prints the manifest's last, alone. To pin an image,
+build it as `name@sha256:...`.
+
+#### The pipeline
+
+`crates/rvpod-oci` is plain Rust, in steps that do not need the network to be
+tested (a registry in a `HashMap`, and synthetic tarballs):
+
+1. **Resolve.** A reference is read as `docker pull` reads it (`python:3-alpine`
+   is `docker.io/library/python:3-alpine`). The registry client (`ureq` with
+   rustls and the platform's trust store) answers the `WWW-Authenticate:
+   Bearer` challenge anonymously. An OCI image index or a Docker manifest list
+   gives the `linux/riscv64` manifest; if there is none, the error lists the
+   platforms there are. Attestation entries (`unknown/unknown`) are ignored.
+   Docker's schema 1 manifests are refused. Private images are not supported.
+   Plain HTTP is used only for a registry that is exactly `localhost`,
+   `127.0.0.1` or `[::1]` (with or without a port), and a token service the
+   registry names must be HTTPS unless it is one of those too.
+2. **Fetch and verify.** The config and every layer are hashed with SHA-256 as
+   they stream to a temporary file, and are renamed into the cache
+   (`blobs/sha256/<hex>`, in `--cache`, `$RVPOD_OCI_CACHE` or `~/.cache/rvpod/oci`;
+   `scripts/build-image.sh` uses `target/oci-cache`) only if the hash and the size
+   are right. A cached blob is hashed again each time it is opened, and one that
+   fails is deleted and fetched afresh, so a build never uses unverified bytes
+   (a manifest fetched by tag cannot be checked, but its digest is computed and
+   logged). Before anything is downloaded the manifest's sizes are checked
+   against caps (2 GiB for a compressed layer and 4 GiB for the image, as
+   `--max-layer-mib` and `--max-image-mib` set them), and each stream is cut
+   off at its declared size, so nothing is written past them. Manifests are cached by digest too, so a build of a reference that
+   pins a digest, with its layers cached, makes no request at all. A tag needs one
+   request, for its manifest.
+3. **Unpack into a tree.** Layers are applied in order to a root filesystem
+   held in memory (`tree.rs`), never to the host's: gzip and zstd layers, in
+   OCI or Docker media types. `.wh.<name>` deletes and `.wh..wh..opq` makes a
+   directory opaque, in both cases only for what lower layers put there, as the
+   specification says. Hard links share a node, and are hard links on the disk.
+   Absolute paths and `..` are errors. A write through a symlink is resolved
+   inside the tree as a `chroot` would (an absolute link points at the tree's
+   root), and a link to nowhere is an error. Modes, owners and times are the
+   layer's. FIFOs are kept; device nodes are not written to the disk (they are
+   counted in the log: the container runtime makes the container's own `/dev`);
+   extended attributes (file capabilities) are dropped. The tree is in memory,
+   so the image's uncompressed size is the builder's memory, capped at 2 GiB,
+   and the tree is bounded in other ways, so that an image cannot exhaust the
+   builder with a small download: paths of at most 4096 names, names of at most
+   255 bytes, symlink targets of at most 4096 bytes and a million nodes.
+4. **Write `config.json`** (`runtime.rs`), the one place where the policy for a
+   container lives: `Entrypoint` and `Cmd` as the arguments, `Env` over Docker's
+   defaults (`PATH`, `HOSTNAME`, `TERM=xterm`, `HOME`), `WorkingDir` (made if
+   the image lacks it), `User` as a name or number (names are looked up in the
+   image's `/etc/passwd` and `/etc/group`, with supplementary groups, as Docker
+   does), the hostname from the image's name (`library/python` is `python`),
+   a terminal, and the namespaces, mounts, masked paths and cgroup limits of
+   `guest/bundle` (64 MiB of memory, 64 processes, half a CPU), with Docker's
+   default capabilities (the fourteen images are written to run with, rather
+   than the three `crun spec` grants). `noNewPrivileges` stays on, as in
+   `crun spec`, which Docker does not set: a setuid binary in the image (`su`,
+   `sudo`) does not gain privileges in the container, and file capabilities are
+   dropped anyway, so processes that need either to work (rare in the images
+   this is for) need `config.json` changed. The Entrypoint and the Cmd are also
+   recorded apart, in `annotations` (see below). A test fails if `guest/bundle`'s
+   limits drift from the Rust ones.
+5. **Make the disk** (`disk.rs`). The tree is staged to a new directory, made
+   with mode 0700 in the output's directory (so nothing in an image, a setuid
+   file say, is reachable by other users while it is there, and nothing but
+   what the build made is ever removed), as root, or
+   under `fakeroot`, which keeps what `chown`, `chmod` and `mknod` were told, and
+   `mke2fs -d` builds the filesystem from it, so owners and modes inside the image
+   are the layers', not the builder's (a test reads them back with `debugfs`, and
+   CI runs it under `fakeroot`). I chose `mke2fs -d` under `fakeroot` over
+   writing ext4 from Rust (a great deal of code to get right) and over `debugfs`
+   scripts (slow, with every file staged as well). The filesystem is ext4 with no
+   journal (it is mounted read-only), no reserved blocks and a UUID taken from the
+   manifest digest; it holds `config.json` and `rootfs/`. Its size is worked out
+   from the tree, with headroom, unless `--size` is given (a size that cannot hold
+   the files and inodes is refused before `mke2fs` runs, and an estimate that
+   `mke2fs` still finds too small is grown, with its message logged). `python:3-alpine` is 63 MiB.
+6. **Chunk it for the browser** with the chunker as it is:
+   `bash scripts/chunk-rootfs.sh target/images/python-3-alpine.ext4
+   target/web/images/python-3-alpine`. The browser does not use it yet (7c).
+
+#### In the guest
+
+The agent and its protocol (version 2) are unchanged. Preparing a disk is
+`rvpod-image-bundle [DEV [DIR]] [--entrypoint] [-- ARG...]` (`guest/image-bundle`), a script in
+the root disk beside `rvpod-bundle`: it mounts the disk read-only (default
+`/dev/vdb`), puts an overlay over its `rootfs` whose upper layer is in a tmpfs,
+copies `config.json` (with `ARG...` as the Cmd, if given: the image's Entrypoint
+is kept, as for `docker run IMAGE ARG...`, and `--entrypoint` makes `ARG...` the
+whole command, as `docker run --entrypoint` does), and prints the bundle's path, `/run/image/bundle`. A host runs
+it with `Run` and then starts the container with `Container` on that bundle, both
+of which version 2 has; nothing about a disk needed the agent. The container
+always starts from the image as built, and what it writes is in memory and gone
+with it. Running it again starts over.
+
+The exit test is `runs_python_from_an_image_disk_with_crun`
+(`crates/rvpod-machine/tests/linux_boot.rs`): it boots the Alpine root disk with
+`python:3-alpine`'s disk as the second, runs
+`python3 -c 'print(6*7)'` in a container through the agent and reads `42` from the
+session (150 million instructions from the container's start), then runs the
+image's shell to check that the image's hostname, user, working directory and
+`PATH` are in effect and that writes land in the overlay and not on the disk. It
+needs the disk from `scripts/build-image.sh python:3-alpine`, and is gated by
+`RVPOD_REQUIRE_LINUX` like the others. CI builds the disk with a cache keyed on
+the digest the tag names, and the nightly build pulls it afresh.
+
+Known limits:
+
+- Slow first imports. `python:3-alpine` ships no `.pyc` files, and the
+  overlay is in memory, so each container compiles from source every module it
+  imports that is not frozen into Python: `python3 -c 'print(6*7)'` needs none, but
+  `import re` or `typing` costs seconds of emulated time, and Python's own REPL
+  (which imports a dozen such modules) had not reached its prompt after two
+  billion instructions. Pre-compiling
+  into the disk needs a build step that runs the image's Python in the guest, which
+  is future work.
+- Anonymous pulls only, and Docker Hub limits them per address.
+- The guest has no network, so `pip install` and the like wait for phase 8.
+- Image volumes (`VOLUME`), exposed ports, health checks and `STOPSIGNAL` are
+  ignored.
+- The disk is not byte-for-byte reproducible (the filesystem records the build
+  time), though its UUID is.
 
 ### Snapshots
 

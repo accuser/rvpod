@@ -5,7 +5,10 @@
 #
 #   bash scripts/chunk-rootfs.sh [IMAGE] [OUT_DIR] [CHUNK_KIB]
 #
-# Run build-rootfs.sh first. The chunk size defaults to what `rvpod
+# Run build-rootfs.sh first. It cuts any disk: an image disk from
+# build-image.sh goes the same way, into a directory of its own, e.g.
+# `bash scripts/chunk-rootfs.sh target/images/python-3-alpine.ext4
+# target/web/images/python-3-alpine`. The chunk size defaults to what `rvpod
 # chunk-image` uses. Phase 6 publishes the same output to a CDN: chunks are
 # named by their hash, so they can be cached for ever.
 

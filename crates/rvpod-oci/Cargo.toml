@@ -1,0 +1,32 @@
+[package]
+name = "rvpod-oci"
+description = "rvpod's image pipeline: pulls an OCI image from a registry and builds the disk a guest runs it from"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+flate2 = "1"
+ruzstd = "0.9.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = { version = "0.4", default-features = false }
+
+# The registry client and the disk builder (which makes users and devices
+# and runs `mke2fs`) are for the native tool only: the browser never builds
+# an image, and the HTTP stack's TLS library has no WebAssembly build. The
+# rest of the crate is plain Rust, so it still compiles and is tested for
+# `wasm32-wasip1` with the rest of the workspace.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+libc = "0.2"
+tempfile = "3"
+# rustls with the platform's trust store, so a proxy's CA (SSL_CERT_FILE) is
+# honoured; no gzip middleware, because layers are hashed as they came.
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
+
+[lints]
+workspace = true

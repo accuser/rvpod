@@ -20,6 +20,7 @@ rvpod-snapshot = { path = "crates/rvpod-snapshot" }
 rvpod-machine = { path = "crates/rvpod-machine" }
 rvpod-agent-protocol = { path = "crates/rvpod-agent-protocol" }
 rvpod-web = { path = "crates/rvpod-web" }
+rvpod-oci = { path = "crates/rvpod-oci" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
