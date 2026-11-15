@@ -7,7 +7,8 @@ name: Nightly
 #   key leaves out the emulator, so this is what notices a change that breaks
 #   provisioning inside rvpod. It also notices when a pinned Alpine download
 #   disappears from the mirrors. The image disk (python:3-alpine, from Docker
-#   Hub) is built afresh too.
+#   Hub, as guest/images.lock pins it) is built afresh too, and the registry is
+#   asked whether the tag has moved on from the pin (an issue if so).
 # - The benchmark (bench.yml): boot time and MIPS in each browser and natively.
 #   It records figures and never fails for being slow.
 #
@@ -136,12 +137,13 @@ jobs:
         run: |
           bash scripts/build-linux.sh
           bash scripts/build-rootfs.sh
-      # Also from nothing: python:3-alpine is pulled afresh (no blob cache), as
-      # whatever the tag is that night, so a change in the registry's or the
-      # image's format shows up here. Its Python bytecode is compiled in the
-      # guest just built, which is the emulator's own test of running Python.
+      # Also from nothing: the image guest/images.lock pins is pulled afresh
+      # (no blob cache), so a change in the registry's format shows up here.
+      # Its Python bytecode is compiled in the guest just built, which is the
+      # emulator's own test of running Python. (That the tag has moved on is
+      # `image-drift`'s to say, below.)
       - name: Build the image disk
-        run: bash scripts/build-image.sh python:3-alpine
+        run: bash scripts/build-image.sh lock:python
       - name: Boot from the initramfs and from the Alpine root disk, drive the agent, and run Python (and its REPL) from an image disk
         env:
           RVPOD_REQUIRE_LINUX: 1
@@ -153,6 +155,56 @@ jobs:
           name: guest-logs
           path: target/linux/*.log
           if-no-files-found: ignore
+
+  # The images are built from the digests guest/images.lock pins. This asks
+  # the registry whether the tags have moved on from them (a HEAD request, which
+  # Docker Hub does not count against its pull limits) and says so in an issue:
+  # a moved tag is for a person to look at, and to pin again in a commit CI
+  # checks (`bash scripts/image-lock.sh --update NAME`), not a failure of the
+  # code. It does not fail the run either way.
+  image-drift:
+    name: Have the pinned images' tags moved?
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: nightly-drift
+      - name: Compare each tag with its pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set +e
+          for name in $(awk '!/^#/ && NF { print $1 }' guest/images.lock); do
+            said=$(bash scripts/image-lock.sh --check "$name" 2>&1)
+            status=$?
+            echo "$name: $said"
+            [ "$status" = 0 ] && continue
+            title="The pinned image $name has a newer tag"
+            body="$said. Nothing is broken: CI, the deploy and the nightly build still use the digest in guest/images.lock. To take the new image, run \`bash scripts/image-lock.sh --update $name\` and commit guest/images.lock; CI then builds and tests it. (From $RUN.)"
+            case "$said" in
+              *"has moved"*) ;;
+              *) echo "::warning::could not compare $name with its tag: $said"; continue ;;
+            esac
+            gh label create image-drift --color FBCA04 --description "A pinned image's tag has moved" --force
+            issue=$(gh issue list --label image-drift --state open --search "\"$title\" in:title" --json number --jq '.[0].number')
+            if [ -n "$issue" ]; then
+              gh issue comment "$issue" --body "$body"
+            else
+              gh issue create --label image-drift --title "$title" --body "$body"
+            fi
+          done
+          exit 0
 
   bench:
     name: Benchmark

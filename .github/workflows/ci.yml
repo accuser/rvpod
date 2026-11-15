@@ -121,29 +121,23 @@ jobs:
 
       # The image disk: python:3-alpine, pulled from Docker Hub by `rvpod image
       # build`, with its Python bytecode compiled in the guest
-      # (`--precompile`). A tag moves, so the cache is keyed on the digest the
-      # tag names (the index's: one HEAD request, which Docker Hub does not
-      # count against its pull limits, so a cache hit pulls nothing) and on
-      # what builds the disk: the image pipeline, the CLI that runs the guest
-      # for it, the script, and the guest it runs in (the same inputs as the
-      # guest's own key, below: not the emulator, as with the guest). The
-      # build logs the linux/riscv64 manifest it resolved.
-      - name: Look up python:3-alpine
-        id: image
-        run: |
-          cargo build --release -p rvpod-cli
-          digest=$(target/release/rvpod image digest python:3-alpine --primary-only)
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
-          echo "python:3-alpine is \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
+      # (`--precompile`). It is built from the digest guest/images.lock pins
+      # (not from the tag, which moves: the deploy and the nightly run build
+      # the same image, so what is tested is what is released), and the cache
+      # is keyed on that file and on what builds the disk: the image pipeline,
+      # the CLI that runs the guest for it, the script, and the guest it runs
+      # in (the same inputs as the guest's own key, below: not the emulator, as
+      # with the guest). The build logs the linux/riscv64 manifest it
+      # resolved.
       - name: Cache the image disk
         id: image-cache
         uses: actions/cache@v4
         with:
           path: target/images
-          key: image-${{ runner.os }}-python-3-alpine-${{ steps.image.outputs.digest }}-${{ hashFiles('crates/rvpod-oci/**', 'crates/rvpod-cli/src/precompile.rs', 'crates/rvpod-cli/src/image.rs', 'scripts/build-image.sh', 'scripts/build-linux.sh', 'scripts/build-rootfs.sh', 'guest/**', 'crates/rvpod-agent/**', 'crates/rvpod-agent-protocol/**', '.cargo/config.toml') }}
+          key: image-${{ runner.os }}-python-${{ hashFiles('guest/images.lock', 'crates/rvpod-oci/**', 'crates/rvpod-cli/src/precompile.rs', 'crates/rvpod-cli/src/image.rs', 'scripts/build-image.sh', 'scripts/image-lock.sh', 'scripts/build-linux.sh', 'scripts/build-rootfs.sh', 'guest/**', 'crates/rvpod-agent/**', 'crates/rvpod-agent-protocol/**', '.cargo/config.toml') }}
       - name: Build the image disk (cache miss)
         if: steps.image-cache.outputs.cache-hit != 'true'
-        run: bash scripts/build-image.sh python:3-alpine
+        run: bash scripts/build-image.sh lock:python
 
       - name: Boot from the initramfs and from the Alpine root disk, drive the agent, and run Python (and its REPL) from an image disk
         env:
@@ -222,23 +216,18 @@ jobs:
       # built and cached, under the same key, so it is a hit unless it was
       # evicted) cut into chunks, and the snapshot taken with that disk
       # attached as the second disk and the REPL running at its prompt.
-      - name: Look up python:3-alpine
-        id: image
-        run: |
-          digest=$(target/release/rvpod image digest python:3-alpine)
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - name: Restore the image disk
         id: image-cache
         uses: actions/cache/restore@v4
         with:
           path: target/images
-          key: image-${{ runner.os }}-python-3-alpine-${{ steps.image.outputs.digest }}-${{ hashFiles('crates/rvpod-oci/**', 'crates/rvpod-cli/src/precompile.rs', 'crates/rvpod-cli/src/image.rs', 'scripts/build-image.sh', 'scripts/build-linux.sh', 'scripts/build-rootfs.sh', 'guest/**', 'crates/rvpod-agent/**', 'crates/rvpod-agent-protocol/**', '.cargo/config.toml') }}
+          key: image-${{ runner.os }}-python-${{ hashFiles('guest/images.lock', 'crates/rvpod-oci/**', 'crates/rvpod-cli/src/precompile.rs', 'crates/rvpod-cli/src/image.rs', 'scripts/build-image.sh', 'scripts/image-lock.sh', 'scripts/build-linux.sh', 'scripts/build-rootfs.sh', 'guest/**', 'crates/rvpod-agent/**', 'crates/rvpod-agent-protocol/**', '.cargo/config.toml') }}
       - name: Build the image disk (cache miss)
         if: steps.image-cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q e2fsprogs fakeroot
-          bash scripts/build-image.sh python:3-alpine
+          bash scripts/build-image.sh lock:python
       - name: Build the Python image's chunks and snapshot
         run: bash scripts/build-image-web.sh
 

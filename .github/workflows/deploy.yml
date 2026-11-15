@@ -48,6 +48,8 @@ on:
       - "scripts/build-snapshot.sh"
       - "scripts/build-image-web.sh"
       - "scripts/build-image.sh"
+      - "scripts/image-lock.sh"
+      - "guest/images.lock"
       - "crates/rvpod-web/**"
   workflow_dispatch:
 
@@ -156,23 +158,18 @@ jobs:
       # The Python image: the same key as ci.yml's, so that this is a hit
       # whenever CI has built it for the same inputs, and a miss builds it
       # (about twenty minutes, mostly the bytecode compile) and saves it.
-      - name: Look up python:3-alpine
-        id: image
-        run: |
-          cargo build --release -p rvpod-cli
-          echo "digest=$(target/release/rvpod image digest python:3-alpine)" >> "$GITHUB_OUTPUT"
       - name: Cache the image disk
         id: image-cache
         uses: actions/cache@v4
         with:
           path: target/images
-          key: image-${{ runner.os }}-python-3-alpine-${{ steps.image.outputs.digest }}-${{ hashFiles('crates/rvpod-oci/**', 'crates/rvpod-cli/src/precompile.rs', 'crates/rvpod-cli/src/image.rs', 'scripts/build-image.sh', 'scripts/build-linux.sh', 'scripts/build-rootfs.sh', 'guest/**', 'crates/rvpod-agent/**', 'crates/rvpod-agent-protocol/**', '.cargo/config.toml') }}
+          key: image-${{ runner.os }}-python-${{ hashFiles('guest/images.lock', 'crates/rvpod-oci/**', 'crates/rvpod-cli/src/precompile.rs', 'crates/rvpod-cli/src/image.rs', 'scripts/build-image.sh', 'scripts/image-lock.sh', 'scripts/build-linux.sh', 'scripts/build-rootfs.sh', 'guest/**', 'crates/rvpod-agent/**', 'crates/rvpod-agent-protocol/**', '.cargo/config.toml') }}
       - name: Build the image disk (cache miss)
         if: steps.image-cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q e2fsprogs fakeroot
-          bash scripts/build-image.sh python:3-alpine
+          bash scripts/build-image.sh lock:python
       - name: Build the Python image's chunks and snapshot
         run: bash scripts/build-image-web.sh
 
