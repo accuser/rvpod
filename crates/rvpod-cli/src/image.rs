@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use rvpod_oci::registry::Registry;
-use rvpod_oci::{BlobCache, Platform, Reference, disk, image};
+use rvpod_oci::{BlobCache, Caps, Platform, Reference, disk, image};
 
 /// What `rvpod image` was asked to do.
 struct Args {
@@ -15,6 +15,16 @@ struct Args {
     size_mib: Option<u64>,
     platform: Platform,
     cache: Option<String>,
+    caps: Caps,
+}
+
+/// A positive number of MiB, as bytes.
+fn mib(text: &str, flag: &str) -> Result<u64, String> {
+    text.parse::<u64>()
+        .ok()
+        .filter(|mib| *mib > 0)
+        .and_then(|mib| mib.checked_mul(1 << 20))
+        .ok_or_else(|| format!("{flag} needs a number of MiB"))
 }
 
 fn parse(mut args: impl Iterator<Item = String>, build: bool) -> Result<Args, String> {
@@ -24,6 +34,7 @@ fn parse(mut args: impl Iterator<Item = String>, build: bool) -> Result<Args, St
         size_mib: None,
         platform: Platform::linux_riscv64(),
         cache: None,
+        caps: Caps::default(),
     };
     let value = |args: &mut dyn Iterator<Item = String>, flag: &str| {
         args.next().ok_or_else(|| format!("{flag} needs a value"))
@@ -39,6 +50,12 @@ fn parse(mut args: impl Iterator<Item = String>, build: bool) -> Result<Args, St
                         .filter(|mib| *mib > 0)
                         .ok_or("--size needs a number of MiB")?,
                 );
+            }
+            "--max-layer-mib" if build => {
+                parsed.caps.layer = mib(&value(&mut args, "--max-layer-mib")?, "--max-layer-mib")?;
+            }
+            "--max-image-mib" if build => {
+                parsed.caps.image = mib(&value(&mut args, "--max-image-mib")?, "--max-image-mib")?;
             }
             "--platform" => {
                 parsed.platform =
@@ -75,7 +92,8 @@ fn cache_dir(arg: Option<&str>) -> Result<PathBuf, String> {
     Ok(base.join("rvpod/oci"))
 }
 
-/// `rvpod image build <ref> --out FILE [--size MIB] [--platform P] [--cache DIR]`,
+/// `rvpod image build <ref> --out FILE [--size MIB] [--platform P] [--cache DIR]
+/// [--max-layer-mib N] [--max-image-mib N]`,
 /// `rvpod image resolve <ref> [--platform P] [--cache DIR]` and
 /// `rvpod image digest <ref>`.
 pub fn run(mut args: impl Iterator<Item = String>) -> Result<ExitCode, String> {
@@ -138,6 +156,7 @@ fn build(args: impl Iterator<Item = String>) -> Result<ExitCode, String> {
     let options = image::Options {
         platform: args.platform,
         size_mib: args.size_mib,
+        caps: args.caps,
         ..image::Options::default()
     };
     let built = image::build(&registry, &cache, &image, &out, &options, &mut |message| {

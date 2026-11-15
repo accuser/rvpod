@@ -10,6 +10,7 @@
 //! rvpod snapshot-info <file>
 //! rvpod chunk-image <image> <out-dir> [--chunk-kib N]
 //! rvpod image build <ref> --out FILE [--size MIB] [--platform OS/ARCH] [--cache DIR]
+//!                    [--max-layer-mib N] [--max-image-mib N]
 //! rvpod image resolve <ref> [--platform OS/ARCH] [--cache DIR]
 //! rvpod image digest <ref>
 //! ```
@@ -22,7 +23,10 @@
 //! the browser; `image resolve` prints the manifest digest a reference
 //! resolves to, which pins the build; `image digest` asks the registry what a
 //! tag names now with a request Docker Hub does not count against its pull
-//! limits, to name a cache by. All are native only.
+//! limits, to name a cache by. All are native only. A build refuses an image
+//! whose compressed layers are over 2 GiB each or 4 GiB in all (as the
+//! manifest declares them) before downloading, unless told otherwise with
+//! `--max-layer-mib` and `--max-image-mib`.
 //!
 //! `run` loads a bare-metal ELF program (such as a `riscv-tests` binary)
 //! and runs it until it reports through HTIF `tohost`. `--trace` prints each
@@ -82,6 +86,7 @@ const USAGE: &str = "usage:
   rvpod snapshot-info <file>
   rvpod chunk-image <image> <out-dir> [--chunk-kib N]
   rvpod image build <ref> --out FILE [--size MIB] [--platform OS/ARCH] [--cache DIR]
+                     [--max-layer-mib N] [--max-image-mib N]
   rvpod image resolve <ref> [--platform OS/ARCH] [--cache DIR]
   rvpod image digest <ref>";
 

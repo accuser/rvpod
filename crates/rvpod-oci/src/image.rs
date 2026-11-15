@@ -6,7 +6,7 @@ use std::path::Path;
 use crate::cache::BlobCache;
 use crate::disk::{self, Options as DiskOptions};
 use crate::error::{Error, Result};
-use crate::pull::{self, Resolved, Source};
+use crate::pull::{self, Caps, Resolved, Source};
 use crate::reference::{Platform, Reference};
 use crate::runtime::{self, Limits};
 use crate::tree::Tree;
@@ -18,6 +18,8 @@ pub struct Options {
     /// The disk's size in MiB, or `None` to work it out.
     pub size_mib: Option<u64>,
     pub limits: Limits,
+    /// How much may be downloaded.
+    pub caps: Caps,
 }
 
 impl Default for Options {
@@ -26,6 +28,7 @@ impl Default for Options {
             platform: Platform::linux_riscv64(),
             size_mib: None,
             limits: Limits::default(),
+            caps: Caps::default(),
         }
     }
 }
@@ -65,7 +68,15 @@ pub fn build(
         log(format!("index digest {}", resolved.top));
     }
     log(format!("manifest digest {}", resolved.manifest));
-    let pulled = pull::fetch(source, cache, image, &options.platform, resolved, log)?;
+    let pulled = pull::fetch(
+        source,
+        cache,
+        image,
+        &options.platform,
+        resolved,
+        options.caps,
+        log,
+    )?;
 
     let mut tree = Tree::default();
     for (i, layer) in pulled.resolved.layers.iter().enumerate() {
@@ -111,7 +122,7 @@ pub fn build(
         report.size_mib,
         report.inodes,
         if report.devices_skipped > 0 {
-            format!(", {} device nodes or FIFOs skipped", report.devices_skipped)
+            format!(", {} device nodes left out", report.devices_skipped)
         } else {
             String::new()
         }

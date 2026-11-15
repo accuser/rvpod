@@ -40,5 +40,6 @@ pub mod tree;
 
 pub use cache::BlobCache;
 pub use error::{Error, Result};
+pub use pull::Caps;
 pub use reference::{Digest, Platform, Reference};
 pub use tree::Tree;

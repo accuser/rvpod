@@ -213,12 +213,12 @@ impl Registry {
 
     /// Asks the challenge's token service for an anonymous pull token.
     fn fetch_token(&self, challenge: &Challenge, repository: &str) -> Result<String> {
-        check_realm(&challenge.realm)?;
         #[derive(Deserialize)]
         struct Token {
             token: Option<String>,
             access_token: Option<String>,
         }
+        check_realm(&challenge.realm)?;
         let scope = challenge
             .scope
             .clone()

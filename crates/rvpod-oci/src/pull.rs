@@ -168,6 +168,54 @@ fn ensure_blob(
     Ok(true)
 }
 
+/// How much may be downloaded: the sizes are what the manifest declares, and
+/// each blob's stream is cut off at its declared size, so these bound the
+/// bytes written to the cache as well as asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Caps {
+    /// The most one compressed layer may be, in bytes.
+    pub layer: u64,
+    /// The most the layers and configuration may be together, in bytes.
+    pub image: u64,
+}
+
+impl Default for Caps {
+    /// 2 GiB a layer and 4 GiB an image.
+    fn default() -> Self {
+        Self {
+            layer: 2 << 30,
+            image: 4 << 30,
+        }
+    }
+}
+
+impl Caps {
+    /// Refuses `resolved` if what it declares is over a cap, before any layer
+    /// is downloaded.
+    fn check(&self, resolved: &Resolved) -> Result<()> {
+        let mut total = resolved.config.size;
+        for (i, layer) in resolved.layers.iter().enumerate() {
+            if layer.size > self.layer {
+                return Err(Error::Registry(format!(
+                    "layer {} ({}) is {} bytes compressed, over the limit of {} (raise it with --max-layer-mib)",
+                    i + 1,
+                    layer.digest,
+                    layer.size,
+                    self.layer
+                )));
+            }
+            total = total.saturating_add(layer.size);
+        }
+        if total > self.image {
+            return Err(Error::Registry(format!(
+                "the image is {total} bytes compressed, over the limit of {} (raise it with --max-image-mib)",
+                self.image
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Everything an image is built from, in the cache and in memory.
 #[derive(Clone, Debug)]
 pub struct Pulled {
@@ -177,15 +225,18 @@ pub struct Pulled {
 
 /// Fetches the config and every layer of `resolved` into the cache (the
 /// ones already there are not fetched again), each checked against its
-/// digest, and returns the parsed config. `log` hears what is going on.
+/// digest, and returns the parsed config. Nothing is fetched if the manifest
+/// declares more than `caps` allow. `log` hears what is going on.
 pub fn fetch(
     source: &dyn Source,
     cache: &BlobCache,
     image: &Reference,
     platform: &Platform,
     resolved: Resolved,
+    caps: Caps,
     log: &mut dyn FnMut(String),
 ) -> Result<Pulled> {
+    caps.check(&resolved)?;
     let config_digest = Digest::parse(&resolved.config.digest)?;
     let config_size = resolved.config.size.min(CONFIG_LIMIT);
     ensure_blob(
@@ -348,9 +399,17 @@ mod tests {
         assert_eq!(resolved.layers[0].digest, layer);
 
         let mut log = Vec::new();
-        let pulled = fetch(&reg, &cache, &image, &platform, resolved, &mut |m| {
-            log.push(m);
-        })
+        let pulled = fetch(
+            &reg,
+            &cache,
+            &image,
+            &platform,
+            resolved,
+            Caps::default(),
+            &mut |m| {
+                log.push(m);
+            },
+        )
         .unwrap();
         assert_eq!(
             pulled.config.config.cmd.as_deref(),
@@ -373,6 +432,7 @@ mod tests {
             &tagged,
             &platform,
             resolved.clone(),
+            Caps::default(),
             &mut |_| {},
         )
         .unwrap();
@@ -382,9 +442,15 @@ mod tests {
         let again = resolve(&offline, &cache, &pinned, &platform).unwrap();
         assert_eq!(again.manifest, riscv);
         let mut log = Vec::new();
-        fetch(&offline, &cache, &pinned, &platform, again, &mut |m| {
-            log.push(m);
-        })
+        fetch(
+            &offline,
+            &cache,
+            &pinned,
+            &platform,
+            again,
+            Caps::default(),
+            &mut |m| log.push(m),
+        )
         .unwrap();
         assert!(
             offline.requests.borrow().is_empty(),
@@ -404,7 +470,16 @@ mod tests {
         let image = Reference::parse("example.com/app").unwrap();
         let platform = Platform::linux_riscv64();
         let resolved = resolve(&reg, &cache, &image, &platform).unwrap();
-        let err = fetch(&reg, &cache, &image, &platform, resolved, &mut |_| {}).unwrap_err();
+        let err = fetch(
+            &reg,
+            &cache,
+            &image,
+            &platform,
+            resolved,
+            Caps::default(),
+            &mut |_| {},
+        )
+        .unwrap_err();
         assert!(matches!(err, Error::Digest { .. }), "{err}");
         assert!(
             cache.open(&layer).unwrap().is_none(),
@@ -442,6 +517,104 @@ mod tests {
         assert!(
             text.contains("no linux/s390x manifest") && text.contains("linux/amd64"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn a_manifest_over_the_caps_is_refused_before_anything_is_downloaded() {
+        let (reg, _, layer) = registry();
+        let image = Reference::parse("example.com/app").unwrap();
+        let platform = Platform::linux_riscv64();
+        let cache = scratch("caps");
+        let resolved = resolve(&reg, &cache, &image, &platform).unwrap();
+        let size = resolved.layers[0].size;
+        let blob_requests = || {
+            reg.requests
+                .borrow()
+                .iter()
+                .filter(|r| r.contains("blob"))
+                .count()
+        };
+        let before = blob_requests();
+        let tight_layer = Caps {
+            layer: size - 1,
+            image: u64::MAX,
+        };
+        let err = fetch(
+            &reg,
+            &cache,
+            &image,
+            &platform,
+            resolved.clone(),
+            tight_layer,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--max-layer-mib"), "{err}");
+        let tight_image = Caps {
+            layer: u64::MAX,
+            image: size,
+        };
+        let err = fetch(
+            &reg,
+            &cache,
+            &image,
+            &platform,
+            resolved.clone(),
+            tight_image,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--max-image-mib"), "{err}");
+        assert_eq!(blob_requests(), before, "nothing was asked for");
+        assert!(cache.open(&layer).unwrap().is_none());
+        // Exactly at the caps is fine.
+        let exact = Caps {
+            layer: size,
+            image: size + resolved.config.size,
+        };
+        fetch(
+            &reg,
+            &cache,
+            &image,
+            &platform,
+            resolved,
+            exact,
+            &mut |_| {},
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_blob_longer_than_declared_is_cut_off_and_not_cached() {
+        let (mut reg, _, layer) = registry();
+        let mut longer = reg.blobs[&layer.to_string()].clone();
+        longer.extend(std::iter::repeat_n(0u8, 1 << 20));
+        reg.blobs.insert(layer.to_string(), longer);
+        let cache = scratch("longer");
+        let image = Reference::parse("example.com/app").unwrap();
+        let platform = Platform::linux_riscv64();
+        let resolved = resolve(&reg, &cache, &image, &platform).unwrap();
+        let err = fetch(
+            &reg,
+            &cache,
+            &image,
+            &platform,
+            resolved,
+            Caps::default(),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("larger than"), "{err}");
+        let dir = cache.path(&layer).parent().unwrap().to_owned();
+        assert!(
+            !fs::read_dir(dir).unwrap().any(|e| {
+                e.unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(&layer.hex()[..16])
+            }),
+            "no partial file is left"
         );
     }
 }
