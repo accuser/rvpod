@@ -11,6 +11,7 @@
 //! rvpod chunk-image <image> <out-dir> [--chunk-kib N]
 //! rvpod image build <ref> --out FILE [--size MIB] [--platform OS/ARCH] [--cache DIR]
 //!                    [--max-layer-mib N] [--max-image-mib N]
+//!                    [--precompile [--kernel FILE] [--root-disk FILE]]
 //! rvpod image resolve <ref> [--platform OS/ARCH] [--cache DIR]
 //! rvpod image digest <ref>
 //! ```
@@ -66,6 +67,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(not(target_family = "wasm"))]
 mod image;
+#[cfg(not(target_family = "wasm"))]
+mod precompile;
 
 use rvpod_cli::host::{FileDisk, OsEntropy};
 use rvpod_cli::snapshot::{self, Build, DiskSource, DiskSpec, HostDisk, RestoreFailure, serve_all};
@@ -87,6 +90,7 @@ const USAGE: &str = "usage:
   rvpod chunk-image <image> <out-dir> [--chunk-kib N]
   rvpod image build <ref> --out FILE [--size MIB] [--platform OS/ARCH] [--cache DIR]
                      [--max-layer-mib N] [--max-image-mib N]
+                     [--precompile [--kernel FILE] [--root-disk FILE]]
   rvpod image resolve <ref> [--platform OS/ARCH] [--cache DIR]
   rvpod image digest <ref>";
 

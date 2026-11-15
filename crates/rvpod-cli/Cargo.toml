@@ -30,8 +30,10 @@ rvpod-agent-protocol.workspace = true
 # this crate only has to compile.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 zstd = "0.13"
-# The image pipeline's registry client and disk builder (`rvpod image`).
+# The image pipeline's registry client and disk builder (`rvpod image`), and
+# the scratch disk `--precompile` has the guest write to.
 rvpod-oci.workspace = true
+tempfile = "3"
 
 [dev-dependencies]
 # The browser's machine, to check it against the snapshot builder natively.
