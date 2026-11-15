@@ -5,7 +5,8 @@ minimal Linux kernel in a browser tab, and runs unmodified riscv64 OCI
 containers with `crun` — entirely client-side.
 
 > **Status: phase 7a (containers in the guest) and 7b (pre-built OCI images)
-> are in; 7c, running them in the browser, is next. Phase 6a (snapshots: the format, save and restore of the whole
+> are in; 7c, running them in the browser, is under way: its first half, Python
+> that starts in reasonable time natively ("Images"), is in this tree. Phase 6a (snapshots: the format, save and restore of the whole
 > machine, and the native builder) and 6b (restoring in the browser) are in;
 > 6c, publishing to Cloudflare from CI and measuring the 2 s target there
 > ("Deploying"), is next to be checked on the real site. Phase 5 (browser) is complete bar one manual check: Alpine boots
@@ -316,7 +317,8 @@ anything from the image:
 
 ```sh
 cargo run --release -p rvpod-cli -- image build python:3-alpine --out python.ext4
-# or: bash scripts/build-image.sh python:3-alpine   (target/images/python-3-alpine.ext4)
+# or: bash scripts/build-image.sh python:3-alpine   (target/images/python-3-alpine.ext4,
+#     with Python's bytecode compiled in: see "Precompiled bytecode")
 ```
 
 The disk is attached as a second disk beside the Alpine root disk, and the
@@ -332,9 +334,9 @@ crun run --bundle "$(rvpod-image-bundle)" py                                    
 ```
 
 `rvpod image build <ref> --out FILE [--size MIB] [--platform OS/ARCH] [--cache DIR]
-[--max-layer-mib N] [--max-image-mib N]` needs `e2fsprogs` and, unless it runs as root, `fakeroot` (it runs itself again
+[--max-layer-mib N] [--max-image-mib N] [--precompile [--kernel FILE] [--root-disk FILE]]` needs `e2fsprogs` and, unless it runs as root, `fakeroot` (it runs itself again
 under it). `rvpod image resolve <ref>` prints the digest of the `linux/riscv64`
-manifest a reference resolves to, and `rvpod image digest <ref>` the digest of
+manifest a reference resolves to, and `rvpod image digest <ref> [--primary-only]` the digest of
 whatever the reference names now, by a HEAD request (which Docker Hub does not
 count against its pull limits): CI keys its cache on that. The build logs every
 digest it resolves, and prints the manifest's last, alone. To pin an image,
@@ -418,6 +420,104 @@ tested (a registry in a `HashMap`, and synthetic tarballs):
    `bash scripts/chunk-rootfs.sh target/images/python-3-alpine.ext4
    target/web/images/python-3-alpine`. The browser does not use it yet (7c).
 
+#### Precompiled bytecode
+
+`rvpod image build --precompile` (the default in `scripts/build-image.sh`;
+`PRECOMPILE=0` skips it) runs the image's own Python over its library, in the
+guest, before the disk is written, so that the disk carries `.pyc` files and the
+REPL starts without compiling anything:
+
+1. The image is unpacked and written to a scratch disk as usual.
+2. The guest the `linux` command boots (`target/linux/Image` and
+   `rootfs.ext4`, or `--kernel` and `--root-disk`) is started with that disk
+   read-only as `/dev/vdb` and an empty scratch disk as `/dev/vdc`. The agent runs
+   `rvpod-image-bundle` with the compile as the container's command: the
+   image's `python3` running `compileall.compile_dir` over
+   `/usr/local/lib/python3.N` (one process, quiet, the library as
+   `unchecked-hash` and its `site-packages` as `checked-hash`; see below).
+3. The compile writes into the overlay's upper layer (memory), and `tar` copies
+   its `.pyc` files to the scratch disk.
+4. The host reads that archive, keeps only regular, non-empty
+   `__pycache__/NAME.cpython-TAG.pyc` files whose `NAME.py` is in the image
+   (anything else the guest wrote is ignored, and counted in the log), gives
+   each its source's modification time, and adds them to the tree.
+5. The disk is written from the tree, as it is for any image.
+
+The alternative was to let the guest write the image disk itself (attach it
+read-write, run the compile, and keep the disk). That is simpler, but then the
+bytes of the disk are whatever the guest's kernel and `e2fsck` made of them, the
+guest's clock goes into every inode, and the layout is no longer the one
+`rvpod_oci::disk` guarantees. With the overlay the disk stays read-only to the
+guest, the guest's output is a list of files that the host can check, and the
+host still writes the one disk the one way. The cost is a second write of the
+tree (the scratch disk).
+
+The bytecode carries a hash of its source and no timestamp, which is what makes
+it deterministic and independent of the build's clock. Two kinds are written
+(`rvpod_oci::precompile::command`):
+
+- The standard library is `unchecked-hash`: Python never compares the bytecode
+  with its source, which saves reading the source on every import. The library is
+  not something a container normally changes. **The consequence**: if anything in a
+  running container rewrites a `.py` file of the standard library in place
+  (a patch, say) without removing its `__pycache__` entry, the old bytecode is
+  used and Python does not notice. Python's own tools do not do that to the
+  library; if you do, delete the `.pyc` as well.
+- `site-packages` is `checked-hash`: Python hashes the source when it imports
+  a module and recompiles if the bytecode is not for it, so a reinstalled or
+  patched package works. The cost is one read and hash of the source per import,
+  and the REPL imports nothing from there: the prompt still comes after 753
+  million instructions, as it did with every file `unchecked-hash`. The disk is
+  as deterministic as before.
+
+Marshal output is deterministic, so the same image and the same Python give the
+same `.pyc` bytes.
+
+A build that is killed part-way leaves its scratch disk, `.rvpod-precompile-*`,
+beside `--out` (a normal exit or error removes it); it can be deleted.
+
+The compile is the slow part of the build (it is the whole of Python's library
+run through Python's compiler at emulator speed: for `python:3-alpine`, 1098 modules and 19 MiB of bytecode in 33 billion instructions, about 17 minutes of a release build), and is run once
+per image digest: CI caches the finished disk keyed on the digest and on what
+decides its contents (the pipeline, the guest and the build script).
+
+#### Reproducibility
+
+The disk's bytes are a function of the image alone: the UUID and hash seed come
+from the image's digest, `mke2fs` is given `SOURCE_DATE_EPOCH` and
+`E2FSPROGS_FAKE_TIME` set to the latest modification time in the tree (so no
+file's time is cut short), and a `debugfs` pass sets every inode's change and
+access time to the same instant, which nothing else can do (`mke2fs -d` copies
+them from the staging directory, where they are the moment of the build).
+`the_same_tree_builds_the_same_disk_bytes` builds one tree twice, a second
+apart, and compares the bytes. So the chunks of the disk (`chunk-rootfs.sh`) are
+the same ones for the same image digest, and an upload that has them already
+sends nothing. What changes the disk is a change to the image, to `--precompile`'s
+Python (it is the image's own), or to the tools: `mke2fs` of a different version
+may lay a filesystem out differently, so the version is in CI's cache key through
+the runner's image.
+
+#### Rate limits
+
+Docker Hub allows an anonymous address 100 manifest pulls per six hours. When
+`registry-1.docker.io` answers `429`, the client logs it and retries the same
+request on `mirror.gcr.io`, Google's public mirror of Docker Hub, and keeps using
+the mirror for the rest of the run. Only a `429` moves to the mirror (a `404`
+or a `401` from the registry is the answer), the registry's token is never sent
+to the mirror, and every blob and manifest is still checked against the digest
+asked for, so a mirror can only fail, not substitute. A `429` from the token
+service (`auth.docker.io`, which has limits of its own) counts the same.
+The mirror holds only what has been pulled through it, so a `404` from the mirror
+is tried again on the registry (and the mirror stays first for the next
+request). Errors name the host that sent them. Images from other registries are
+not affected.
+
+A mirror may hold a tag from before the registry moved it. A digest never
+changes, but what a tag names does, so `rvpod image digest` (which names CI's
+cache) says so on stderr when only the mirror answered, and `--primary-only`
+(which CI passes) makes it an error: a cache is never keyed on a digest that may
+be stale.
+
 #### In the guest
 
 The agent and its protocol (version 2) are unchanged. Preparing a disk is
@@ -432,7 +532,15 @@ of which version 2 has; nothing about a disk needed the agent. The container
 always starts from the image as built, and what it writes is in memory and gone
 with it. Running it again starts over.
 
-The exit test is `runs_python_from_an_image_disk_with_crun`
+The REPL test is `runs_the_python_repl_from_a_precompiled_image_disk`: it starts
+the image's default command (`python3`) in a container on a terminal, reads the
+banner and `>>> `, types `6*7` and reads `42`. It needs the precompiled disk. On
+`python:3-alpine` the prompt comes 753 million instructions (25 s of a release
+build) after the container starts, and the `42` 7 million later; without
+`--precompile` it had not come after two billion. The test prints both counts
+and fails above a billion.
+
+The exit test of 7b is `runs_python_from_an_image_disk_with_crun`
 (`crates/rvpod-machine/tests/linux_boot.rs`): it boots the Alpine root disk with
 `python:3-alpine`'s disk as the second, runs
 `python3 -c 'print(6*7)'` in a container through the agent and reads `42` from the
@@ -445,20 +553,17 @@ the digest the tag names, and the nightly build pulls it afresh.
 
 Known limits:
 
-- Slow first imports. `python:3-alpine` ships no `.pyc` files, and the
-  overlay is in memory, so each container compiles from source every module it
-  imports that is not frozen into Python: `python3 -c 'print(6*7)'` needs none, but
-  `import re` or `typing` costs seconds of emulated time, and Python's own REPL
-  (which imports a dozen such modules) had not reached its prompt after two
-  billion instructions. Pre-compiling
-  into the disk needs a build step that runs the image's Python in the guest, which
-  is future work.
-- Anonymous pulls only, and Docker Hub limits them per address.
+- Slow first imports without `--precompile`. `python:3-alpine` ships no `.pyc`
+  files, and the overlay is in memory, so each container compiles from source
+  every module it imports that is not frozen into Python: `import re` or `typing`
+  costs seconds of emulated time, and Python's own REPL (which imports a dozen
+  such modules) had not reached its prompt after two billion instructions.
+  `--precompile` (below) removes that.
+- Anonymous pulls only, and Docker Hub limits them per address (see "Rate
+  limits").
 - The guest has no network, so `pip install` and the like wait for phase 8.
 - Image volumes (`VOLUME`), exposed ports, health checks and `STOPSIGNAL` are
   ignored.
-- The disk is not byte-for-byte reproducible (the filesystem records the build
-  time), though its UUID is.
 
 ### Snapshots
 

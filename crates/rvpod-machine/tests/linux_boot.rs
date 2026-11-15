@@ -9,7 +9,8 @@
 //!   and verified, with the guest's writes in a copy-on-write overlay that
 //!   a second boot, over the same storage, finds again;
 //! - with the Alpine root disk and an image disk made by `rvpod image build`
-//!   (`python:3-alpine`) as a second disk, running Python in a container.
+//!   (`python:3-alpine`, precompiled) as a second disk, running Python in a
+//!   container, and Python's REPL on a terminal through the agent.
 //!
 //! Build the guest first with `scripts/build-linux.sh` (the kernel, the
 //! initramfs and `test-disk.ext4`) and `scripts/build-rootfs.sh`
@@ -1043,6 +1044,93 @@ fn runs_python_from_an_image_disk_with_crun() {
         "{checked:?}"
     );
 
+    shut_down(&mut agent, &mut machine, 99);
+}
+
+/// The exit test of phase 7c-1: the image's default command, Python's own
+/// REPL, runs in a container started through the agent on a terminal, reaches
+/// its `>>>` prompt and evaluates `6*7`, in a time a person would wait.
+///
+/// The REPL imports a dozen modules before it prompts, and `python:3-alpine`
+/// ships none of them compiled, so without `rvpod image build --precompile`
+/// (what `scripts/build-image.sh` runs) this had not reached its prompt after
+/// two billion instructions. The figures this prints (instructions and wall
+/// time, from the container's start to the prompt and to the answer) are the
+/// ones that matter; the limit on them is far above what is measured, so that
+/// a slow runner does not fail it, and far below what compiling from source
+/// would cost.
+#[test]
+fn runs_the_python_repl_from_a_precompiled_image_disk() {
+    /// Instructions from the container's start to the answer, at the most. The
+    /// figure is in the test's output, and README, "Images".
+    const REPL_LIMIT: u64 = 1_000_000_000;
+
+    let Some([kernel, rootfs]) = guest_files(["Image", "rootfs.ext4"]) else {
+        return;
+    };
+    let Some([image]) = files_in(&images_dir(), ["python-3-alpine.ext4"]) else {
+        return;
+    };
+    let mut machine = boot_with_disks(
+        BROWSER_RAM,
+        &kernel,
+        None,
+        vec![(rootfs, false), (image, true)],
+        "console=ttyS0 root=/dev/vda rw init=/sbin/rvpod-init",
+    );
+    let mut agent = Agent::connect(&mut machine);
+    println!("agent ready after {} instructions", machine.hart.instret);
+
+    // The image's own command: no arguments after the device.
+    let prepared = agent
+        .call(
+            &mut machine,
+            &run_command(1, &["rvpod-image-bundle", "/dev/vdb", "/run/image"]),
+        )
+        .0;
+    assert!(
+        matches!(prepared, Response::Exited { status: 0, .. }),
+        "{prepared:?}"
+    );
+
+    let wall = Instant::now();
+    let started = machine.hart.instret;
+    let id = agent.id();
+    let session = agent.start(
+        &mut machine,
+        &Request::Container {
+            id,
+            name: "py-repl".to_owned(),
+            bundle: "/run/image/bundle".to_owned(),
+            rows: 24,
+            cols: 80,
+        },
+    );
+    let banner = agent.wait_for(&mut machine, session, ">>> ");
+    let to_prompt = (machine.hart.instret - started, wall.elapsed());
+    assert!(banner.contains("Python 3."), "{banner:?}");
+
+    agent.type_(&mut machine, session, "6*7\n");
+    let answer = agent.wait_for(&mut machine, session, "42\n");
+    let to_answer = (machine.hart.instret - started, wall.elapsed());
+    assert!(answer.contains("42"), "{answer:?}");
+    agent.wait_for(&mut machine, session, ">>> ");
+    println!(
+        "REPL: >>> after {} instructions ({:.2} s); 6*7 = 42 after {} instructions ({:.2} s)",
+        to_prompt.0,
+        to_prompt.1.as_secs_f64(),
+        to_answer.0,
+        to_answer.1.as_secs_f64()
+    );
+    assert!(
+        to_answer.0 < REPL_LIMIT,
+        "the REPL took {} instructions, over {REPL_LIMIT}: is the image disk precompiled?",
+        to_answer.0
+    );
+
+    // `exit()` ends the container with its own status.
+    agent.type_(&mut machine, session, "exit()\n");
+    assert_eq!(agent.wait_exit(&mut machine, session), 0);
     shut_down(&mut agent, &mut machine, 99);
 }
 

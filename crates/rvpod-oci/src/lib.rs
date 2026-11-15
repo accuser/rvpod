@@ -13,6 +13,8 @@
 //! layers, in order and with their whiteouts, to a root filesystem in memory;
 //! [`runtime`] writes crun's `config.json` from the image's configuration;
 //! and [`disk`] makes the ext4 image holding `config.json` and `rootfs/`.
+//! [`precompile`] puts Python's bytecode, which the guest compiles, into the
+//! tree before the disk is made.
 //! The registry and the disk builder are native only; the rest is plain
 //! Rust and is tested without a network.
 //!
@@ -31,6 +33,7 @@ pub mod error;
 #[cfg(not(target_family = "wasm"))]
 pub mod image;
 pub mod manifest;
+pub mod precompile;
 pub mod pull;
 pub mod reference;
 #[cfg(not(target_family = "wasm"))]
