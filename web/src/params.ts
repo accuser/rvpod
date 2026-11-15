@@ -53,7 +53,7 @@ export interface PageParams {
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 
 /** The asset parameters, which must name allowed origins even in dev mode. */
-export const ASSET_PARAMS = ["base", "kernel", "disk", "snapshot"] as const;
+export const ASSET_PARAMS = ["base", "kernel", "disk", "snapshot", "image"] as const;
 
 /** Parameters that stay public whatever the mode, with the only value each takes. */
 const PUBLIC: Record<string, string> = { snapshot: "off" };
