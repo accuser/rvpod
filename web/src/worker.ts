@@ -12,12 +12,20 @@
  */
 
 import init, { lastPanic, stateIdentity, WebVm } from "../pkg/rvpod_web.js";
+import {
+  type Adopted,
+  type AgentLink,
+  type AgentMessage,
+  ContainerRun,
+  type ContainerSpec,
+} from "./container.ts";
 import { ChunkFetcher } from "./disk.ts";
-import { cachedSnapshot, cacheSnapshot, closeFiles, installFiles, openDiskFiles } from "./opfs.ts";
+import { cachedSnapshot, cacheSnapshot, closeFiles, installFiles, openDiskFiles, openImageFiles } from "./opfs.ts";
 import type { DiskFileIds } from "./opfs.ts";
 import type {
   BootReport,
   ColdReason,
+  ContainerRequest,
   DiskInfo,
   DiskSpec,
   ExitReason,
@@ -86,6 +94,18 @@ let liveVm: WebVm | undefined;
 let currentStats: (() => Stats) | undefined;
 /** A cold-booted guest's agent has not said `Ready` yet: keep its channel read until it does. */
 let watchAgent = false;
+/** Fetches the image disk's chunks, if the machine has one. */
+let imageFetcher: ChunkFetcher | undefined;
+/** The agent is up and answering: a cold boot's `Ready` has come, or a restore's reseed has. */
+let agentLive = false;
+/** The container asked for, waiting for the agent. */
+let wantedContainer: ContainerRequest | undefined;
+/** A container the snapshot had started, until a run takes it over. */
+let adopted: Adopted | undefined;
+/** The container's conversation with the agent. */
+let run: ContainerRun | undefined;
+/** Something was sent to the agent since the last slice: the guest must run before it sleeps. */
+let agentActivity = false;
 
 function post(message: FromWorker, transfer: Transferable[] = []): void {
   scope.postMessage(message, transfer);
@@ -136,6 +156,25 @@ scope.onmessage = (event: MessageEvent<ToWorker>) => {
     case "wake":
       wake?.();
       break;
+    case "container":
+      wantedContainer = message;
+      wake?.();
+      break;
+    case "session-input":
+      guard(() => run?.write(message.data));
+      break;
+    case "session-ack":
+      guard(() => run?.acknowledge(message.bytes));
+      break;
+    case "session-resize":
+      guard(() => run?.resize(message.rows, message.cols));
+      break;
+    case "session-signal":
+      guard(() => run?.signal(message.signal));
+      break;
+    case "session-kill":
+      guard(() => run?.kill());
+      break;
     case "flush":
       // Best effort: the page is being hidden and the tab may be closed next.
       try {
@@ -146,6 +185,107 @@ scope.onmessage = (event: MessageEvent<ToWorker>) => {
       break;
   }
 };
+
+/**
+ * Does something that talks to the agent, and makes sure the guest gets to
+ * run before the worker next sleeps. A failure (the channel is full) ends the
+ * container with the reason.
+ */
+function guard(act: () => void): void {
+  try {
+    act();
+  } catch (error) {
+    post({ type: "session-failed", message: String(error instanceof Error ? error.message : error) });
+  }
+  agentActivity = true;
+  wake?.();
+}
+
+/** The agent's requests, as the container's conversation sends them. */
+function agentLink(vm: WebVm): AgentLink {
+  return {
+    run: (id, argv, timeoutMs) => vm.agentRun(id, argv.join("\0"), timeoutMs),
+    container: (id, name, bundle, rows, cols) => vm.agentContainer(id, name, bundle, rows, cols),
+    input: (id, session, data) => vm.agentInput(id, session, data),
+    outputTaken: (session, bytes) => vm.agentOutputTaken(session, bytes),
+    resize: (id, session, rows, cols) => vm.agentResize(id, session, rows, cols),
+    signal: (id, session, signal) => vm.agentSignal(id, session, signal),
+    containerKill: (id, name, signal) => vm.agentContainerKill(id, name, signal),
+  };
+}
+
+/** Starts the container asked for, if the agent is up. */
+function startContainerIfWanted(vm: WebVm): void {
+  if (!wantedContainer || !agentLive) return;
+  const request = wantedContainer;
+  wantedContainer = undefined;
+  if (run && !run.finished) {
+    post({ type: "session-failed", message: "a container is already running" });
+    return;
+  }
+  const spec: ContainerSpec = { args: request.args, entrypoint: request.entrypoint, env: request.env };
+  const taken = adopted;
+  adopted = undefined;
+  run = new ContainerRun(
+    agentLink(vm),
+    spec,
+    {
+      output: (data) => post({ type: "session-output", data }, [data.buffer]),
+      exited: (status) => post({ type: "session-exit", status }),
+      failed: (message) => post({ type: "session-failed", message }),
+      started: () => post({ type: "session-started", adopted: taken !== undefined && !isCustomSpec(spec) }),
+    },
+    taken,
+  );
+  guard(() => run?.begin(request.rows, request.cols));
+}
+
+function isCustomSpec(spec: ContainerSpec): boolean {
+  return (spec.args?.length ?? 0) > 0 || (spec.env?.length ?? 0) > 0 || spec.entrypoint === true;
+}
+
+/** Reads everything the agent has said, and gives the container its messages. */
+function serveAgent(vm: WebVm): void {
+  for (let code = vm.pollAgent(); code !== 0; code = vm.pollAgent()) {
+    if (code === 1) {
+      watchAgent = false;
+      agentLive = true;
+      post({ type: "agent", event: "ready" });
+      continue;
+    }
+    let message: AgentMessage | undefined;
+    switch (code) {
+      case 4:
+        message = { kind: "failed", id: vm.agentId(), message: vm.agentError() };
+        break;
+      case 6:
+        message = { kind: "started", id: vm.agentId(), session: vm.agentSession() };
+        break;
+      case 7:
+        message = { kind: "output", session: vm.agentSession(), data: vm.agentData() };
+        break;
+      case 8:
+        message = { kind: "inputTaken", session: vm.agentSession(), bytes: vm.agentBytes() };
+        break;
+      case 9:
+        message = { kind: "sessionExited", session: vm.agentSession(), status: vm.agentStatus() };
+        break;
+      case 10:
+        message = {
+          kind: "exited",
+          id: vm.agentId(),
+          status: vm.agentStatus(),
+          stdout: vm.agentData(),
+          stderr: vm.agentErrors(),
+        };
+        break;
+      case 11:
+        message = { kind: "done", id: vm.agentId() };
+        break;
+    }
+    if (message && run) guard(() => run?.handle(message));
+  }
+}
 
 /** Yields to the event loop without the clamping `setTimeout` suffers. */
 const yieldChannel = new MessageChannel();
@@ -162,7 +302,7 @@ function hasInput(): boolean {
 
 /** Sleeps for at most `ms` (for ever if `null`), waking early for input or a stop. */
 function sleep(ms: number | null): Promise<void> {
-  if (stopping || hasInput() || kicked) return Promise.resolve();
+  if (stopping || hasInput() || kicked || agentActivity) return Promise.resolve();
   return new Promise((resolve) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let settled = false;
@@ -305,6 +445,8 @@ function hostNote(text: string): void {
 interface Prepared {
   files?: DiskFileIds;
   manifest?: Uint8Array;
+  /** The image disk's cache files and manifest, if the machine has an image disk. */
+  image?: { files: { cacheData: number; cacheMap: number }; manifest: Uint8Array };
   /** The descriptor's text, or why there is none. */
   descriptor?: { value?: Descriptor; why?: string; ms: number };
 }
@@ -321,12 +463,23 @@ async function prepare(message: StartMessage): Promise<Prepared> {
   installFiles();
   const wantsSnapshot = message.snapshot?.enabled === true;
   const descriptor = wantsSnapshot ? loadDescriptor(message.snapshot as SnapshotSpec) : undefined;
+  const imageSpec = message.image;
   const [files, manifest, loaded] = await Promise.all([
     openDiskFiles(spec.machine, spec.name, spec.reset === true),
     fetchBytes(spec.manifestUrl, "the disk's manifest"),
     descriptor,
   ]);
-  return { files, manifest, descriptor: loaded };
+  let image: Prepared["image"];
+  if (imageSpec) {
+    // After the root disk's files: opening is serial per machine, and a
+    // locked machine is reported once, by the first.
+    const [imageFiles, imageManifest] = await Promise.all([
+      openImageFiles(spec.machine, imageSpec.name),
+      fetchBytes(imageSpec.manifestUrl, "the image disk's manifest"),
+    ]);
+    image = { files: imageFiles, manifest: imageManifest };
+  }
+  return { files, manifest, descriptor: loaded, image };
 }
 
 async function loadDescriptor(spec: SnapshotSpec): Promise<NonNullable<Prepared["descriptor"]>> {
@@ -375,6 +528,8 @@ async function boot(message: StartMessage): Promise<WebVm | undefined> {
           cache: OPENINGS[(flags >> 2) & 3] ?? "damaged",
           cleared: spec.reset === true,
         };
+        // The second disk, after the first: the layout is the snapshot builder's.
+        if (prepared.image) fresh.attachImageDisk(prepared.image.manifest, prepared.image.files.cacheData, prepared.image.files.cacheMap);
       }
       return fresh;
     };
@@ -393,7 +548,8 @@ async function boot(message: StartMessage): Promise<WebVm | undefined> {
     if (!spec) cold = new ColdBoot("no-disk", "no root disk, so no snapshot");
     else if (snapshot?.failedBefore) {
       cold = new ColdBoot("restore-failed", snapshot.failedBefore);
-    } else if (!snapshot || !snapshot.enabled) cold = new ColdBoot("disabled", "snapshots are turned off");
+    } else if (snapshot?.enabled === false) cold = new ColdBoot("disabled", "snapshots are turned off");
+    else if (!snapshot) cold = new ColdBoot("unavailable", "no snapshot is published for this image");
     else {
       try {
         restored = await restoreSnapshot(vm, snapshot, prepared, message.ramMiB, memory, ram);
@@ -407,6 +563,8 @@ async function boot(message: StartMessage): Promise<WebVm | undefined> {
           // base image. Never a half restore.
           fetcher?.close();
           fetcher = undefined;
+          imageFetcher?.close();
+          imageFetcher = undefined;
           vm.free();
           vm = make();
           startFetcher(vm, message);
@@ -414,7 +572,9 @@ async function boot(message: StartMessage): Promise<WebVm | undefined> {
       }
     }
 
+    if (message.container) wantedContainer = message.container;
     if (restored) {
+      agentLive = true;
       report = {
         mode: "restored",
         restore: restored.timings,
@@ -456,7 +616,7 @@ async function boot(message: StartMessage): Promise<WebVm | undefined> {
   return vm;
 }
 
-/** Starts fetching the root disk's chunks for `vm`. */
+/** Starts fetching the root disk's chunks (and the image disk's, if any) for `vm`. */
 function startFetcher(vm: WebVm, message: StartMessage): void {
   const spec = message.disk as DiskSpec;
   fetcher = new ChunkFetcher(
@@ -477,6 +637,26 @@ function startFetcher(vm: WebVm, message: StartMessage): void {
     },
     spec.fetchTimeoutMs,
   );
+  const image = message.image;
+  if (image) {
+    imageFetcher = new ChunkFetcher(
+      vm,
+      image.chunkBaseUrl,
+      {
+        progress: () => {
+          kicked = true;
+          wake?.();
+        },
+        fatal: (reason) => {
+          diskFailure ??= reason;
+          stopping = true;
+          wake?.();
+        },
+      },
+      image.fetchTimeoutMs,
+      1,
+    );
+  }
 }
 
 /** The default way to check RAM, chosen by measurement (see the README). */
@@ -505,6 +685,7 @@ async function restoreSnapshot(
   const machine: Machine = {
     identity: stateIdentity(),
     diskId: vm.diskIdentity() ?? "",
+    imageId: vm.imageIdentity() ?? undefined,
     ramMiB,
     overlay: OVERLAY_STATES[state] ?? "used",
   };
@@ -525,7 +706,8 @@ async function restoreSnapshot(
     verifyMs += performance.now() - t;
     return ok;
   };
-  const cached = await cachedSnapshot(descriptor.sha256);
+  const group = spec.group ?? "root";
+  const cached = await cachedSnapshot(descriptor.sha256, group);
   if (cached && (await verify(cached))) bytes = cached;
   if (!bytes) {
     source = "network";
@@ -544,7 +726,7 @@ async function restoreSnapshot(
     }
     bytes = fetched;
     // Kept for the next load, off the critical path of this one.
-    void cacheSnapshot(descriptor.sha256, fetched);
+    void cacheSnapshot(descriptor.sha256, fetched, group);
   }
   const fetchMs = performance.now() - fetchBegun - verifyMs;
 
@@ -584,6 +766,9 @@ async function restoreSnapshot(
     throw new ColdBoot("reseed-failed", String(error instanceof Error ? error.message : error), true);
   }
   const reseedMs = performance.now() - reseedBegun;
+  // A container the snapshot was taken with running is the page's to adopt:
+  // it is in the guest, at the session the descriptor names.
+  if (descriptor.container) adopted = descriptor.container;
   // The prompt the shell printed was in the console when the snapshot was
   // taken, and is not in this terminal. A newline makes the shell print a
   // fresh one, itself, so the page shows what the guest says and nothing is
@@ -613,7 +798,7 @@ async function restoreSnapshot(
 
 /** Bytes the overlay holds now. */
 function currentOverlayBytes(vm: WebVm): number {
-  return vm.diskStats()[3] ?? 0;
+  return vm.diskStats(0)[3] ?? 0;
 }
 
 /**
@@ -629,6 +814,7 @@ async function runUntilReseeded(vm: WebVm): Promise<Reseed> {
   while (performance.now() < deadline) {
     const status = vm.run(steps);
     fetcher?.pump();
+    imageFetcher?.pump();
     const storageError = fetcher ? vm.diskError() : undefined;
     if (storageError) throw new Error(`the disk's storage failed: ${storageError}`);
     if (diskFailure) throw new Error(diskFailure);
@@ -652,7 +838,7 @@ async function runUntilReseeded(vm: WebVm): Promise<Reseed> {
         vm.consoleInput(new TextEncoder().encode("echo host-phase > /host-phase; sync\r"));
         typed = true;
       }
-      if ((vm.diskStats()[3] ?? 0) > 0) throw new Error("the reseed failed, as the test asked");
+      if ((vm.diskStats(0)[3] ?? 0) > 0) throw new Error("the reseed failed, as the test asked");
     }
     if (status === Status.Waiting) {
       const waitStart = performance.now();
@@ -688,6 +874,7 @@ async function supervise(vm: WebVm): Promise<void> {
     busyMs: progress.busyMs,
     guestSeconds: vm.guestSeconds(),
     disk: fetcher?.stats(),
+    image: imageFetcher?.stats(),
   });
   currentStats = stats;
   let finish: Finish;
@@ -726,6 +913,7 @@ async function supervise(vm: WebVm): Promise<void> {
   // Whatever the guest wrote is already in the overlay file; this makes it
   // durable, as far as it can be, and releases the files for the next boot.
   fetcher?.close();
+  imageFetcher?.close();
   liveVm = undefined;
   if (!diskFailure) {
     try {
@@ -762,20 +950,15 @@ async function runLoop(
     // Chunks the guest's disk requests are waiting for: fetch them. The
     // guest carries on (or idles) meanwhile, and a chunk's arrival wakes us.
     fetcher?.pump();
+    imageFetcher?.pump();
     const storageError = fetcher ? vm.diskError() : undefined;
     if (storageError) {
       diskFailure ??= `the disk's storage failed: ${storageError}`;
       break;
     }
     progress.busyMs += took;
-    if (watchAgent) {
-      for (let event = vm.pollAgent(); event !== 0; event = vm.pollAgent()) {
-        if (event === 1) {
-          watchAgent = false;
-          post({ type: "agent", event: "ready" });
-        }
-      }
-    }
+    if (watchAgent || agentLive) serveAgent(vm);
+    startContainerIfWanted(vm);
     if (status === Status.Slice) {
       // Aim for TARGET_SLICE_MS, changing by at most a factor of two a time
       // so one slow slice (a page fault, a GC) does not swing the size.
@@ -784,7 +967,8 @@ async function runLoop(
     }
 
     deliverOutput(vm);
-    const delivered = deliverInput(vm);
+    const delivered = deliverInput(vm) || agentActivity;
+    agentActivity = false;
 
     const waitMs = status === Status.Waiting ? vm.waitMs() : 0;
     const action = afterSlice(status, delivered, waitMs);

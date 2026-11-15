@@ -244,6 +244,29 @@ export async function openDiskFiles(
   }
 }
 
+/**
+ * Opens (creating, if need be) the two cache files of the image disk `disk`:
+ * the chunks fetched so far and the map that names them. An image disk is
+ * read-only and its overlay is in memory, so these are all it keeps. Closed
+ * with the rest by [`closeFiles`].
+ */
+export async function openImageFiles(
+  machine: string,
+  disk: string,
+): Promise<{ cacheData: number; cacheMap: number }> {
+  const patience = { deadline: performance.now() + LOCK_PATIENCE_MS };
+  try {
+    const cache = await directory(["rvpod", "cache"]);
+    return {
+      cacheData: await open(cache, `${disk}.data`, machine, patience),
+      cacheMap: await open(cache, `${disk}.map`, machine, patience),
+    };
+  } catch (error) {
+    closeFiles();
+    throw error;
+  }
+}
+
 /** Where the snapshot is cached. */
 const SNAPSHOTS = ["rvpod", "snapshots"];
 
@@ -252,10 +275,10 @@ const SNAPSHOTS = ["rvpod", "snapshots"];
  * in the file: the caller checks them against the hash, as it does for a
  * download, so a file that was torn or tampered with is just a miss.
  */
-export async function cachedSnapshot(sha256: string): Promise<Uint8Array | undefined> {
+export async function cachedSnapshot(sha256: string, group = "root"): Promise<Uint8Array | undefined> {
   try {
     const dir = await directory(SNAPSHOTS);
-    const file = await (await dir.getFileHandle(`${sha256}.bin`)).getFile();
+    const file = await (await dir.getFileHandle(`${group}.${sha256}.bin`)).getFile();
     return new Uint8Array(await file.arrayBuffer());
   } catch {
     // Not there, or storage is unavailable: either way, fetch it.
@@ -265,14 +288,15 @@ export async function cachedSnapshot(sha256: string): Promise<Uint8Array | undef
 
 /**
  * Keeps `bytes` as the cached snapshot for `sha256`, and deletes every other
- * snapshot there (an old build's), so the cache holds one. Best effort: a
+ * snapshot of its `group` (an old build's: one group per machine, the Alpine
+ * shell's and each image's), so the cache holds one of each. Best effort: a
  * cache that cannot be written only costs the next load a download. It returns
  * whether it kept it.
  */
-export async function cacheSnapshot(sha256: string, bytes: Uint8Array): Promise<boolean> {
+export async function cacheSnapshot(sha256: string, bytes: Uint8Array, group = "root"): Promise<boolean> {
   try {
     const dir = await directory(SNAPSHOTS);
-    const name = `${sha256}.bin`;
+    const name = `${group}.${sha256}.bin`;
     const file = await dir.getFileHandle(name, { create: true });
     const sync = await file.createSyncAccessHandle();
     try {
@@ -284,7 +308,11 @@ export async function cacheSnapshot(sha256: string, bytes: Uint8Array): Promise<
       sync.close();
     }
     for await (const [other] of (dir as unknown as { entries(): AsyncIterable<[string, unknown]> }).entries()) {
-      if (other !== name) await dir.removeEntry(other).catch(() => undefined);
+      // Another group's snapshot is kept; so is a file from before groups
+      // (its name has no group), which nothing reads and which is removed.
+      if (other !== name && (other.startsWith(`${group}.`) || /^[0-9a-f]{64}\.bin$/.test(other))) {
+        await dir.removeEntry(other).catch(() => undefined);
+      }
     }
     return true;
   } catch {
