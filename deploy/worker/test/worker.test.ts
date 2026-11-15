@@ -146,6 +146,22 @@ test("a chunk is served by its hash under a release that exists, after one looku
   assert.equal((await get(env, `/r/${RELEASE}/rootfs/chunks/${sha(CHUNK).toUpperCase()}`)).status, 404);
 });
 
+test("an image's chunks are served by hash like the root disk's, and nothing else under images/ is a chunk", async () => {
+  const { env, bucket } = seeded();
+  await get(env, `/r/${RELEASE}/dist/main.js`); // the release is looked up once
+  bucket.reads.length = 0;
+  const response = await get(env, `/r/${RELEASE}/images/python/chunks/${sha(CHUNK)}`);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("Cache-Control"), "public, max-age=31536000, immutable");
+  assert.equal(new Uint8Array(await response.arrayBuffer()).length, 1000);
+  assert.deepEqual(bucket.reads, [`get blobs/${sha(CHUNK)}`]);
+  // Only a name a release made, in lower case, and only under chunks/.
+  assert.equal((await get(env, `/r/${RELEASE}/images/Python/chunks/${sha(CHUNK)}`)).status, 404);
+  assert.equal((await get(env, `/r/${RELEASE}/images/python/other/${sha(CHUNK)}`)).status, 404);
+  assert.equal((await get(env, `/r/${RELEASE}/images/python/chunks/not-a-hash`)).status, 404);
+  assert.equal((await get(env, `/r/${RELEASE}/images/../chunks/${sha(CHUNK)}`)).status, 404);
+});
+
 test("an unknown release is one R2 read for ten seconds, and a chunk under it is none", async () => {
   mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
   try {

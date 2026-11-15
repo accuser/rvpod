@@ -26,7 +26,7 @@ const TEMPLATE = `<!doctype html>
 `;
 
 /** A checkout with just enough built in it. */
-function fakeCheckout(dir, { kernel = "kernel" } = {}) {
+function fakeCheckout(dir, { kernel = "kernel", image = false, imageSnapshot = "image snapshot bytes" } = {}) {
   const put = (path, data) => {
     mkdirSync(dirname(join(dir, path)), { recursive: true });
     writeFileSync(join(dir, path), data);
@@ -45,6 +45,15 @@ function fakeCheckout(dir, { kernel = "kernel" } = {}) {
   const snapshot = "snapshot bytes";
   put("target/web/snapshot/snapshot.bin", snapshot);
   put("target/web/snapshot/snapshot.json", JSON.stringify({ format: 1, file: "snapshot.bin", sha256: sha(snapshot) }));
+  if (image) {
+    // An image's disk (one chunk shared with the root disk, one of its own) and its snapshot.
+    const own = "image chunk";
+    put(`target/web/images/python/chunks/${sha(chunkA)}`, chunkA);
+    put(`target/web/images/python/chunks/${sha(own)}`, own);
+    put("target/web/images/python/manifest.json", JSON.stringify({ version: 1, chunks: [sha(own), "zero", sha(chunkA)] }));
+    put("target/web/images/python/snapshot/snapshot.bin", imageSnapshot);
+    put("target/web/images/python/snapshot/snapshot.json", JSON.stringify({ format: 1, file: "snapshot.bin", sha256: sha(imageSnapshot) }));
+  }
 }
 
 let tmp;
@@ -455,4 +464,48 @@ test("rollback goes to the previous version, and only if production is still thi
   assert.equal(planRollback([deployment("a"), { versions: [{ version_id: "b", percentage: 50 }, { version_id: "a", percentage: 50 }] }], "b").action, "skip");
   assert.equal(planRollback([{ versions: [{ version_id: "a", percentage: 50 }, { version_id: "x", percentage: 50 }] }, deployment("b")], "b").action, "skip");
   assert.equal(planRollback([], "b").action, "skip");
+});
+
+test("an image's disk, its chunks and its snapshot are in the release, by hash, and shared chunks are one object", () => {
+  const root = join(tmp, "img");
+  const plain = join(tmp, "img-plain");
+  fakeCheckout(root, { image: true });
+  fakeCheckout(plain);
+  const { plan, release } = runStage(root);
+  assert.equal(release.files["images/python/manifest.json"].type, "application/json");
+  assert.equal(release.files["images/python/snapshot/snapshot.bin"].sha256, sha("image snapshot bytes"));
+  const keys = plan.objects.map((o) => o.key);
+  assert.equal(new Set(keys).size, keys.length, "a chunk both disks have is one object");
+  assert.ok(keys.includes(`blobs/${sha("image chunk")}`));
+  assert.ok(keys.includes(`blobs/${sha("image snapshot bytes")}`));
+  // Without an image there is none, and the release is another one.
+  const bare = runStage(plain);
+  assert.ok(!Object.keys(bare.release.files).some((p) => p.startsWith("images/")));
+  assert.notEqual(bare.plan.releaseId, plan.releaseId);
+});
+
+test("an image whose snapshot descriptor is not its snapshot's, or whose chunk is wrong, stops the stage", () => {
+  const root = join(tmp, "img-bad");
+  fakeCheckout(root, { image: true });
+  writeFileSync(join(root, "target/web/images/python/snapshot/snapshot.json"), JSON.stringify({ format: 1, file: "snapshot.bin", sha256: "0".repeat(64) }));
+  assert.throws(() => execFileSync("node", [stage, "--root", root], { stdio: "pipe" }), /snapshot\.json/);
+  const other = join(tmp, "img-bad2");
+  fakeCheckout(other, { image: true });
+  writeFileSync(join(other, "target/web/images/python/chunks", sha("image chunk")), "tampered");
+  assert.throws(() => execFileSync("node", [stage, "--root", other], { stdio: "pipe" }), /does not hash/);
+});
+
+test("an image snapshot that is unchanged is not uploaded again with the next release", async () => {
+  // Uploads are by hash: a second release with a new kernel but the same image sends only what changed.
+  const a = join(tmp, "inc-a");
+  const b = join(tmp, "inc-b");
+  fakeCheckout(a, { image: true });
+  fakeCheckout(b, { image: true, kernel: "kernel two" });
+  const planA = runStage(a).plan;
+  const planB = runStage(b).plan;
+  const imageKeys = [sha("image chunk"), sha("image snapshot bytes")].map((h) => `blobs/${h}`);
+  const aKeys = new Set(planA.objects.map((o) => o.key));
+  const fresh = planB.objects.map((o) => o.key).filter((k) => !aKeys.has(k));
+  for (const key of imageKeys) assert.ok(aKeys.has(key) && !fresh.includes(key));
+  assert.ok(fresh.includes(`blobs/${sha("kernel two")}`));
 });

@@ -216,10 +216,13 @@ export function verifyPlan(plan, base) {
   if (!readFileSync(page.path, "utf8").includes(`content="/r/${plan.releaseId}/"`)) {
     throw new Error("the page does not name this release");
   }
-  const manifest = JSON.parse(readFileSync(byKey.get(`blobs/${release.files["rootfs/manifest.json"].sha256}`).path, "utf8"));
-  if (!Array.isArray(manifest.chunks)) throw new Error("the disk's manifest has no chunks");
-  for (const chunk of manifest.chunks) {
-    if (chunk !== "zero" && !byKey.has(`blobs/${chunk}`)) throw new Error(`the disk's manifest names a chunk that is not in the plan: ${chunk}`);
+  // Every disk's manifest (the root disk's, and each image's) names only chunks that are in the plan.
+  for (const path of Object.keys(release.files).filter((p) => p === "rootfs/manifest.json" || /^images\/[a-z0-9-]+\/manifest\.json$/.test(p))) {
+    const manifest = JSON.parse(readFileSync(byKey.get(`blobs/${release.files[path].sha256}`).path, "utf8"));
+    if (!Array.isArray(manifest.chunks)) throw new Error(`${path} has no chunks`);
+    for (const chunk of manifest.chunks) {
+      if (chunk !== "zero" && !byKey.has(`blobs/${chunk}`)) throw new Error(`${path} names a chunk that is not in the plan: ${chunk}`);
+    }
   }
 
   return { blobs, release: { ...releaseObject, path: releaseFile, sha: sha256(readFileSync(releaseFile)) } };
