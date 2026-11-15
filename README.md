@@ -331,8 +331,8 @@ crun run --bundle "$(rvpod-image-bundle /dev/vdb /run/image -- python3 -c 'print
 crun run --bundle "$(rvpod-image-bundle)" py                                                 # the image's own command
 ```
 
-`rvpod image build <ref> --out FILE [--size MIB] [--platform OS/ARCH] [--cache DIR]`
-needs `e2fsprogs` and, unless it runs as root, `fakeroot` (it runs itself again
+`rvpod image build <ref> --out FILE [--size MIB] [--platform OS/ARCH] [--cache DIR]
+[--max-layer-mib N] [--max-image-mib N]` needs `e2fsprogs` and, unless it runs as root, `fakeroot` (it runs itself again
 under it). `rvpod image resolve <ref>` prints the digest of the `linux/riscv64`
 manifest a reference resolves to, and `rvpod image digest <ref>` the digest of
 whatever the reference names now, by a HEAD request (which Docker Hub does not
@@ -352,6 +352,9 @@ tested (a registry in a `HashMap`, and synthetic tarballs):
    gives the `linux/riscv64` manifest; if there is none, the error lists the
    platforms there are. Attestation entries (`unknown/unknown`) are ignored.
    Docker's schema 1 manifests are refused. Private images are not supported.
+   Plain HTTP is used only for a registry that is exactly `localhost`,
+   `127.0.0.1` or `[::1]` (with or without a port), and a token service the
+   registry names must be HTTPS unless it is one of those too.
 2. **Fetch and verify.** The config and every layer are hashed with SHA-256 as
    they stream to a temporary file, and are renamed into the cache
    (`blobs/sha256/<hex>`, in `--cache`, `$RVPOD_OCI_CACHE` or `~/.cache/rvpod/oci`;
@@ -359,7 +362,10 @@ tested (a registry in a `HashMap`, and synthetic tarballs):
    are right. A cached blob is hashed again each time it is opened, and one that
    fails is deleted and fetched afresh, so a build never uses unverified bytes
    (a manifest fetched by tag cannot be checked, but its digest is computed and
-   logged). Manifests are cached by digest too, so a build of a reference that
+   logged). Before anything is downloaded the manifest's sizes are checked
+   against caps (2 GiB for a compressed layer and 4 GiB for the image, as
+   `--max-layer-mib` and `--max-image-mib` set them), and each stream is cut
+   off at its declared size, so nothing is written past them. Manifests are cached by digest too, so a build of a reference that
    pins a digest, with its layers cached, makes no request at all. A tag needs one
    request, for its manifest.
 3. **Unpack into a tree.** Layers are applied in order to a root filesystem
@@ -370,10 +376,13 @@ tested (a registry in a `HashMap`, and synthetic tarballs):
    Absolute paths and `..` are errors. A write through a symlink is resolved
    inside the tree as a `chroot` would (an absolute link points at the tree's
    root), and a link to nowhere is an error. Modes, owners and times are the
-   layer's. Device nodes and FIFOs are kept and made if the builder may
-   (`root` or `fakeroot`; otherwise skipped and counted); extended attributes
-   (file capabilities) are dropped. The tree is in memory, so the image's
-   uncompressed size is the builder's memory, capped at 2 GiB.
+   layer's. FIFOs are kept; device nodes are not written to the disk (they are
+   counted in the log: the container runtime makes the container's own `/dev`);
+   extended attributes (file capabilities) are dropped. The tree is in memory,
+   so the image's uncompressed size is the builder's memory, capped at 2 GiB,
+   and the tree is bounded in other ways, so that an image cannot exhaust the
+   builder with a small download: paths of at most 4096 names, names of at most
+   255 bytes, symlink targets of at most 4096 bytes and a million nodes.
 4. **Write `config.json`** (`runtime.rs`), the one place where the policy for a
    container lives: `Entrypoint` and `Cmd` as the arguments, `Env` over Docker's
    defaults (`PATH`, `HOSTNAME`, `TERM=xterm`, `HOME`), `WorkingDir` (made if
@@ -383,9 +392,17 @@ tested (a registry in a `HashMap`, and synthetic tarballs):
    a terminal, and the namespaces, mounts, masked paths and cgroup limits of
    `guest/bundle` (64 MiB of memory, 64 processes, half a CPU), with Docker's
    default capabilities (the fourteen images are written to run with, rather
-   than the three `crun spec` grants). A test fails if `guest/bundle`'s limits drift from the
-   Rust ones.
-5. **Make the disk** (`disk.rs`). The tree is staged to a directory as root, or
+   than the three `crun spec` grants). `noNewPrivileges` stays on, as in
+   `crun spec`, which Docker does not set: a setuid binary in the image (`su`,
+   `sudo`) does not gain privileges in the container, and file capabilities are
+   dropped anyway, so processes that need either to work (rare in the images
+   this is for) need `config.json` changed. The Entrypoint and the Cmd are also
+   recorded apart, in `annotations` (see below). A test fails if `guest/bundle`'s
+   limits drift from the Rust ones.
+5. **Make the disk** (`disk.rs`). The tree is staged to a new directory, made
+   with mode 0700 in the output's directory (so nothing in an image, a setuid
+   file say, is reachable by other users while it is there, and nothing but
+   what the build made is ever removed), as root, or
    under `fakeroot`, which keeps what `chown`, `chmod` and `mknod` were told, and
    `mke2fs -d` builds the filesystem from it, so owners and modes inside the image
    are the layers', not the builder's (a test reads them back with `debugfs`, and
@@ -394,8 +411,9 @@ tested (a registry in a `HashMap`, and synthetic tarballs):
    scripts (slow, with every file staged as well). The filesystem is ext4 with no
    journal (it is mounted read-only), no reserved blocks and a UUID taken from the
    manifest digest; it holds `config.json` and `rootfs/`. Its size is worked out
-   from the tree, with headroom (and grown if `mke2fs` says it is too small)
-   unless `--size` is given. `python:3-alpine` is 63 MiB.
+   from the tree, with headroom, unless `--size` is given (a size that cannot hold
+   the files and inodes is refused before `mke2fs` runs, and an estimate that
+   `mke2fs` still finds too small is grown, with its message logged). `python:3-alpine` is 63 MiB.
 6. **Chunk it for the browser** with the chunker as it is:
    `bash scripts/chunk-rootfs.sh target/images/python-3-alpine.ext4
    target/web/images/python-3-alpine`. The browser does not use it yet (7c).
@@ -403,11 +421,12 @@ tested (a registry in a `HashMap`, and synthetic tarballs):
 #### In the guest
 
 The agent and its protocol (version 2) are unchanged. Preparing a disk is
-`rvpod-image-bundle [DEV [DIR]] [-- ARG...]` (`guest/image-bundle`), a script in
+`rvpod-image-bundle [DEV [DIR]] [--entrypoint] [-- ARG...]` (`guest/image-bundle`), a script in
 the root disk beside `rvpod-bundle`: it mounts the disk read-only (default
 `/dev/vdb`), puts an overlay over its `rootfs` whose upper layer is in a tmpfs,
-copies `config.json` (with `ARG...` as the command, if given, as for `docker run
-IMAGE ARG...`), and prints the bundle's path, `/run/image/bundle`. A host runs
+copies `config.json` (with `ARG...` as the Cmd, if given: the image's Entrypoint
+is kept, as for `docker run IMAGE ARG...`, and `--entrypoint` makes `ARG...` the
+whole command, as `docker run --entrypoint` does), and prints the bundle's path, `/run/image/bundle`. A host runs
 it with `Run` and then starts the container with `Container` on that bundle, both
 of which version 2 has; nothing about a disk needed the agent. The container
 always starts from the image as built, and what it writes is in memory and gone
