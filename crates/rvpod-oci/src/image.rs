@@ -52,16 +52,28 @@ pub fn resolve(
     pull::resolve(source, cache, image, platform)
 }
 
-/// Builds the disk for `image` at `out`. Every blob is checked against its
-/// digest before it is used. `log` hears each step.
-pub fn build(
+/// Everything about an image that is known before its disk is made: the
+/// unpacked tree and the `config.json` for it. Between [`prepare`] and
+/// [`write`] the tree may still be added to (see [`crate::precompile`]).
+#[derive(Debug)]
+pub struct Prepared {
+    pub resolved: Resolved,
+    /// The root filesystem, with every layer applied.
+    pub tree: Tree,
+    /// The `config.json` that will be on the disk.
+    pub config_json: String,
+}
+
+/// Resolves, fetches and unpacks `image`, and writes its `config.json`. Every
+/// blob is checked against its digest before it is used. `log` hears each
+/// step.
+pub fn prepare(
     source: &dyn Source,
     cache: &BlobCache,
     image: &Reference,
-    out: &Path,
     options: &Options,
     log: &mut dyn FnMut(String),
-) -> Result<Built> {
+) -> Result<Prepared> {
     let resolved = resolve(source, cache, image, &options.platform)?;
     log(format!("resolved {image} for {}", options.platform));
     if resolved.top != resolved.manifest {
@@ -105,15 +117,28 @@ pub fn build(
     let mut config_json = serde_json::to_string_pretty(&config)
         .map_err(|e| Error::Config(format!("cannot write config.json: {e}")))?;
     config_json.push('\n');
+    Ok(Prepared {
+        resolved: pulled.resolved,
+        tree,
+        config_json,
+    })
+}
 
+/// Writes the disk for a [`Prepared`] image at `out`.
+pub fn write(
+    prepared: &Prepared,
+    out: &Path,
+    options: &Options,
+    log: &mut dyn FnMut(String),
+) -> Result<disk::Report> {
     let report = disk::build(
-        &tree,
-        config_json.as_bytes(),
+        &prepared.tree,
+        prepared.config_json.as_bytes(),
         out,
         &DiskOptions {
             size_mib: options.size_mib,
             label: "rvpod-image".to_owned(),
-            identity: pulled.resolved.manifest.clone(),
+            identity: prepared.resolved.manifest.clone(),
         },
     )?;
     log(format!(
@@ -127,10 +152,24 @@ pub fn build(
             String::new()
         }
     ));
+    Ok(report)
+}
+
+/// Builds the disk for `image` at `out`: [`prepare`], then [`write`].
+pub fn build(
+    source: &dyn Source,
+    cache: &BlobCache,
+    image: &Reference,
+    out: &Path,
+    options: &Options,
+    log: &mut dyn FnMut(String),
+) -> Result<Built> {
+    let prepared = prepare(source, cache, image, options, log)?;
+    let report = write(&prepared, out, options, log)?;
     Ok(Built {
-        resolved: pulled.resolved,
+        resolved: prepared.resolved,
         report,
-        config_json,
+        config_json: prepared.config_json,
     })
 }
 
