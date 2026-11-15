@@ -12,7 +12,7 @@
 //! needs no guest:
 //!
 //! - [`python_dirs`] finds the library directories to compile in the tree;
-//! - [`command`] is the command the container runs;
+//! - [`command`] is the command the container runs (Python's `compileall`);
 //! - [`fold`] reads the archive the guest made of the files it wrote, and puts
 //!   the `.pyc` files, and nothing else, into the tree.
 //!
@@ -23,8 +23,9 @@
 //! is laid out like any other file: sorted, owned by root, with the time of
 //! the source it was compiled from, and nothing in it comes from the guest's
 //! file system, its clock or the order its processes finished in. The
-//! bytecode is compiled with `--invalidation-mode unchecked-hash`, so it
-//! carries no timestamp of its source to compare and is used as it is.
+//! bytecode carries a hash of its source and no timestamp (see [`command`]),
+//! so it is the same wherever it was made: used as it is for the standard
+//! library, and checked against its source on import for `site-packages`.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -58,28 +59,58 @@ pub fn python_dirs(tree: &Tree) -> Vec<String> {
     dirs
 }
 
-/// The command that compiles `dirs`, for the container to run in place of the
-/// image's own: the image's `python3` over its library.
+/// What the container runs to compile: Python's own `compileall`, called
+/// from `-c` because one `python3 -m compileall` writes bytecode of one
+/// kind, and two are wanted.
 ///
-/// - `-q` prints only errors.
-/// - `--invalidation-mode unchecked-hash` writes bytecode that holds a hash of
-///   its source and is never checked against it. Neither a modification time
-///   nor the source needs to be right when it is used, so what the build did
-///   to the files' times does not matter, and neither does the time on the
-///   guest's clock (it has no real one).
-/// - `-j1`: the guest has one hart, so workers would add nothing, and a worker
-///   pool costs a start of Python's `multiprocessing` (a dozen modules
-///   compiled from source) for no gain. The order is also the same each
-///   time.
+/// - The standard library is compiled with `UNCHECKED_HASH`: the bytecode
+///   holds a hash of its source and is never checked against it. Neither a
+///   modification time nor the source needs to be right when it is used, so
+///   what the build did to the files' times does not matter, and neither does
+///   the time on the guest's clock (it has no real one). The library is not
+///   written to by a container in the ordinary way, so nothing can make it
+///   stale.
+/// - `site-packages` is compiled with `CHECKED_HASH`. Python then hashes the
+///   source when it imports a module, and recompiles if the bytecode is not
+///   for it. That is what a user's `pip install --force-reinstall` or an
+///   in-place patch of an installed package needs: with `UNCHECKED_HASH`, the
+///   old bytecode would win silently. The hash of a source costs one read of
+///   it per import, and the build is as deterministic (the hash is of the
+///   source, not of when it was compiled).
+///
+/// Everything else is `compileall`'s default: quiet but for errors, and one
+/// process (the guest has one hart, so workers would add nothing, and a pool
+/// costs a start of `multiprocessing`). The exit status is non-zero if
+/// anything failed to compile. The directories to compile are its arguments.
+const COMPILE: &str = "\
+import compileall, os, py_compile, re, sys
+mode = py_compile.PycInvalidationMode
+site = re.compile('/site-packages/')
+ok = True
+for lib in sys.argv[1:]:
+    ok &= bool(compileall.compile_dir(lib, quiet=1, rx=site, invalidation_mode=mode.UNCHECKED_HASH))
+    packages = os.path.join(lib, 'site-packages')
+    if os.path.isdir(packages):
+        ok &= bool(compileall.compile_dir(packages, quiet=1, invalidation_mode=mode.CHECKED_HASH))
+sys.exit(0 if ok else 1)
+";
+
+/// The command that compiles `dirs` (see [`COMPILE`]), for the container to
+/// run in place of the image's own: the image's `python3` over its library.
 #[must_use]
 pub fn command(dirs: &[String]) -> Vec<String> {
-    ["python3", "-m", "compileall", "-q", "-j1"]
+    ["python3", "-c", COMPILE]
         .into_iter()
         .map(str::to_owned)
-        .chain(["--invalidation-mode", "unchecked-hash"].map(str::to_owned))
         .chain(dirs.iter().cloned())
         .collect()
 }
+
+/// The most bytes of one bytecode file that [`fold`] takes. The largest in
+/// Python's own library is well under a megabyte; this is for a guest that
+/// writes something else and calls it bytecode, which would otherwise be read
+/// into memory up to the size of the scratch disk.
+const MAX_PYC_BYTES: u64 = 16 << 20;
 
 /// What [`fold`] did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -129,6 +160,18 @@ pub fn fold(tree: &mut Tree, archive: impl Read) -> Result<Folded> {
         }
         let path = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
         let path = format!("/{}", path.trim_start_matches("./").trim_start_matches('/'));
+        // A `..` or `.` in the middle of a path names somewhere else, or the
+        // same place twice: no bytecode file the guest wrote has one.
+        if path.split('/').any(|part| part == ".." || part == ".") {
+            folded.ignored += 1;
+            continue;
+        }
+        if entry.size() > MAX_PYC_BYTES {
+            return Err(Error::Layer(format!(
+                "{path} in the guest's archive is {} bytes, over the {MAX_PYC_BYTES} that bytecode may be",
+                entry.size()
+            )));
+        }
         let mut data = Vec::new();
         entry
             .read_to_end(&mut data)
@@ -219,22 +262,18 @@ mod tests {
         assert!(python_dirs(&Tree::default()).is_empty());
     }
 
+    /// The standard library's bytecode is never checked, and `site-packages`'
+    /// always is; the directories are the command's arguments, so that none
+    /// of them is parsed as part of the script.
     #[test]
-    fn the_command_compiles_each_directory_without_workers_or_timestamps() {
+    fn the_command_compiles_each_directory_as_arguments() {
         let dirs = vec!["/usr/local/lib/python3.15".to_owned()];
-        assert_eq!(
-            command(&dirs),
-            [
-                "python3",
-                "-m",
-                "compileall",
-                "-q",
-                "-j1",
-                "--invalidation-mode",
-                "unchecked-hash",
-                "/usr/local/lib/python3.15"
-            ]
-        );
+        let command = command(&dirs);
+        assert_eq!(command[..2], ["python3", "-c"]);
+        assert_eq!(command[3..], ["/usr/local/lib/python3.15"]);
+        assert!(command[2].contains("UNCHECKED_HASH"));
+        assert!(command[2].contains("CHECKED_HASH"));
+        assert!(!command[2].contains("/usr/local"));
     }
 
     #[test]
@@ -321,5 +360,60 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    /// An entry with a `..` in its path is not taken, whatever it would be
+    /// beside, and nothing is written outside the library.
+    #[test]
+    fn a_path_that_climbs_out_is_ignored() {
+        // The builder refuses such a name, so the header is written raw.
+        let mut tar = tar::Builder::new(Vec::new());
+        for name in [
+            "./usr/local/lib/python3.15/../python3.15/__pycache__/os.cpython-315.pyc",
+            "./usr/local/lib/python3.15/__pycache__/../../../../../x/__pycache__/os.cpython-315.pyc",
+        ] {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(1);
+            h.set_mode(0o644);
+            let bytes = name.as_bytes();
+            h.as_old_mut().name[..bytes.len()].copy_from_slice(bytes);
+            h.set_cksum();
+            tar.append(&h, &b"X"[..]).unwrap();
+        }
+        let archive = tar.into_inner().unwrap();
+        let mut t = tree();
+        let folded = fold(&mut t, archive.as_slice()).unwrap();
+        assert_eq!(
+            folded,
+            Folded {
+                files: 0,
+                bytes: 0,
+                ignored: 2
+            }
+        );
+        assert!(
+            t.lookup("/usr/local/lib/python3.15/__pycache__", true)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// A "bytecode" file over the cap fails the fold: it is read into memory.
+    #[test]
+    fn an_oversized_entry_fails_the_fold() {
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(MAX_PYC_BYTES + 1);
+        h.set_mode(0o644);
+        h.set_path("usr/local/lib/python3.15/__pycache__/os.cpython-315.pyc")
+            .unwrap();
+        h.set_cksum();
+        // The header says it is big; the archive need not hold it all, as the
+        // size is checked before a byte is read.
+        tar.append(&h, std::io::repeat(0).take(MAX_PYC_BYTES + 1))
+            .unwrap();
+        let archive = tar.into_inner().unwrap();
+        let error = fold(&mut tree(), archive.as_slice()).unwrap_err();
+        assert!(error.to_string().contains("over the"), "{error}");
     }
 }
