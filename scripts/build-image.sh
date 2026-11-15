@@ -13,6 +13,15 @@
 # manifests. The resolved manifest digest is printed last (and logged as
 # the build runs): to pin an image, build it as NAME@sha256:...
 #
+# Python's bytecode is compiled into the disk (rvpod image build
+# --precompile): the image's own Python is run over its library in the guest,
+# in a container made from the disk, and the .pyc files it writes are put in
+# the image before the disk is made. python:3-alpine ships none, and without
+# them each start compiles every module it imports, in the emulator, which
+# costs seconds apiece. It needs the guest: the kernel and root disk from
+# build-linux.sh and build-rootfs.sh, which takes minutes of emulated time to
+# run. PRECOMPILE=0 skips it, for an image that has no Python.
+#
 # Attach the disk as the second disk, after the root disk from
 # build-rootfs.sh; see "Images" in the README. Cut it for the browser with
 #
@@ -20,6 +29,9 @@
 #
 # It needs e2fsprogs and, unless it runs as root, fakeroot. Environment:
 #   IMAGE_SIZE        disk size in MiB (default: worked out from the image)
+#   PRECOMPILE        0 to leave Python's bytecode out (default: 1)
+#   KERNEL            the guest's kernel for it (default: target/linux/Image)
+#   ROOT_DISK         the guest's root disk for it (default: target/linux/rootfs.ext4)
 #   RVPOD             an rvpod binary to use (default: build target/release/rvpod)
 #   RVPOD_OCI_CACHE   the blob cache (default: target/oci-cache)
 
@@ -38,6 +50,19 @@ if [ -z "${RVPOD:-}" ]; then
     RVPOD=$root/target/release/rvpod
 fi
 
+precompile=()
+if [ "${PRECOMPILE:-1}" != 0 ]; then
+    kernel=${KERNEL:-target/linux/Image}
+    root_disk=${ROOT_DISK:-target/linux/rootfs.ext4}
+    for file in "$kernel" "$root_disk"; do
+        if [ ! -f "$file" ]; then
+            echo "$file is missing: run build-linux.sh and build-rootfs.sh first, or set PRECOMPILE=0" >&2
+            exit 1
+        fi
+    done
+    precompile=(--precompile --kernel "$kernel" --root-disk "$root_disk")
+fi
+
 mkdir -p "$(dirname "$out")"
-digest=$("$RVPOD" image build "$ref" --out "$out" --cache "$cache" ${IMAGE_SIZE:+--size "$IMAGE_SIZE"})
+digest=$("$RVPOD" image build "$ref" --out "$out" --cache "$cache" ${IMAGE_SIZE:+--size "$IMAGE_SIZE"} ${precompile[@]+"${precompile[@]}"})
 echo "built $out ($(du -h --apparent-size "$out" | cut -f1)) from $ref, manifest $digest"

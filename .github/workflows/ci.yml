@@ -120,10 +120,14 @@ jobs:
         run: fakeroot -- cargo test -p rvpod-oci --lib disk -- --nocapture
 
       # The image disk: python:3-alpine, pulled from Docker Hub by `rvpod image
-      # build`. A tag moves, so the cache is keyed on the digest the tag names
-      # (the index's: one HEAD request, which Docker Hub does not count against
-      # its pull limits, so a cache hit pulls nothing) and on what builds the
-      # disk. The build logs the linux/riscv64 manifest it resolved.
+      # build`, with its Python bytecode compiled in the guest
+      # (`--precompile`). A tag moves, so the cache is keyed on the digest the
+      # tag names (the index's: one HEAD request, which Docker Hub does not
+      # count against its pull limits, so a cache hit pulls nothing) and on
+      # what builds the disk: the image pipeline, the CLI that runs the guest
+      # for it, the script, and the guest it runs in (the same inputs as the
+      # guest's own key, below: not the emulator, as with the guest). The
+      # build logs the linux/riscv64 manifest it resolved.
       - name: Look up python:3-alpine
         id: image
         run: |
@@ -136,12 +140,12 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/images
-          key: image-${{ runner.os }}-python-3-alpine-${{ steps.image.outputs.digest }}-${{ hashFiles('crates/rvpod-oci/**', 'scripts/build-image.sh') }}
+          key: image-${{ runner.os }}-python-3-alpine-${{ steps.image.outputs.digest }}-${{ hashFiles('crates/rvpod-oci/**', 'crates/rvpod-cli/src/precompile.rs', 'crates/rvpod-cli/src/image.rs', 'scripts/build-image.sh', 'scripts/build-linux.sh', 'scripts/build-rootfs.sh', 'guest/**', 'crates/rvpod-agent/**', 'crates/rvpod-agent-protocol/**', '.cargo/config.toml') }}
       - name: Build the image disk (cache miss)
         if: steps.image-cache.outputs.cache-hit != 'true'
         run: bash scripts/build-image.sh python:3-alpine
 
-      - name: Boot from the initramfs and from the Alpine root disk, drive the agent, and run Python from an image disk
+      - name: Boot from the initramfs and from the Alpine root disk, drive the agent, and run Python (and its REPL) from an image disk
         env:
           RVPOD_REQUIRE_LINUX: 1
         run: cargo test --release -p rvpod-machine --test linux_boot -- --nocapture --test-threads 1

@@ -138,10 +138,11 @@ jobs:
           bash scripts/build-rootfs.sh
       # Also from nothing: python:3-alpine is pulled afresh (no blob cache), as
       # whatever the tag is that night, so a change in the registry's or the
-      # image's format shows up here.
+      # image's format shows up here. Its Python bytecode is compiled in the
+      # guest just built, which is the emulator's own test of running Python.
       - name: Build the image disk
         run: bash scripts/build-image.sh python:3-alpine
-      - name: Boot from the initramfs and from the Alpine root disk, drive the agent, and run Python from an image disk
+      - name: Boot from the initramfs and from the Alpine root disk, drive the agent, and run Python (and its REPL) from an image disk
         env:
           RVPOD_REQUIRE_LINUX: 1
         run: cargo test --release -p rvpod-machine --test linux_boot -- --nocapture --test-threads 1
