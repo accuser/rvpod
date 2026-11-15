@@ -40,6 +40,17 @@ pub const ROOT: NodeId = 0;
 const MAX_SYMLINKS: u32 = 40;
 /// The default limit on the bytes of file contents in a tree: 2 GiB.
 const DEFAULT_LIMIT: u64 = 2 << 30;
+/// The default limit on the nodes in a tree (every file, directory and
+/// link ever made, as the arena never gives a slot back): a million, which
+/// is several times the largest base images.
+const DEFAULT_MAX_NODES: usize = 1_000_000;
+/// The deepest a path in a layer may go, in names. Linux's `PATH_MAX` of
+/// 4096 bytes allows no more than 2048, so no real image comes near.
+const MAX_DEPTH: usize = 4096;
+/// The longest a name may be, as `NAME_MAX`.
+const MAX_NAME: usize = 255;
+/// The longest a symlink's target may be, as `PATH_MAX`.
+const MAX_TARGET: usize = 4096;
 
 /// What every kind of node has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +105,7 @@ pub struct Tree {
     /// Bytes of file contents held.
     bytes: u64,
     limit: u64,
+    max_nodes: usize,
 }
 
 impl Default for Tree {
@@ -111,7 +123,9 @@ const OPAQUE: &[u8] = b".wh..wh..opq";
 type Created = HashSet<(NodeId, Vec<u8>)>;
 
 /// Splits a layer's path into names. `.` and empty parts are dropped; `..`
-/// and absolute paths are refused.
+/// and absolute paths are refused, and so are paths deeper than
+/// [`MAX_DEPTH`] and names longer than [`MAX_NAME`]. The depth bound is what
+/// keeps every walk over the tree (the disk builder's among them) shallow.
 fn split(path: &[u8]) -> Result<Vec<Vec<u8>>> {
     let unsafe_path = |why| Error::UnsafePath {
         path: String::from_utf8_lossy(path).into_owned(),
@@ -128,7 +142,15 @@ fn split(path: &[u8]) -> Result<Vec<Vec<u8>>> {
         match part {
             b"" | b"." => {}
             b".." => return Err(unsafe_path("trying to leave the root filesystem (..)")),
-            name => names.push(name.to_vec()),
+            name if name.len() > MAX_NAME => {
+                return Err(unsafe_path("a name longer than 255 bytes"));
+            }
+            name => {
+                if names.len() >= MAX_DEPTH {
+                    return Err(unsafe_path("deeper than 4096 names"));
+                }
+                names.push(name.to_vec());
+            }
         }
     }
     Ok(names)
@@ -139,6 +161,14 @@ impl Tree {
     /// hold `limit` bytes of file contents.
     #[must_use]
     pub fn with_limit(limit: u64) -> Self {
+        Self::with_limits(limit, DEFAULT_MAX_NODES)
+    }
+
+    /// An empty tree that may hold `limit` bytes of file contents and
+    /// `max_nodes` nodes (files, directories, links; a name removed again
+    /// still counts, as its slot is not reused).
+    #[must_use]
+    pub fn with_limits(limit: u64, max_nodes: usize) -> Self {
         Self {
             nodes: vec![Node {
                 meta: Meta {
@@ -152,6 +182,7 @@ impl Tree {
             }],
             bytes: 0,
             limit,
+            max_nodes,
         }
     }
 
@@ -202,7 +233,21 @@ impl Tree {
     /// name is missing, or goes through something that is not a directory;
     /// an error only for a loop of symlinks.
     fn walk(&self, names: Vec<Vec<u8>>, follow_final: bool) -> Result<Option<NodeId>> {
-        let mut stack = vec![ROOT];
+        Ok(self
+            .walk_from(vec![ROOT], names, follow_final)?
+            .and_then(|stack| stack.last().copied()))
+    }
+
+    /// [`Self::walk`] from the directory at the top of `stack` (the
+    /// directories from the root to it), giving the stack of the result: the
+    /// directories from the root to what was found (the node itself on top,
+    /// when it is a directory; otherwise its parent's stack is not needed).
+    fn walk_from(
+        &self,
+        mut stack: Vec<NodeId>,
+        names: Vec<Vec<u8>>,
+        follow_final: bool,
+    ) -> Result<Option<Vec<NodeId>>> {
         let mut queue: VecDeque<Vec<u8>> = names.into();
         let mut followed = 0;
         while let Some(name) = queue.pop_front() {
@@ -240,63 +285,75 @@ impl Tree {
                     }
                 }
                 Kind::Dir(_) => stack.push(child),
-                _ if last => return Ok(Some(child)),
+                _ if last => {
+                    stack.push(child);
+                    return Ok(Some(stack));
+                }
                 _ => return Ok(None),
             }
         }
-        Ok(stack.last().copied())
+        Ok(Some(stack))
     }
 
     /// The directory at `names`, with any that are missing made (mode 755,
-    /// root's, dated `mtime`) and recorded in `created`.
+    /// root's, dated `mtime`) and recorded in `created`. One pass down the
+    /// path, so the cost is the path's length, not its square.
     fn ensure_dir(
         &mut self,
         names: &[Vec<u8>],
         mtime: u64,
         created: &mut Created,
     ) -> Result<NodeId> {
-        // The longest prefix that exists; what is left is made in it.
-        let mut have = names.len();
-        let mut dir = loop {
-            if let Some(id) = self.walk(names[..have].to_vec(), true)? {
-                if !matches!(self.nodes[id].kind, Kind::Dir(_)) {
+        let mut stack = vec![ROOT];
+        for (i, name) in names.iter().enumerate() {
+            let here = || String::from_utf8_lossy(&names[..=i].join(&b'/')).into_owned();
+            let dir = *stack.last().expect("the stack always holds the root");
+            let child = self.dir_mut(dir).get(name).copied();
+            match child.map(|id| (id, &self.nodes[id].kind)) {
+                None => {
+                    let id = self.add(Node {
+                        meta: Meta {
+                            mode: 0o755,
+                            uid: 0,
+                            gid: 0,
+                            mtime,
+                        },
+                        kind: Kind::Dir(BTreeMap::new()),
+                        links: 1,
+                    });
+                    self.dir_mut(dir).insert(name.clone(), id);
+                    created.insert((dir, name.clone()));
+                    stack.push(id);
+                }
+                Some((id, Kind::Dir(_))) => stack.push(id),
+                Some((_, Kind::Symlink(_))) => {
+                    // Resolved from here, inside the tree.
+                    let resolved =
+                        self.walk_from(std::mem::take(&mut stack), vec![name.clone()], true)?;
+                    let Some(resolved) = resolved else {
+                        return Err(Error::Layer(format!(
+                            "{} is a link to nowhere, but a layer puts something under it",
+                            here()
+                        )));
+                    };
+                    let top = *resolved.last().expect("a walk's stack holds the root");
+                    if !matches!(self.nodes[top].kind, Kind::Dir(_)) {
+                        return Err(Error::Layer(format!(
+                            "{} is not a directory, but a layer puts something under it",
+                            here()
+                        )));
+                    }
+                    stack = resolved;
+                }
+                Some(_) => {
                     return Err(Error::Layer(format!(
                         "{} is not a directory, but a layer puts something under it",
-                        String::from_utf8_lossy(&names[..have].join(&b'/'))
+                        here()
                     )));
                 }
-                break id;
             }
-            // Missing, or a link to nowhere (or through a file).
-            have -= 1;
-        };
-        for (i, name) in names.iter().enumerate().skip(have) {
-            // The parent is resolved, so `name` is an entry of it or absent.
-            let Kind::Dir(children) = &self.nodes[dir].kind else {
-                unreachable!("a directory was just found here");
-            };
-            if children.contains_key(name) {
-                return Err(Error::Layer(format!(
-                    "{} is a link to nowhere, but a layer puts something under it",
-                    String::from_utf8_lossy(&names[..=i].join(&b'/'))
-                )));
-            }
-            let meta = Meta {
-                mode: 0o755,
-                uid: 0,
-                gid: 0,
-                mtime,
-            };
-            let id = self.add(Node {
-                meta,
-                kind: Kind::Dir(BTreeMap::new()),
-                links: 1,
-            });
-            self.dir_mut(dir).insert(name.clone(), id);
-            created.insert((dir, name.clone()));
-            dir = id;
         }
-        Ok(dir)
+        Ok(*stack.last().expect("the stack always holds the root"))
     }
 
     /// Makes the directory `path` and any missing parents (as the container
@@ -327,19 +384,22 @@ impl Tree {
         }
     }
 
-    /// Drops one name of `id`, freeing the node if it was the last.
+    /// Drops one name of `id`, freeing the node if it was the last (and
+    /// what only it named, with an explicit stack, not recursion: a tree is
+    /// as deep as the image says, within [`MAX_DEPTH`], but this need not
+    /// depend on that).
     fn release(&mut self, id: NodeId) -> u64 {
-        self.nodes[id].links -= 1;
-        let mut removed = 1;
-        if self.nodes[id].links == 0 {
-            match std::mem::replace(&mut self.nodes[id].kind, Kind::Fifo) {
-                Kind::File(data) => self.bytes -= data.len() as u64,
-                Kind::Dir(children) => {
-                    for (_, child) in children {
-                        removed += self.release(child);
-                    }
+        let mut removed = 0;
+        let mut work = vec![id];
+        while let Some(id) = work.pop() {
+            removed += 1;
+            self.nodes[id].links -= 1;
+            if self.nodes[id].links == 0 {
+                match std::mem::replace(&mut self.nodes[id].kind, Kind::Fifo) {
+                    Kind::File(data) => self.bytes -= data.len() as u64,
+                    Kind::Dir(children) => work.extend(children.into_values()),
+                    _ => {}
                 }
-                _ => {}
             }
         }
         removed
@@ -411,6 +471,15 @@ impl Tree {
                 mtime: header.mtime().map_err(|e| layer_err("time", e))?,
             };
 
+            // Room for this entry and the directories it may make.
+            if self.nodes.len() + names.len() > self.max_nodes {
+                return Err(Error::Layer(format!(
+                    "the image has more than {} files, directories and links (at {})",
+                    self.max_nodes,
+                    String::from_utf8_lossy(&raw_path)
+                )));
+            }
+
             // The root itself: only its directory metadata can change.
             let Some((name, parent_names)) = names.split_last() else {
                 if kind == tar::EntryType::Directory {
@@ -481,6 +550,12 @@ impl Tree {
                             ))
                         })?
                         .into_owned();
+                    if target.len() > MAX_TARGET {
+                        return Err(Error::Layer(format!(
+                            "symlink {} has a target longer than {MAX_TARGET} bytes",
+                            String::from_utf8_lossy(&raw_path)
+                        )));
+                    }
                     Some(Kind::Symlink(target))
                 }
                 tar::EntryType::Char | tar::EntryType::Block => {
@@ -749,6 +824,51 @@ mod tests {
     }
 
     #[test]
+    fn an_opaque_marker_before_the_layers_own_files_keeps_them_too() {
+        let mut tree = Tree::default();
+        tree.apply_tar(&Layer::default().file("d/old", b"1", 0o644, 0, 0).bytes()[..])
+            .unwrap();
+        let stats = tree
+            .apply_tar(
+                &Layer::default()
+                    .file("d/.wh..wh..opq", b"", 0o644, 0, 0)
+                    .file("d/new", b"n", 0o644, 0, 0)
+                    .bytes()[..],
+            )
+            .unwrap();
+        assert_eq!(stats.whiteouts, 1);
+        assert_eq!(names(&tree, "d"), ["new"]);
+    }
+
+    #[test]
+    fn a_symlink_with_dots_used_as_a_directory_stays_inside_the_root() {
+        let mut tree = Tree::default();
+        tree.apply_tar(
+            &Layer::default()
+                .dir("a/b", 0o755)
+                .dir("target", 0o755)
+                .symlink("a/b/up", "../../../../target")
+                .symlink("a/sideways", "../target")
+                .bytes()[..],
+        )
+        .unwrap();
+        // `..` past the root is the root, so both land in /target.
+        tree.apply_tar(
+            &Layer::default()
+                .file("a/b/up/one", b"1", 0o644, 0, 0)
+                .file("a/sideways/two", b"2", 0o644, 0, 0)
+                .file("a/b/up/deeper/three", b"3", 0o644, 0, 0)
+                .bytes()[..],
+        )
+        .unwrap();
+        assert_eq!(names(&tree, "target"), ["deeper", "one", "two"]);
+        assert_eq!(contents(&tree, "target/deeper/three"), Some(&b"3"[..]));
+        // Nothing was made next to the links.
+        assert_eq!(names(&tree, "a"), ["b", "sideways"]);
+        assert_eq!(names(&tree, "a/b"), ["up"]);
+    }
+
+    #[test]
     fn a_whiteout_does_not_touch_a_file_of_its_own_layer() {
         let mut tree = Tree::default();
         tree.apply_tar(
@@ -948,5 +1068,103 @@ mod tests {
         Tree::default().apply_layer(&layer[..]).unwrap();
         let err = Tree::with_limit(500).apply_layer(&gz[..]).unwrap_err();
         assert!(err.to_string().contains("more than 500 bytes"), "{err}");
+    }
+
+    /// A path of `depth` directories named `d`.
+    fn deep_path(depth: usize) -> String {
+        vec!["d"; depth].join("/")
+    }
+
+    #[test]
+    fn paths_names_and_targets_have_limits() {
+        // Exactly the depth limit is fine; one more is not.
+        let mut tree = Tree::default();
+        tree.apply_tar(
+            &Layer::default()
+                .file(
+                    &format!("{}/f", deep_path(MAX_DEPTH - 1)),
+                    b"x",
+                    0o644,
+                    0,
+                    0,
+                )
+                .bytes()[..],
+        )
+        .unwrap();
+        let err = Tree::default()
+            .apply_tar(
+                &Layer::default()
+                    .file(&format!("{}/f", deep_path(MAX_DEPTH)), b"x", 0o644, 0, 0)
+                    .bytes()[..],
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("deeper than 4096"), "{err}");
+        // Names.
+        let long = "n".repeat(MAX_NAME);
+        Tree::default()
+            .apply_tar(&Layer::default().file(&long, b"", 0o644, 0, 0).bytes()[..])
+            .unwrap();
+        let err = Tree::default()
+            .apply_tar(
+                &Layer::default()
+                    .file(&format!("{long}n"), b"", 0o644, 0, 0)
+                    .bytes()[..],
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("longer than 255"), "{err}");
+        // Symlink targets.
+        Tree::default()
+            .apply_tar(
+                &Layer::default()
+                    .symlink("l", &"t".repeat(MAX_TARGET))
+                    .bytes()[..],
+            )
+            .unwrap();
+        let err = Tree::default()
+            .apply_tar(
+                &Layer::default()
+                    .symlink("l", &"t".repeat(MAX_TARGET + 1))
+                    .bytes()[..],
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("target longer than"), "{err}");
+    }
+
+    #[test]
+    fn the_node_count_is_limited() {
+        let mut layer = Layer::default();
+        for i in 0..10 {
+            layer = layer.file(&format!("f{i}"), b"", 0o644, 0, 0);
+        }
+        let err = Tree::with_limits(1 << 20, 8)
+            .apply_tar(&layer.bytes()[..])
+            .unwrap_err();
+        assert!(err.to_string().contains("more than 8 files"), "{err}");
+        // The directories an entry would make count too.
+        let err = Tree::with_limits(1 << 20, 4)
+            .apply_tar(&Layer::default().file("a/b/c/d/e", b"", 0o644, 0, 0).bytes()[..])
+            .unwrap_err();
+        assert!(err.to_string().contains("more than 4 files"), "{err}");
+    }
+
+    #[test]
+    fn a_deep_tree_is_made_walked_and_released_without_recursion_or_quadratics() {
+        let path = deep_path(MAX_DEPTH - 1);
+        let mut tree = Tree::default();
+        let started = std::time::Instant::now();
+        // Every one of these walks the whole path.
+        let mut layer = Layer::default();
+        for i in 0..8 {
+            layer = layer.file(&format!("{path}/f{i}"), b"x", 0o644, 0, 0);
+        }
+        tree.apply_tar(&layer.bytes()[..]).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        assert_eq!(tree.bytes(), 8);
+        // Deleting the top frees the lot.
+        let stats = tree
+            .apply_tar(&Layer::default().file(".wh.d", b"", 0o644, 0, 0).bytes()[..])
+            .unwrap();
+        assert_eq!(stats.whiteouts, (MAX_DEPTH - 1 + 8) as u64);
+        assert_eq!(tree.bytes(), 0);
     }
 }

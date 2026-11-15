@@ -23,6 +23,7 @@ tar = { version = "0.4", default-features = false }
 # `wasm32-wasip1` with the rest of the workspace.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 libc = "0.2"
+tempfile = "3"
 # rustls with the platform's trust store, so a proxy's CA (SSL_CERT_FILE) is
 # honoured; no gzip middleware, because layers are hashed as they came.
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }

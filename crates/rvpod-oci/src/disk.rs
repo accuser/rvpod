@@ -47,7 +47,7 @@ pub struct Options {
 pub struct Report {
     pub size_mib: u64,
     pub inodes: u64,
-    /// Device nodes that could not be made (see [`build`]).
+    /// Device nodes left out of the disk (see [`build`]).
     pub devices_skipped: u64,
 }
 
@@ -100,13 +100,18 @@ struct Measure {
 }
 
 fn measure(tree: &Tree) -> Measure {
-    fn walk(tree: &Tree, id: NodeId, seen: &mut HashSet<NodeId>, m: &mut Measure) {
-        let node = tree.node(id);
+    let mut m = Measure {
+        inodes: 0,
+        blocks: 0,
+    };
+    let mut seen = HashSet::new();
+    let mut work = vec![ROOT];
+    while let Some(id) = work.pop() {
         if !seen.insert(id) {
-            return;
+            continue;
         }
         m.inodes += 1;
-        match &node.kind {
+        match &tree.node(id).kind {
             Kind::Dir(children) => {
                 // A directory entry is 8 bytes and the name, padded to 4.
                 let bytes: u64 = children
@@ -114,9 +119,7 @@ fn measure(tree: &Tree) -> Measure {
                     .map(|n| (8 + n.len() as u64).div_ceil(4) * 4)
                     .sum();
                 m.blocks += bytes.div_ceil(BLOCK).max(1);
-                for child in children.values() {
-                    walk(tree, *child, seen, m);
-                }
+                work.extend(children.values());
             }
             Kind::File(data) => m.blocks += (data.len() as u64).div_ceil(BLOCK),
             // Short targets live in the inode.
@@ -124,12 +127,14 @@ fn measure(tree: &Tree) -> Measure {
             _ => {}
         }
     }
-    let mut m = Measure {
-        inodes: 0,
-        blocks: 0,
-    };
-    walk(tree, ROOT, &mut HashSet::new(), &mut m);
     m
+}
+
+/// The least a filesystem can be and hold this much: the data blocks and
+/// the inode tables, with none of ext4's own structures. A disk smaller than
+/// this cannot work whatever mke2fs says, so it is refused before it runs.
+fn floor_bytes(m: &Measure, extra_blocks: u64, inodes: u64) -> u64 {
+    (m.blocks + extra_blocks) * BLOCK + inodes * INODE_SIZE
 }
 
 /// The size in MiB to try: the data, the inode tables, ext4's own structures
@@ -162,6 +167,20 @@ struct Stage<'a> {
     devices_skipped: u64,
 }
 
+/// Makes the private directory the disk is staged in, beside `out` (so the
+/// finished image is renamed, not copied, into place). It is created with
+/// mode 0700, whatever the umask, and is unique to this build, so nothing
+/// else is ever removed with it. Everything the image controls (setuid
+/// files, modes of any kind) is written inside it, where nobody else can
+/// reach it, whatever the modes the layers give the files and directories.
+fn private_dir(parent: &Path) -> Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix(".rvpod-image-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)
+        .map_err(io_at(parent))
+}
+
 fn io_at(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
     move |e| Error::io(path.display().to_string(), e)
 }
@@ -170,6 +189,11 @@ impl Stage<'_> {
     /// Makes `path` hold what directory `id` holds, then gives the directory
     /// its owner, mode and time, which goes last so that a mode without write
     /// permission does not stop its own contents being written.
+    ///
+    /// This recurses once per directory of a path. The tree refuses paths
+    /// deeper than 4096 names, and a path of more than 2048 cannot be made
+    /// on Linux anyway (`PATH_MAX`, so it is an error here, not a crash), so
+    /// the recursion is shallow.
     fn directory(&mut self, id: NodeId, path: &Path) -> Result<()> {
         let Kind::Dir(children) = &self.tree.node(id).kind else {
             unreachable!("only directories are staged as directories");
@@ -202,25 +226,17 @@ impl Stage<'_> {
             Kind::Symlink(target) => {
                 symlink(OsStr::from_bytes(target), path).map_err(io_at(path))?;
             }
-            Kind::Device {
-                block,
-                major,
-                minor,
-            } => {
-                let kind = if *block { libc::S_IFBLK } else { libc::S_IFCHR };
-                let dev = libc::makedev(*major, *minor);
-                if !mknod(path, kind | (node.meta.mode & 0o7777), dev) {
-                    // Without the privilege to make devices (and outside
-                    // fakeroot), they are left out: crun makes the container's
-                    // own /dev, and images rarely carry any.
-                    self.devices_skipped += 1;
-                    return Ok(());
-                }
+            Kind::Device { .. } => {
+                // Never made: a device node from an image is not something
+                // to put on a disk the guest mounts, and the container
+                // runtime makes the container's own /dev. (It would also
+                // need the privilege to make one.) It is counted.
+                self.devices_skipped += 1;
+                return Ok(());
             }
             Kind::Fifo => {
                 if !mknod(path, libc::S_IFIFO | (node.meta.mode & 0o7777), 0) {
-                    self.devices_skipped += 1;
-                    return Ok(());
+                    return Err(io_at(path)(std::io::Error::last_os_error()));
                 }
             }
             Kind::Dir(_) => unreachable!("directories are staged as directories"),
@@ -288,31 +304,32 @@ fn mknod(path: &Path, mode: libc::mode_t, dev: libc::dev_t) -> bool {
 
 /// Writes the bundle (`config.json` and `rootfs/`) to a staging directory
 /// beside `out`, and makes `out` from it. Needs root or `fakeroot` (see
-/// [`needs_fakeroot`]). The staging directory is removed afterwards.
+/// [`needs_fakeroot`]). The staging directory is a new private one (mode
+/// 0700) made in `out`'s directory, and is removed afterwards; nothing else
+/// there is touched.
 ///
-/// Device nodes and FIFOs the process may not make are skipped and counted
-/// in the report.
+/// Device nodes are not written to the disk, and are counted in the report
+/// (once per name); FIFOs are.
 pub fn build(tree: &Tree, config_json: &[u8], out: &Path, options: &Options) -> Result<Report> {
     if needs_fakeroot() {
         return Err(Error::Tool(
             "making files owned by root needs root or fakeroot".to_owned(),
         ));
     }
-    let staging = out.with_extension("staging");
-    let _ = remove_tree(&staging);
-    fs::create_dir_all(&staging).map_err(io_at(&staging))?;
-    let result = build_in(tree, config_json, out, options, &staging);
-    let cleanup = remove_tree(&staging);
+    let parent = match out.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let private = private_dir(parent)?;
+    let staging = private.path().join("stage");
+    // Not 0700: mke2fs gives the disk's root directory the mode of this one.
+    // It is inside the private directory, so nobody else can see it.
+    fs::create_dir(&staging).map_err(io_at(&staging))?;
+    let result = build_in(tree, config_json, out, options, private.path(), &staging);
+    let cleanup = private.close();
     let report = result?;
-    cleanup.map_err(io_at(&staging))?;
+    cleanup.map_err(io_at(parent))?;
     Ok(report)
-}
-
-fn remove_tree(path: &Path) -> std::io::Result<()> {
-    match fs::remove_dir_all(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        other => other,
-    }
 }
 
 fn build_in(
@@ -320,6 +337,7 @@ fn build_in(
     config_json: &[u8],
     out: &Path,
     options: &Options,
+    private: &Path,
     staging: &Path,
 ) -> Result<Report> {
     let config_path = staging.join("config.json");
@@ -339,7 +357,16 @@ fn build_in(
     let measured = measure(tree);
     let inodes = measured.inodes + 3; // the root, config.json and rootfs's parent
     let config_blocks = (config_json.len() as u64).div_ceil(BLOCK) + 1;
-    let partial = out.with_extension("part");
+    let partial = private.join("image.part");
+    let floor = floor_bytes(&measured, config_blocks, inodes);
+    if let Some(mib) = options.size_mib
+        && mib << 20 < floor
+    {
+        return Err(Error::Tool(format!(
+            "a {mib} MiB disk cannot hold this image: its files and inodes alone need {} MiB",
+            floor.div_ceil(1 << 20)
+        )));
+    }
     let mut size_mib = options
         .size_mib
         .unwrap_or_else(|| estimate_mib(&measured, config_blocks));
@@ -374,6 +401,7 @@ fn build_in(
             .map_err(|e| Error::Tool(format!("could not run mke2fs ({e}); install e2fsprogs")))?;
         if output.status.success() {
             fs::rename(&partial, out).map_err(io_at(out))?;
+            // (`private` is removed by the caller, with the staging in it.)
             return Ok(Report {
                 size_mib,
                 inodes,
@@ -382,6 +410,9 @@ fn build_in(
         }
         let _ = fs::remove_file(&partial);
         let stderr = String::from_utf8_lossy(&output.stderr);
+        // The arithmetic above should have made the disk big enough; if
+        // mke2fs says otherwise, its words are the only evidence, so grow
+        // the estimate (never a size the caller gave) and say why.
         let too_small = ["space", "allocate", "inode"]
             .iter()
             .any(|w| stderr.contains(w));
@@ -391,6 +422,10 @@ fn build_in(
                 stderr.trim()
             )));
         }
+        eprintln!(
+            "rvpod-oci: mke2fs says a {size_mib} MiB disk is too small ({}); trying a larger one",
+            stderr.trim()
+        );
         size_mib += size_mib / 4 + 2;
     }
     unreachable!("the last attempt returns")
@@ -468,9 +503,9 @@ mod tests {
     /// links back out of the image with debugfs. Needs mke2fs and either root
     /// or fakeroot to run under; otherwise it says so and passes, as the
     /// guest tests do without a guest.
-    /// A FIFO and a device node in a layer do not stop the build (opening
-    /// either to set its time would block, or touch the host), and the time of
-    /// a symlink is set. The build runs on a thread with a time limit.
+    /// A FIFO in a layer does not stop the build (opening it to set its time
+    /// would block), a device node is left out and counted, and the time of a
+    /// symlink is set. The build runs on a thread with a time limit.
     #[test]
     fn fifos_and_devices_are_staged_without_being_opened() {
         if needs_fakeroot() || !have("mke2fs") || !have("debugfs") {
@@ -524,7 +559,9 @@ mod tests {
             .recv_timeout(std::time::Duration::from_mins(1))
             .expect("the build hung")
             .unwrap();
-        assert_eq!(report.devices_skipped, 0, "root and fakeroot can make them");
+        assert_eq!(report.devices_skipped, 1, "the device is left out");
+        let device = debugfs(&image, "stat /rootfs/dev/null");
+        assert!(!device.contains("Type:"), "no device node: {device}");
         let link = debugfs(&image, "stat /rootfs/dev/link");
         assert!(link.contains("Fast link dest"), "{link}");
         assert!(
@@ -560,9 +597,19 @@ mod tests {
         )
         .unwrap();
         println!("built {} MiB, {} inodes", report.size_mib, report.inodes);
-        assert!(
-            !dir.join("bundle.staging").exists(),
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            leftovers,
+            ["bundle.ext4"],
             "the staging directory is removed"
+        );
+        let root = debugfs(&image, "stat /");
+        assert!(
+            root.contains("Mode:  0755"),
+            "the disk's root is 0755: {root}"
         );
 
         let stat = |path: &str| debugfs(&image, &format!("stat {path}"));
@@ -619,7 +666,7 @@ mod tests {
     }
 
     #[test]
-    fn a_disk_size_that_is_too_small_fails_with_mke2fss_message() {
+    fn a_disk_size_that_is_too_small_is_refused_before_mke2fs_runs() {
         if needs_fakeroot() || !have("mke2fs") {
             return;
         }
@@ -650,7 +697,8 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            err.to_string().contains("mke2fs failed for a 1 MiB disk"),
+            err.to_string()
+                .contains("a 1 MiB disk cannot hold this image"),
             "{err}"
         );
         fs::remove_dir_all(&dir).unwrap();
@@ -664,5 +712,65 @@ mod tests {
         let mib = estimate_mib(&m, 2);
         assert!((4..=8).contains(&mib), "{mib}");
         assert_eq!(uuid_from(&Digest::of(b"x")).len(), 36);
+    }
+
+    /// Nothing from an image is reachable by other users while it is staged:
+    /// the directory is 0700 whatever the umask, is unique, and a device is
+    /// not made in it.
+    #[test]
+    fn the_staging_directory_is_private_and_holds_no_device() {
+        let parent = std::env::temp_dir();
+        let a = private_dir(&parent).unwrap();
+        let b = private_dir(&parent).unwrap();
+        assert_ne!(a.path(), b.path(), "each build has its own");
+        for dir in [&a, &b] {
+            let mode = fs::metadata(dir.path()).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{mode:o}");
+        }
+        drop(b);
+        if needs_fakeroot() {
+            eprintln!("skipping the staging half: needs root or fakeroot");
+            return;
+        }
+        let mut layer = tar::Builder::new(Vec::new());
+        for (kind, path, mode) in [
+            (tar::EntryType::Regular, "bin/su", 0o4755),
+            (tar::EntryType::Char, "dev/mem", 0o666),
+            (tar::EntryType::Block, "dev/sda", 0o666),
+        ] {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(kind);
+            h.set_mode(mode);
+            h.set_uid(0);
+            h.set_gid(0);
+            h.set_mtime(0);
+            h.set_size(0);
+            h.set_device_major(1).unwrap();
+            h.set_device_minor(1).unwrap();
+            layer.append_data(&mut h, path, &b""[..]).unwrap();
+        }
+        let mut tree = Tree::default();
+        tree.apply_tar(&layer.into_inner().unwrap()[..]).unwrap();
+        let rootfs = a.path().join("rootfs");
+        fs::create_dir(&rootfs).unwrap();
+        let mut stage = Stage {
+            tree: &tree,
+            written: HashMap::new(),
+            devices_skipped: 0,
+        };
+        stage.directory(ROOT, &rootfs).unwrap();
+        assert_eq!(stage.devices_skipped, 2);
+        assert!(fs::symlink_metadata(rootfs.join("bin/su")).is_ok());
+        assert!(fs::symlink_metadata(rootfs.join("dev/mem")).is_err());
+        assert!(fs::symlink_metadata(rootfs.join("dev/sda")).is_err());
+        // The setuid file is there, and the only way to it is through the
+        // private directory.
+        let su = fs::metadata(rootfs.join("bin/su"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(su & 0o7777, 0o4755);
+        let top = fs::metadata(a.path()).unwrap().permissions().mode();
+        assert_eq!(top & 0o077, 0, "nobody else may enter {top:o}");
     }
 }
