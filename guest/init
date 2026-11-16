@@ -43,6 +43,27 @@ mountpoint -q /dev/shm || mount -t tmpfs -o mode=1777 tmpfs /dev/shm
 # cgroup for each container under it, and turns on the controllers it needs.
 mountpoint -q /sys/fs/cgroup || mount -t cgroup2 cgroup2 /sys/fs/cgroup 2> /dev/null || true
 
+# The network (phase 8). The only interface is the virtio-net one the host's
+# stack answers on (see rvpod-net): a fixed address, the stack as gateway, and
+# the stack as DNS server (/etc/resolv.conf, baked into the image: writing it
+# here would be a disk write at every boot, and a used overlay is never
+# restored over). Nothing here waits for anything, so a guest with no relay
+# boots as fast: a connection simply fails. The host's clock reaches the guest
+# from the host (the agent's `date` command, or `rvpod.time=` below), since
+# the guest has no clock of its own and TLS needs the date.
+if [ -d /sys/class/net/eth0 ]; then
+    ip link set lo up
+    ip addr add 10.0.2.15/24 dev eth0
+    ip link set eth0 up
+    ip route add default via 10.0.2.2
+fi
+# A cold boot: the host may pass the wall-clock time on the kernel's command line.
+for word in $(cat /proc/cmdline); do
+    case "$word" in
+        rvpod.time=*) date -u -s "@${word#rvpod.time=}" > /dev/null 2>&1 ;;
+    esac
+done
+
 echo "rvpod: init running on Linux $(uname -r)"
 
 # The host's control channel: the guest agent on the virtio console. Linux

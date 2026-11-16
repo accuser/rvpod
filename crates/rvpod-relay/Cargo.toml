@@ -1,0 +1,17 @@
+[package]
+name = "rvpod-relay"
+description = "The native relay: opens the TCP connections a guest's network stack asks for, by name, under the allow-list"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+rvpod-machine.workspace = true
+rvpod-net.workspace = true
+rvpod-relay-protocol.workspace = true
+
+[lints]
+workspace = true

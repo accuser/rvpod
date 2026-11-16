@@ -1,0 +1,30 @@
+[package]
+name = "rvpod-net"
+description = "The host's network stack for the guest: TCP ends here, DNS is answered here, bytes go to a relay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+rvpod-machine.workspace = true
+rvpod-relay-protocol.workspace = true
+# smoltcp is a TCP/IP stack for systems without an operating system, so it
+# compiles to the browser's WebAssembly as it is. Only what the stack uses is
+# on: Ethernet, IPv4, TCP, UDP and ICMP echo (for the gateway).
+smoltcp = { version = "0.14", default-features = false, features = [
+    "alloc",
+    "medium-ethernet",
+    "proto-ipv4",
+    "socket-tcp",
+    # Holds a connection's SYN-ACK back until the relay has opened its far
+    # end, so the guest's connect() succeeds only if the connection does.
+    "socket-tcp-pause-synack",
+    "socket-udp",
+    "auto-icmp-echo-reply",
+] }
+
+[lints]
+workspace = true

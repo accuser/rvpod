@@ -23,6 +23,11 @@ rvpod-machine.workspace = true
 rvpod-storage.workspace = true
 rvpod-snapshot.workspace = true
 rvpod-agent-protocol.workspace = true
+# The guest's interface hardware address is the stack's.
+rvpod-net.workspace = true
+# The native relay: `--net`.
+rvpod-relay.workspace = true
+rvpod-relay-protocol.workspace = true
 # The snapshot's descriptor is JSON: written by a serialiser, not by hand.
 serde_json = "1"
 

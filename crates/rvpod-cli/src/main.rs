@@ -81,14 +81,16 @@ use rvpod_cli::snapshot::{self, Build, DiskSource, DiskSpec, HostDisk, RestoreFa
 use rvpod_core::Stop;
 use rvpod_devices::virtio::{Block, Rng};
 use rvpod_machine::{LinuxImage, Machine, Outcome};
+use rvpod_relay::{Config as RelayConfig, HostNet};
 use rvpod_snapshot::Snapshot;
 use rvpod_storage::{DEFAULT_CHUNK_KIB, chunk_image, manifest::to_hex};
 
 const USAGE: &str = "usage:
   rvpod run <elf> [--trace] [--halt-on-ebreak] [--max-steps N] [--ram-mib N]
   rvpod linux <Image> [--initrd FILE] [--disk FILE[,ro]]... [--append CMDLINE] [--exit-on TEXT]
-              [--max-steps N] [--ram-mib N]
+              [--max-steps N] [--ram-mib N] [--net]
   rvpod linux [<Image>] --restore FILE [--disk FILE[,ro]]... [--chunked DIR[,ro]]... [--exit-on TEXT]
+              [--net]
   rvpod snapshot <Image> --out FILE [--json FILE] [--initrd FILE] [--disk FILE[,ro]]...
               [--chunked DIR[,ro]]... [--append CMDLINE] [--ram-mib N] [--no-sync]
               [--wait-for TEXT] [--container TEXT] [--zstd-level N] [--max-steps N]
@@ -114,6 +116,7 @@ const DEFAULT_ZSTD_LEVEL: i32 = 19;
 const BUILD_WALL: Duration = Duration::from_mins(10);
 
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)] // command-line switches
 struct Args {
     command: String,
     file: String,
@@ -139,6 +142,8 @@ struct Args {
     container: Option<String>,
     no_sync: bool,
     zstd_level: Option<i32>,
+    /// `linux`: give the guest the network (through the allow-list).
+    net: bool,
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -177,6 +182,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--wait-for" => parsed.wait_for = Some(value(args.next(), "--wait-for")?),
             "--container" => parsed.container = Some(value(args.next(), "--container")?),
             "--no-sync" => parsed.no_sync = true,
+            "--net" => parsed.net = true,
             "--zstd-level" => parsed.zstd_level = Some(number(args.next(), "--zstd-level")?),
             "--exit-on" => parsed.exit_on = Some(value(args.next(), "--exit-on")?),
             "--max-steps" => parsed.max_steps = Some(number(args.next(), "--max-steps")?),
@@ -201,6 +207,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     }
     if parsed.container.is_some() && (parsed.command != "snapshot" || parsed.disks.len() < 2) {
         return Err("--container is for `snapshot` with an image disk as the second disk".into());
+    }
+    if parsed.net && parsed.command != "linux" {
+        return Err("--net is for `linux`".into());
     }
     if parsed.exit_on.as_deref() == Some("") {
         return Err("--exit-on needs non-empty text".into());
@@ -271,23 +280,27 @@ fn run_elf(args: &Args) -> Result<ExitCode, String> {
 }
 
 /// Reads stdin on a thread, so the machine can poll for input between
-/// slices without blocking.
-fn spawn_stdin_reader() -> mpsc::Receiver<Vec<u8>> {
+/// slices without blocking. Returns a sender for the same channel too:
+/// an empty message wakes a host that is waiting for input, which is how the
+/// network's relay says something has arrived.
+fn spawn_stdin_reader() -> (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) {
     let (tx, rx) = mpsc::channel();
+    let reader = tx.clone();
     thread::spawn(move || {
         let mut stdin = io::stdin();
         let mut buf = [0u8; 256];
         while let Ok(n) = stdin.read(&mut buf) {
-            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+            if n == 0 || reader.send(buf[..n].to_vec()).is_err() {
                 break;
             }
         }
     });
-    rx
+    (tx, rx)
 }
 
 /// Attaches each `--disk` as a virtio-blk device, then a virtio-rng device
-/// fed from the host's entropy, then the guest agent's channel.
+/// fed from the host's entropy, then the guest agent's channel, then the
+/// network interface.
 fn attach_devices(machine: &mut Machine, args: &Args) -> Result<(), String> {
     for (index, spec) in args.disks.iter().enumerate() {
         let DiskSource::Image(path) = &spec.source else {
@@ -308,6 +321,9 @@ fn attach_devices(machine: &mut Machine, args: &Args) -> Result<(), String> {
         Err(e) => eprintln!("rvpod: no virtio-rng device: /dev/urandom: {e}"),
     }
     machine.add_agent_channel().map_err(|e| e.to_string())?;
+    machine
+        .add_net(rvpod_net::GUEST_MAC)
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -316,6 +332,16 @@ fn cold_boot(args: &Args) -> Result<Machine, String> {
     let kernel = read(&args.file)?;
     let initrd = args.initrd.as_deref().map(read).transpose()?;
     let cmdline = args.append.as_deref().unwrap_or(DEFAULT_CMDLINE);
+    // With the network, the guest needs the date, which guest/init takes from
+    // the command line on a cold boot.
+    let cmdline = if args.net {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        format!("{cmdline} rvpod.time={now}")
+    } else {
+        cmdline.to_owned()
+    };
 
     // The Alpine initramfs is unpacked into RAM, and Python needs room too.
     let mut machine = Machine::new(args.ram_mib.unwrap_or(512) << 20);
@@ -324,7 +350,7 @@ fn cold_boot(args: &Args) -> Result<Machine, String> {
         .boot_linux(&LinuxImage {
             kernel: &kernel,
             initrd: initrd.as_deref(),
-            cmdline,
+            cmdline: &cmdline,
         })
         .map_err(|e| format!("{}: {e}", args.file))?;
     Ok(machine)
@@ -357,6 +383,7 @@ fn restore_or_boot(args: &Args, path: &str) -> Result<(Machine, Vec<HostDisk>), 
     }
 }
 
+#[allow(clippy::too_many_lines)] // one linear boot-run-report sequence
 fn run_linux(args: &Args) -> Result<ExitCode, String> {
     let (mut machine, disks) = match &args.restore {
         Some(path) => restore_or_boot(args, path)?,
@@ -366,7 +393,17 @@ fn run_linux(args: &Args) -> Result<ExitCode, String> {
     // costs no host CPU and its clock keeps pace with the wall clock.
     machine.pace_idle = true;
 
-    let input = spawn_stdin_reader();
+    let (wake, input) = spawn_stdin_reader();
+    // The guest's network: the relay with the production allow-list with
+    // `--net`, and otherwise a network with no relay, so that the guest's
+    // lookups and connections fail at once instead of waiting.
+    let mut net = if args.net {
+        HostNet::new(RelayConfig::production(), move || {
+            let _ = wake.send(Vec::new());
+        })
+    } else {
+        HostNet::offline()
+    };
     let mut stdout = io::stdout().lock();
     let mut seen = Vec::new();
     let mut budget = args.max_steps.unwrap_or(u64::MAX);
@@ -376,6 +413,7 @@ fn run_linux(args: &Args) -> Result<ExitCode, String> {
         let before = machine.hart.instret;
         let outcome = machine.run(LINUX_SLICE.min(budget), |_| {});
         serve_all(&disks, &mut machine)?;
+        net.pump(&mut machine);
         budget = budget.saturating_sub(machine.hart.instret - before);
 
         let output = machine.console_output();
@@ -415,7 +453,15 @@ fn run_linux(args: &Args) -> Result<ExitCode, String> {
                 // so sleep instead to keep the guest paced.
                 let hz = f64::from(rvpod_machine::TIMEBASE_HZ);
                 #[allow(clippy::cast_precision_loss)] // sub-tick precision is irrelevant
-                let wait = Duration::from_secs_f64(ticks as f64 / hz);
+                let mut wait = Duration::from_secs_f64(ticks as f64 / hz);
+                // The network stack has timers too (a retransmission).
+                let mut capped = false;
+                if let Some(delay) = net.poll_delay()
+                    && delay < wait
+                {
+                    wait = delay;
+                    capped = true;
+                }
                 let started_waiting = Instant::now();
                 match input.recv_timeout(wait) {
                     Ok(bytes) => {
@@ -423,6 +469,12 @@ fn run_linux(args: &Args) -> Result<ExitCode, String> {
                         let waited = (started_waiting.elapsed().as_secs_f64() * hz) as u64;
                         machine.advance_time(waited.min(ticks));
                         machine.console_input(&bytes);
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) if capped => {
+                        // Woken for the network's timer, not the guest's.
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let waited = (started_waiting.elapsed().as_secs_f64() * hz) as u64;
+                        machine.advance_time(waited.clamp(1, ticks));
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => machine.advance_time(ticks),
                     Err(mpsc::RecvTimeoutError::Disconnected) => {

@@ -1,0 +1,22 @@
+# Where a guest may connect, by hostname. One rule per line: a name (or a name
+# starting with a dot, which means every name below it, never the bare name
+# itself) and the TCP ports allowed. Hostnames only: an address is never
+# accepted, and a name is checked in the guest's DNS (the host answers only for
+# these) and again, independently, by the relay that opens the connection.
+#
+# Three copies are kept in step by tests: this file (read by the Rust crates),
+# the Worker's (deploy/worker/src/allowlist.ts) and the native relay's, which
+# is this one. Change all of them or the tests fail.
+#
+# PyPI: the index, and the files it serves.
+pypi.org 443
+files.pythonhosted.org 443
+# GitHub: `git clone https://github.com/OWNER/REPO` speaks smart HTTP to
+# github.com only (the info/refs discovery and git-upload-pack). The others
+# serve archives and release assets, which `pip install git+https://...` and
+# archive downloads follow redirects to.
+github.com 443
+codeload.github.com 443
+objects.githubusercontent.com 443
+# Alpine's package mirror, over https.
+dl-cdn.alpinelinux.org 443
