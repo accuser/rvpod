@@ -704,6 +704,33 @@ cargo test --release -p rvpod-cli --test network -- --nocapture --test-threads 1
 cargo test -p rvpod-net -p rvpod-relay-protocol -p rvpod-relay
 ```
 
+#### In the browser
+
+On by default. The page's worker (`web/src/worker.ts`, with `web/src/net.ts`)
+asks the site for a token (`POST /relay/token`), opens one WebSocket to
+`/relay` (`wss:` on https), and, between slices of the guest, hands the relay's
+messages to the stack in the wasm (`Vm::net_message`), runs it (`net_pump`) and
+sends what it has for the relay (`net_take`). A message from the relay wakes a
+sleeping worker; the stack's own timers (TCP retransmission) bound its sleeps.
+Once the guest's agent is up, the worker sets the guest's clock with the agent
+(`date -u -s`), for a restored machine as for a cold boot.
+
+| | |
+| --- | --- |
+| Indicator | the header's "Network": `on` (the relay has said hello), `connecting`, `unreachable, retrying` (with the reason in its tooltip; the wait grows to a minute), `not available here` (the site has no relay or no key: not retried) or `off`. `data-network` on the body and on the indicator say the same for tests. |
+| Turn it off | `RvpodVm`'s option `network: false`, or `?network=off` on the page's address (the one parameter besides `?snapshot=off` a deployed page reads, because it only takes something away). Off, the guest's interface is there and nothing answers: lookups fail at once and the page never contacts the relay. |
+| A relay that goes | every connection is reset and lookups fail until the worker has reconnected (a new token, a new `Hello`). A machine never stops for it. |
+| Tests | `web/serve.mjs --relay` serves `/relay` with the Worker's own `Session` (`web/relay-dev.mjs`), whose only reachable far end is the dev server itself as `fetch.test:80` (a development page adds that name to the guest's allow-list with `?netallow=fetch.test:80`; a deployed page ignores `netallow`). `web/tests/network.spec.ts` fetches a small file and 3 MiB (by hash) through the guest's own `wget`, checks the refusals, a cold boot, the clock and `?network=off`. `web/deploy-tests/network.spec.ts` (its own job after a deploy) does `apk add git py3-pip`, `git clone` and `pip install` on the live site. |
+
+**Containers have no network.** `crun` gives a container its own network
+namespace with a loopback interface and nothing else, so `pip install` *inside
+the Python container* fails to resolve. Only the Alpine shell is on the
+network. The live smoke test therefore uses the Alpine shell (with
+`apk add git py3-pip`, which needs the relay too) rather than the container.
+Giving containers the guest's network (sharing its network namespace, and a
+`resolv.conf` in the bundle) is a change to the image pipeline and its pinned
+disk, and is left for later.
+
 #### After a restore
 
 A stack is not part of a snapshot. A frame in transit is lost, as if the cable

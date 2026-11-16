@@ -39,12 +39,12 @@ export default defineConfig({
   ]),
   webServer: [
     {
-      command: `node serve.mjs --port ${ISOLATED_PORT}`,
+      command: `node serve.mjs --port ${ISOLATED_PORT} --relay`,
       url: `http://127.0.0.1:${ISOLATED_PORT}/`,
       reuseExistingServer: false,
     },
     {
-      command: `node serve.mjs --port ${PLAIN_PORT} --no-isolation`,
+      command: `node serve.mjs --port ${PLAIN_PORT} --no-isolation --relay`,
       url: `http://127.0.0.1:${PLAIN_PORT}/`,
       reuseExistingServer: false,
     },

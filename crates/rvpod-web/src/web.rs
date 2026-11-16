@@ -484,6 +484,64 @@ impl WebVm {
         std::mem::take(&mut self.last.errors)
     }
 
+    /// Turns networking on (see `Vm::net_start`). `extra` is more allow-list
+    /// rules, for a development page's tests; `seed` is any number.
+    ///
+    /// # Errors
+    /// A message if `extra` is not rules.
+    #[wasm_bindgen(js_name = netStart)]
+    pub fn net_start(&mut self, extra: &str, seed: f64, now_ms: f64) -> Result<(), String> {
+        self.vm.net_start(extra, seed as u64, now_ms as u64)
+    }
+
+    /// The relay's transport is open; its `Hello` is awaited.
+    #[wasm_bindgen(js_name = netConnecting)]
+    pub fn net_connecting(&mut self) {
+        self.vm.net_connecting();
+    }
+
+    /// The relay's transport is gone.
+    #[wasm_bindgen(js_name = netClosed)]
+    pub fn net_closed(&mut self) {
+        self.vm.net_closed();
+    }
+
+    /// One message from the relay.
+    ///
+    /// # Errors
+    /// A message if the relay broke the protocol: close the transport.
+    #[wasm_bindgen(js_name = netMessage)]
+    pub fn net_message(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.vm.net_message(bytes)
+    }
+
+    /// Runs the stack and moves frames between it and the guest.
+    #[wasm_bindgen(js_name = netPump)]
+    pub fn net_pump(&mut self, now_ms: f64) -> bool {
+        self.vm.net_pump(now_ms as u64)
+    }
+
+    /// What the stack has for the relay: each message after a `u32` length.
+    #[wasm_bindgen(js_name = netTake)]
+    pub fn net_take(&mut self) -> Vec<u8> {
+        self.vm.net_take()
+    }
+
+    /// 0 with no relay, 1 awaiting its `Hello`, 2 up.
+    #[wasm_bindgen(js_name = netState)]
+    pub fn net_state(&self) -> u32 {
+        self.vm.net_state()
+    }
+
+    /// Milliseconds until the stack needs to run again, or -1.
+    #[wasm_bindgen(js_name = netPollDelay)]
+    #[allow(clippy::cast_precision_loss)] // a delay in milliseconds
+    pub fn net_poll_delay(&mut self, now_ms: f64) -> f64 {
+        self.vm
+            .net_poll_delay(now_ms as u64)
+            .map_or(-1.0, |ms| ms as f64)
+    }
+
     /// Runs a command in the guest (`Run`, answered with event 10). `argv`
     /// is the arguments joined by NUL bytes.
     ///

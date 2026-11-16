@@ -11,7 +11,7 @@ import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 
 import type { ContainerSession } from "./vm.ts";
-import type { BootReport, DiskInfo, Stats } from "./protocol.ts";
+import type { BootReport, DiskInfo, NetworkState, Stats } from "./protocol.ts";
 import { resolveParams } from "./params.ts";
 import { probeTimedWaits } from "./ring.ts";
 import { coldNote } from "./snapshot.ts";
@@ -62,6 +62,22 @@ function element(id: string): HTMLElement {
 function setState(state: string): void {
   element("state").textContent = state;
   document.body.dataset.state = state;
+}
+
+/** The indicator: what the guest's network is doing, in words, and in the DOM for the tests. */
+function showNetwork(state: NetworkState, detail?: string): void {
+  const words: Record<NetworkState, string> = {
+    off: "off",
+    connecting: "connecting\u2026",
+    up: "on",
+    failed: "unreachable, retrying",
+    unavailable: "not available here",
+  };
+  const indicator = element("network");
+  indicator.textContent = words[state];
+  indicator.dataset.network = state;
+  indicator.title = detail ? `${words[state]}: ${detail}` : (indicator.title.split(" \u2014 ")[0] ?? "");
+  document.body.dataset.network = state;
 }
 
 function showStats(stats: Stats): void {
@@ -317,6 +333,19 @@ const vm = new RvpodVm(
             | undefined,
         }
       : undefined,
+    // On by default. `?network=off` turns it off. `?netallow=name:port,...` (a
+    // development page only: see params.ts) adds names to the guest's allow-list,
+    // for the tests' own server.
+    network:
+      params.get("network") === "off"
+        ? false
+        : {
+            extraRules: (params.get("netallow") ?? "")
+              .split(",")
+              .filter((rule) => /^[a-z0-9.-]+:\d+$/.test(rule))
+              .map((rule) => rule.replace(":", " "))
+              .join("\n"),
+          },
     cmdline: fromDisk ? DISK_CMDLINE : undefined,
     // The spec's default for a machine on a disk; the initramfs is unpacked
     // into RAM and needs more.
@@ -343,6 +372,7 @@ const vm = new RvpodVm(
     onAgent: (event) => {
       document.body.dataset.agent = event;
     },
+    onNetwork: showNetwork,
     onWaits: (mode) => {
       document.body.dataset.timedWaits = mode;
     },

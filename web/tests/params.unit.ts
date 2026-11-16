@@ -65,3 +65,15 @@ test("malformed URLs are ignored, not thrown", () => {
   const p = resolveParams(page("http://localhost:4173/?base=http://[bad"));
   assert.equal(p.get("base"), null);
 });
+
+test("?network=off is public (it only takes something away); ?netallow= and other values are not", () => {
+  const off = resolveParams(page("https://site.example/?network=off&netallow=evil.example:443"));
+  assert.equal(off.get("network"), "off");
+  assert.equal(off.get("netallow"), null, "no names added to the guest's allow-list from a link");
+  assert.deepEqual(off.ignored, ["netallow"]);
+  const on = resolveParams(page("https://site.example/?network=on"));
+  assert.equal(on.get("network"), null);
+  // On a development page the tests may add names.
+  const dev = resolveParams(page("http://127.0.0.1:4173/?netallow=fetch.test:80"));
+  assert.equal(dev.get("netallow"), "fetch.test:80");
+});

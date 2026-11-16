@@ -23,6 +23,7 @@ import type {
   ContainerRequest,
   DiskInfo,
   ExitReason,
+  NetworkState,
   RamCheck,
   FromWorker,
   StartMessage,
@@ -99,6 +100,22 @@ export interface VmOptions {
    * disk. Needs `disk`.
    */
   images?: Record<string, ImageOptions>;
+  /**
+   * The guest's network, through the relay on this site (the Worker's
+   * `/relay`, see "Networking" in the README). On by default: `false` turns it
+   * off, and the guest then has an interface that nothing answers on (its
+   * lookups fail at once). The other fields are for embedders and tests.
+   */
+  network?:
+    | false
+    | {
+        /** Where to `POST` for a token. Defaults to `/relay/token` on this origin. */
+        tokenUrl?: string | URL;
+        /** The relay's WebSocket. Defaults to `/relay` on this origin (`wss:` on `https:`). */
+        relayUrl?: string | URL;
+        /** For tests: more allow-list rules, one `name port` per line, for the guest's stack. */
+        extraRules?: string;
+      };
   /** Kernel command line. */
   cmdline?: string;
   /** Guest RAM in MiB. The Alpine initramfs is unpacked into RAM, so it needs room. */
@@ -194,6 +211,8 @@ export interface VmEvents {
   onStarted?: (bootMs: number, disk?: DiskInfo, boot?: BootReport) => void;
   /** A cold-booted guest's agent has said `Ready`, which proves the channel to it works. */
   onAgent?: (event: "ready") => void;
+  /** The guest's network changed state: `up` once the relay has said hello. `detail` says why not. */
+  onNetwork?: (state: NetworkState, detail?: string) => void;
   onStats?: (stats: Stats) => void;
   /** The worker's start-up probe of `Atomics.waitAsync` timeouts has finished. */
   onWaits?: (mode: TimedWaits) => void;
@@ -366,6 +385,8 @@ export class RvpodVm {
   transport?: Transport;
   /** How the worker sleeps to timers, once its probe has finished (rings only). */
   timedWaits?: TimedWaits;
+  /** The guest's network, as last reported (`off` until the worker says). */
+  networkState: NetworkState = "off";
   private probe?: Promise<TimedWaits>;
 
   constructor(
@@ -578,6 +599,7 @@ export class RvpodVm {
                 failedBefore: this.retriedCold,
               }
             : undefined,
+        network: networkSpec(options.network),
         cmdline: options.cmdline ?? DEFAULT_CMDLINE,
         ramMiB: options.ramMiB ?? 512,
         wasmUrl: String(options.wasmUrl ?? new URL("rvpod_web_bg.wasm", import.meta.url)),
@@ -718,6 +740,10 @@ export class RvpodVm {
       case "agent":
         this.events.onAgent?.(message.event);
         break;
+      case "network":
+        this.networkState = message.state;
+        this.events.onNetwork?.(message.state, message.detail);
+        break;
       case "session-output":
         this.session?.deliver(message.data);
         break;
@@ -804,4 +830,17 @@ function concat(a: Uint8Array, b: Uint8Array): Uint8Array {
   out.set(a);
   out.set(b, a.length);
   return out;
+}
+
+/** What the worker is told about the network: this site's relay unless it is off. */
+function networkSpec(option: VmOptions["network"]): StartMessage["network"] {
+  if (option === false) return undefined;
+  const relay = new URL(String(option?.relayUrl ?? "/relay"), location.href);
+  if (relay.protocol === "https:") relay.protocol = "wss:";
+  else if (relay.protocol === "http:") relay.protocol = "ws:";
+  return {
+    tokenUrl: new URL(String(option?.tokenUrl ?? "/relay/token"), location.href).href,
+    relayUrl: relay.href,
+    extraRules: option?.extraRules,
+  };
 }

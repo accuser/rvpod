@@ -17,9 +17,11 @@
  * must be on the page's own origin or one listed in
  * `<meta name="rvpod-base-allow" content="https://a.example https://b.example">`.
  *
- * The one parameter that is always read is `?snapshot=off`: it can only turn
- * the optimisation off for the visitor who follows the link, it names no
- * asset and it changes nothing the user has kept. Nothing else is public.
+ * Two parameters are always read, `?snapshot=off` and `?network=off`: each
+ * can only turn something off for the visitor who follows the link (the
+ * snapshot optimisation, the guest's network), names no asset and changes
+ * nothing the user has kept. Nothing else is public. (`?netallow=`, which adds
+ * names to the guest's allow-list for the tests, is a development parameter.)
  *
  * This is a pure function of its inputs so that the rule is tested without a
  * browser (`tests/params.unit.ts`).
@@ -56,7 +58,7 @@ const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 export const ASSET_PARAMS = ["base", "kernel", "disk", "snapshot", "image"] as const;
 
 /** Parameters that stay public whatever the mode, with the only value each takes. */
-const PUBLIC: Record<string, string> = { snapshot: "off" };
+const PUBLIC: Record<string, string> = { snapshot: "off", network: "off" };
 
 export function resolveParams(page: PageFacts): PageParams {
   const raw = new URLSearchParams(page.search);

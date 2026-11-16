@@ -82,6 +82,28 @@ export interface SnapshotSpec {
   failedBefore?: string;
 }
 
+/**
+ * Where the guest's network goes: the relay (see `net.ts`). Absent means the
+ * guest has an interface and no network.
+ */
+export interface NetworkSpec {
+  /** `POST` here (same origin) for a token. Absolute. */
+  tokenUrl: string;
+  /** The relay's WebSocket (`ws:` or `wss:`). Absolute. */
+  relayUrl: string;
+  /**
+   * More allow-list rules, one `name port` per line, for the tests of a
+   * development page (see `params.ts`: nothing else may set this).
+   */
+  extraRules?: string;
+}
+
+/**
+ * The indicator's states: `off` (turned off), `connecting`, `up`, `failed`
+ * (trying again) and `unavailable` (the site has no relay).
+ */
+export type NetworkState = "off" | "connecting" | "up" | "failed" | "unavailable";
+
 /** What the worker needs to start a machine. */
 export interface StartMessage {
   type: "start";
@@ -105,6 +127,8 @@ export interface StartMessage {
   container?: ContainerRequest;
   /** A snapshot to restore if it fits. Only with a disk. */
   snapshot?: SnapshotSpec;
+  /** The guest's network. */
+  network?: NetworkSpec;
   cmdline: string;
   ramMiB: number;
   /** URL of the wasm-bindgen module's `.wasm` file. */
@@ -310,6 +334,8 @@ export type FromWorker =
   | { type: "started"; bootMs: number; disk?: DiskInfo; boot: BootReport }
   /** The guest's agent said something (a cold boot's `Ready`), which the tests watch for. */
   | { type: "agent"; event: "ready" }
+  /** The guest's network changed state (see `NetworkState`). */
+  | { type: "network"; state: NetworkState; detail?: string }
   /** The container's terminal output, in order; acknowledge it with `session-ack`. */
   | { type: "session-output"; data: Uint8Array }
   /** The container is running. `adopted`: a snapshot had started it. */
