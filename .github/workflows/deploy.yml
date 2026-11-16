@@ -327,6 +327,24 @@ jobs:
           WHEN: before switching the Worker
         run: bash deploy/is-tip.sh
 
+      # The relay's signing key, from the `production` environment's secrets:
+      # never in the repository, never in a log (it is passed on standard
+      # input), and the same value every run, so this changes nothing when the
+      # secret has not changed. Without it the Worker's relay is off (503) and
+      # the page carries on without networking. The Worker must exist (the
+      # first deploy has been made), as it does once the site is live.
+      - name: Set the relay's token key
+        if: steps.tip-after.outputs.current == 'true'
+        working-directory: deploy/worker
+        env:
+          RELAY_TOKEN_KEY: ${{ secrets.RELAY_TOKEN_KEY }}
+        run: |
+          if [ -z "$RELAY_TOKEN_KEY" ]; then
+            echo "::warning::RELAY_TOKEN_KEY is not set on the production environment: the relay stays off and the guest has no network"
+          else
+            printf '%s' "$RELAY_TOKEN_KEY" | npx wrangler secret put RELAY_TOKEN_KEY
+          fi
+
       # The step that makes the release current. Everything it names is
       # already in R2. Wrangler's output file names the version it made,
       # which `rollback` needs.
