@@ -44,7 +44,7 @@ containers with `crun` — entirely client-side.
 | Crate | Responsibility |
 | --- | --- |
 | `rvpod-core` | Hart state, decoder, interpreter, CSRs, traps, interrupts, the Sv39 MMU and soft-float (`fpu`). `no_std`. |
-| `rvpod-devices` | CLINT, PLIC, 16550 UART, and the virtio-mmio transport with block, entropy and console devices. |
+| `rvpod-devices` | CLINT, PLIC, 16550 UART, and the virtio-mmio transport with block, entropy, console and network devices. |
 | `rvpod-sbi` | The SBI 2.0 calls a Linux guest needs, served in Rust instead of M-mode firmware. |
 | `rvpod-machine` | The board: RAM, memory map, timer and interrupt wiring, ELF loading, Linux boot and the device tree. |
 | `rvpod-storage` | Chunked, hash-verified base images with a copy-on-write overlay, behind virtio-blk's `Disk` trait. Plain Rust over a small `Store` trait; the browser supplies OPFS. |
@@ -55,6 +55,9 @@ containers with `crun` — entirely client-side.
 | `rvpod-oci` | The image pipeline: pulls an OCI image from a registry, unpacks its layers, writes crun's `config.json` and builds the ext4 disk a guest runs it from. Native only. |
 | `rvpod-agent` | The guest agent: a static riscv64 musl binary that runs commands, terminal sessions and containers for the host. |
 | `rvpod-agent-protocol` | The framed request/response protocol the host and the agent share. `no_std`. |
+| `rvpod-net` | The host's network stack for the guest: smoltcp ends its TCP, DNS is answered locally, each connection is a stream on a relay. `no_std`. |
+| `rvpod-relay-protocol` | The relay's wire protocol, with flow control, and the allow-list, by hostname. `no_std`. |
+| `rvpod-relay` | The native relay: opens the connections the stack asks for, under the same allow-list. Native only. |
 
 The core reaches the rest of the machine only through the `Bus` trait, so the
 same code runs natively and as WebAssembly.
@@ -154,8 +157,9 @@ cargo run --release -p rvpod-cli -- linux target/linux/Image \
 `build-rootfs.sh` lays out the verified minirootfs on the host, stages the
 pinned packages, and then boots the image once in rvpod so that Alpine's own
 `apk` installs them: their install scripts run and `apk info` knows about
-them. The guest has no network yet, so the image's apk repositories are
-commented out until phase 8.
+them. The image's apk repositories are Alpine's own, over https; the guest
+reaches them through the relay ("Networking"), and `provision` installs from the
+staged files with `--no-network`, so building the image needs no network.
 
 The root disk also carries the guest agent, `/sbin/rvpod-agent`, which init
 starts on the virtio-console port (`/dev/hvc1`) the host adds with
@@ -211,7 +215,7 @@ The kernel gained exactly what crun uses, all in `guest/linux.config`:
 | Options | Why |
 | --- | --- |
 | `NAMESPACES`, `UTS_NS`, `IPC_NS`, `USER_NS`, `PID_NS`, `NET_NS` | The container's namespaces. (The mount namespace is always there, and the cgroup namespace comes with `CGROUPS`.) |
-| `NET`, `UNIX` | `NET_NS` depends on the networking core, and crun talks to its own helper processes over unix sockets and brings up `lo` through netlink. There is no protocol family (`INET`) and no network device: those are phase 8. |
+| `NET`, `UNIX` | `NET_NS` depends on the networking core, and crun talks to its own helper processes over unix sockets and brings up `lo` through netlink. The protocol family (`INET`) and the network device are phase 8's, below. |
 | `POSIX_MQUEUE` | `crun spec`'s default config mounts `/dev/mqueue`, and a failed mount fails the container. It also satisfies `IPC_NS`'s need for an IPC mechanism, so System V IPC stays off. |
 | `CGROUPS`, `MEMCG`, `CGROUP_PIDS`, `CGROUP_SCHED`, `FAIR_GROUP_SCHED`, `CFS_BANDWIDTH` | cgroup v2 with the `memory`, `pids` and `cpu` controllers (`cpu.max` is the scheduler's bandwidth limit). |
 | `BPF_SYSCALL`, `CGROUP_BPF` | cgroup v2's device controller is a BPF program. crun loads one for any config with `linux.resources.devices`, which `crun spec`'s default and images' configs have, and stops with `bpf create: Function not implemented` without it. Nothing else of BPF: no JIT, no networking hooks. |
@@ -306,7 +310,8 @@ plain terminal, with two sessions at once and Python's REPL.
 
 Known limits:
 
-- A container has a loopback interface and nothing else (phase 8).
+- A container has a loopback interface and nothing else (its own network
+  namespace); only the guest's own shell is on the network ("Networking").
 - User namespaces are in the kernel, but the guest runs containers as its
   root user, so they are not rootless.
 
@@ -562,9 +567,153 @@ Known limits:
   `--precompile` (below) removes that.
 - Anonymous pulls only, and Docker Hub limits them per address (see "Rate
   limits").
-- The guest has no network, so `pip install` and the like wait for phase 8.
+- A container has its own network namespace, with a loopback interface and
+  nothing else: only the guest's shell is on the network (see "Networking").
 - Image volumes (`VOLUME`), exposed ports, health checks and `STOPSIGNAL` are
   ignored.
+
+### Networking
+
+Phase 8 gives the guest the internet, by name, through a relay, with no
+operating-system networking in the emulator: **the guest's TCP ends in the
+host, in a user-space stack, and a relay opens the real connections.**
+
+```
+guest (Linux, eth0)  --virtio-net-->  rvpod-net (smoltcp)  --relay protocol-->  relay  -->  the internet
+                                      DNS answered here       one WebSocket       Worker (browser)
+                                      TCP ended here          (or in-process)     threads (native)
+```
+
+#### The guest's network
+
+| | |
+| --- | --- |
+| Guest | `eth0`, 10.0.2.15/24, hardware address `02:72:76:70:6f:02`, set up by `guest/init` (static: DHCP would be more code on both sides for nothing) |
+| Gateway and DNS server | 10.0.2.2 (the stack), `02:72:76:70:6f:01`; the root disk's `/etc/resolv.conf` says so |
+| Names | an allow-listed name resolves to an address from 198.18.0.0/15 that stands for it |
+| IPv6 | none |
+
+The kernel gained `NETDEVICES`, `VIRTIO_NET` and `INET`, and nothing else of
+networking (see `guest/linux.config`). The device (`rvpod-devices`,
+`virtio/net.rs`) offers one feature, a MAC address: no checksum or segmentation
+offload, so every frame is whole, and it keeps at most 256 frames each way, so a
+guest that sends faster than the host takes is held back and a host that sends
+faster than the guest takes is told to stop. The interface is **always** in the
+machine, whether or not the host has a network to give it (the machine's layout,
+and so a snapshot's, depends on it), and is the last device, after the agent's
+console.
+
+#### Names, not addresses
+
+The guest never learns a real IP address. DNS is answered by the stack, and
+nothing is asked of the network: an allow-listed name (`pypi.org`) gets an A
+record in 198.18.0.0/15 (RFC 2544's benchmarking range, used by nothing real; the
+address is a hash of the name, so it is the same in every session), and any other
+name is NXDOMAIN. AAAA and other types get an empty answer. A TCP connection to
+one of these addresses on an allowed port is a connection to *the name*: the
+stack looks the name up from the address and asks the relay to open
+`name:port`. So the allow-list is applied to the name in the guest's resolver,
+again when it connects, and a third time, by name, by the relay, which resolves
+it itself. There is no way for the guest to name an address: a connection to
+anything else (an IP literal, a real address, an allowed name on another port)
+is reset at once, and all other UDP, ICMP (apart from a ping of the gateway) and
+non-IPv4 traffic is dropped. TLS runs from the guest to the far end, so the
+relay sees ciphertext, the name, and how much.
+
+The list, in `crates/rvpod-relay-protocol/allowlist.txt` (one rule per line: an
+exact name or `.suffix`, and ports):
+
+| Name | Why |
+| --- | --- |
+| `pypi.org`, `files.pythonhosted.org` | `pip install` |
+| `github.com` | `git clone https://github.com/...` (smart HTTP: `info/refs` and `git-upload-pack` are on `github.com` itself, which was checked) |
+| `codeload.github.com`, `objects.githubusercontent.com` | the archives and release assets that `pip install git+https://...` and archive downloads are sent to |
+| `dl-cdn.alpinelinux.org` | `apk`, over https |
+
+All on port 443 only. Container registries are not on it. A name's rules are
+checked exactly: names are lower case, in one canonical spelling (no trailing
+dot, no IP literal in any notation, no `0x7f.1`), and a `.suffix` rule matches
+only names below it. `canonical_name` and `Policy` have the tests for every one
+of those, in Rust and in the Worker.
+
+#### The relay protocol
+
+`crates/rvpod-relay-protocol`: one connection (a WebSocket in the browser)
+carries all of a guest's TCP connections, called streams, as binary messages
+(one protocol message per WebSocket message). The relay speaks first, with
+`Hello` (the version, and how many streams it allows). The stack opens a stream
+with `Open` (stream number, port, name); the relay answers `Opened` or
+`Refused` (not allowed, unreachable, limit, invalid). Then `Data`, `Credit`,
+`Shutdown` (half-close) and `Reset` in both directions. Stream numbers only grow
+and are never reused.
+
+Flow control is by credit, as the agent channel's windows are: each direction of
+each stream starts with 64 KiB of credit; a sender spends it with `Data` (at most
+16 KiB a message) and the receiver grants more once it has passed the bytes on,
+so neither side holds more than a window per stream, and a slow guest slows the
+far end through TCP, and the reverse. A relay that is sent more than it granted
+resets the stream, and a stack does the same to a relay. The protocol, its wire
+bytes (fixed by test vectors) and its refusal cases are specified and tested in
+that crate, and the stack and the native relay are tested against each other
+and against real sockets.
+
+#### The stack
+
+`crates/rvpod-net`, `no_std`, built on [smoltcp](https://github.com/smoltcp-rs/smoltcp).
+Each connection is a smoltcp socket made for the guest's SYN, if the name and
+port are allowed and the relay has room (16 streams). The SYN-ACK is *held back*
+until the relay says `Opened`, so the guest's `connect()` succeeds only if the
+connection does; a `Refused` is a reset, at once. A stream that the relay does
+not open within 30 s is given up on. Frames from the guest pass a filter before
+the stack sees them (`wire::admit`): the right hardware and IP source, no
+fragments, and only the traffic above. The stack knows the guest's hardware
+address from the start (it begins as if the guest had asked for the gateway's),
+so a guest restored from a snapshot, which never asks, is answered at once.
+
+With no relay (networking off, or the relay lost) every lookup is answered
+SERVFAIL and every connection reset, so the guest finds out at once instead of
+waiting for a timeout. Losing a relay resets every connection.
+
+#### Natively
+
+`rvpod linux --net` gives the guest the network through the native relay
+(`crates/rvpod-relay`: threads and sockets, the same allow-list, names resolved
+by the operating system with an answer that is not a public address refused, so
+an allowed name cannot be a way to the developer's own network). A cold boot
+passes the wall-clock time on the kernel's command line (`rvpod.time=`, read by
+`guest/init`), and a restore sets it through the agent (`date -u -s`): a guest has no clock of its own,
+and TLS refuses a certificate that is not yet valid. Without `--net` the
+interface is still there and the guest fails fast.
+
+`crates/rvpod-cli/tests/network.rs` boots the guest, restores it as the browser
+does, and has it `wget` from an HTTP server on the test's own machine: no
+internet, a test-only name (`fetch.test`, port 80) added to the allow-list and a
+resolver that sends it to the local server. It checks a small file and a
+3 MiB one by hash (which is several windows of flow control), that a name that
+is not listed does not resolve and that an address, a loopback address and a port
+that is not allowed are refused at once, a ping of the gateway, UDP going nowhere,
+a guest with no relay failing fast, and **a snapshot taken with a connection
+open**: restored into a new machine with a new stack and relay, the guest's
+interface and address are as they were and a new connection works at once.
+`RVPOD_E2E_INTERNET=1` adds a test against the real internet: `apk add git
+py3-pip`, `git clone` and `pip install` over https, through the production
+allow-list.
+
+```sh
+cargo test --release -p rvpod-cli --test network -- --nocapture --test-threads 1
+cargo test -p rvpod-net -p rvpod-relay-protocol -p rvpod-relay
+```
+
+#### After a restore
+
+A stack is not part of a snapshot. A frame in transit is lost, as if the cable
+had been pulled; a connection the guest had open is known to nobody in the new
+host, which answers its segments with a reset, so the guest's end fails the way a
+connection to a rebooted server does, and the program opens another. The
+interface, its address and its routes are in the restored RAM, and the
+gateway's hardware address is fixed, so the guest needs nothing done; names the
+guest looked up before keep their meaning (the table is a function of the
+name). The guest's calendar is the snapshot's until the host sets it.
 
 ### Snapshots
 

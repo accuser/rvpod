@@ -21,6 +21,9 @@ rvpod-machine = { path = "crates/rvpod-machine" }
 rvpod-agent-protocol = { path = "crates/rvpod-agent-protocol" }
 rvpod-web = { path = "crates/rvpod-web" }
 rvpod-oci = { path = "crates/rvpod-oci" }
+rvpod-relay-protocol = { path = "crates/rvpod-relay-protocol" }
+rvpod-net = { path = "crates/rvpod-net" }
+rvpod-relay = { path = "crates/rvpod-relay" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

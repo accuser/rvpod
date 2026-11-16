@@ -156,6 +156,10 @@ jobs:
         env:
           RVPOD_REQUIRE_LINUX: 1
         run: cargo test --release -p rvpod-cli --test browser_machine -- --nocapture --test-threads 1
+      - name: Networking, end to end (the guest, the stack and the native relay, against a local server; no internet)
+        env:
+          RVPOD_REQUIRE_LINUX: 1
+        run: cargo test --release -p rvpod-cli --test network -- --nocapture --test-threads 1
 
   # The wasm module, the web bundle, the chunked root disk, and the Python
   # image's chunked disk and snapshot, built once for the engine jobs below

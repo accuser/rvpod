@@ -1,4 +1,5 @@
-//! virtio over MMIO: the transport, split virtqueues, and the devices.
+//! virtio over MMIO: the transport, split virtqueues, and the devices (block,
+//! console, entropy and network).
 //!
 //! [`Mmio`] implements the modern (version 2) virtio-mmio register layout of
 //! the virtio 1.2 specification, section 4.2.2, once for every device. A
@@ -13,6 +14,7 @@
 
 pub mod block;
 pub mod console;
+pub mod net;
 mod queue;
 pub mod rng;
 
@@ -24,6 +26,7 @@ use rvpod_state::{Reader, StateError, Writer};
 
 pub use block::{Block, Disk, DiskError, MemoryDisk, Ready};
 pub use console::Console;
+pub use net::Net;
 pub use queue::{BadQueue, Chain, MAX_CHAIN_BYTES, Processed, Queue};
 pub use rng::{Entropy, Rng};
 
@@ -47,7 +50,8 @@ pub trait GuestMemory {
 
 /// A virtio device behind the MMIO transport.
 pub trait VirtioDevice {
-    /// The virtio device ID (2 for block, 4 for entropy).
+    /// The virtio device ID (1 for network, 2 for block, 3 for console, 4 for
+    /// entropy).
     fn device_id(&self) -> u32;
     /// Device-specific feature bits. The transport adds [`F_VERSION_1`].
     fn features(&self) -> u64;

@@ -17,6 +17,8 @@ crate-type = ["cdylib", "rlib"]
 rvpod-agent-protocol.workspace = true
 rvpod-devices.workspace = true
 rvpod-machine.workspace = true
+rvpod-net.workspace = true
+rvpod-relay-protocol.workspace = true
 # The decoder only: its zstd is pure Rust (`ruzstd`), so there is no C code in
 # the browser build. The encoder that makes snapshots lives in `rvpod-cli`.
 rvpod-snapshot.workspace = true

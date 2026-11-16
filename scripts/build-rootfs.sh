@@ -54,13 +54,17 @@ if [ "${1:-}" = --stage ]; then
       packages+=("$file")
     fi
   done < "$ROOT/guest/alpine.lock"
-  # The guest has no network until phase 8, so apk gets no repositories to
-  # try (and warn about) until then; the release's are kept, commented out.
-  {
-    echo "# rvpod: the guest has no network yet, so these are disabled."
-    sed 's/^/# /' "$STAGE/etc/apk/repositories"
-  } > "$STAGE/etc/apk/repositories.new"
-  mv "$STAGE/etc/apk/repositories.new" "$STAGE/etc/apk/repositories"
+  # The guest reaches Alpine's mirror through the relay (phase 8), over https,
+  # which is what the minirootfs lists already; the allow-list has the name,
+  # and the guest's resolver is the host's stack (guest/init sets the rest up).
+  # Check the repositories are https, so a release that changed that is noticed.
+  if grep -qv '^https://dl-cdn.alpinelinux.org/alpine/' "$STAGE/etc/apk/repositories"; then
+    echo "error: the minirootfs's apk repositories are not https://dl-cdn.alpinelinux.org/alpine/..." >&2
+    exit 1
+  fi
+  # The resolver is baked in: init must not write to the disk at boot.
+  echo "nameserver 10.0.2.2" > "$STAGE/etc/resolv.conf"
+  chmod 644 "$STAGE/etc/resolv.conf"
   install -d -m 755 -o 0 -g 0 "$STAGE/var/cache/rvpod"
   install -m 644 -o 0 -g 0 "${packages[@]}" "$STAGE/var/cache/rvpod/"
   install -m 755 -o 0 -g 0 "$ROOT/guest/init" "$STAGE/sbin/rvpod-init"

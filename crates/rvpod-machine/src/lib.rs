@@ -10,7 +10,8 @@
 //! | virtio n | `0x1000_1000` + n × `0x1000` | 4 KiB each, IRQ 1 + n |
 //! | RAM      | `0x8000_0000` | configurable  |
 //!
-//! Up to eight virtio-mmio devices (disks, an entropy source) are added
+//! Up to eight virtio-mmio devices (disks, an entropy source, the agent's
+//! console, a network interface) are added
 //! with [`Machine::add_virtio`] before boot; the device tree lists the
 //! populated slots.
 //!
@@ -58,6 +59,7 @@ pub use bus::{
 pub use linux::{LinuxImage, TIMEBASE_HZ};
 use rvpod_core::{Event, Hart, Privilege, Stop, Trap, irq};
 use rvpod_devices::virtio::console::{self, Console};
+use rvpod_devices::virtio::net::{self, Net};
 use rvpod_devices::virtio::{Mmio, VirtioDevice};
 pub use rvpod_sbi::Reset;
 pub use state::{MachineState, RestoreError, SaveError};
@@ -149,6 +151,8 @@ pub struct Machine {
     external_mip: u64,
     /// The virtio slot of the guest agent's console, if there is one.
     agent_slot: Option<usize>,
+    /// The virtio slot of the network interface, if there is one.
+    net_slot: Option<usize>,
     reset: Option<Reset>,
 }
 
@@ -164,6 +168,7 @@ impl Machine {
             sbi_timer: u64::MAX,
             external_mip: 0,
             agent_slot: None,
+            net_slot: None,
             reset: None,
         }
     }
@@ -261,6 +266,62 @@ impl Machine {
         let slot = self.agent_slot.unwrap_or_default();
         self.bus.kick_virtio(slot, console::TRANSMIT_QUEUE);
         output
+    }
+
+    /// Adds the guest's network interface: a virtio-net device with hardware
+    /// address `mac`, in the next free slot. The guest sees it as `eth0`. The
+    /// host moves its frames with [`Machine::net_transmitted`] and
+    /// [`Machine::net_receive`]; the network stack that answers them is the
+    /// host's (`rvpod-net`), and is not part of the machine or its snapshots.
+    ///
+    /// # Errors
+    /// [`SlotsFull`] if all [`VIRTIO_SLOTS`] are taken.
+    pub fn add_net(&mut self, mac: [u8; 6]) -> Result<usize, SlotsFull> {
+        let slot = self.add_virtio(Box::new(Net::new(mac)))?;
+        self.net_slot = Some(slot);
+        Ok(slot)
+    }
+
+    fn net(&mut self) -> Option<&mut Net> {
+        let slot = self.net_slot?;
+        self.bus.virtio[slot]
+            .device_mut()
+            .as_any_mut()
+            .downcast_mut::<Net>()
+    }
+
+    /// Takes the Ethernet frames the guest has sent since the last call, and
+    /// lets a guest that was held back by a full queue carry on. Empty
+    /// without a network interface ([`Machine::add_net`]).
+    pub fn net_transmitted(&mut self) -> Vec<Vec<u8>> {
+        let Some(frames) = self.net().map(Net::take_transmitted) else {
+            return Vec::new();
+        };
+        if !frames.is_empty() {
+            let slot = self.net_slot.unwrap_or_default();
+            self.bus.kick_virtio(slot, net::TRANSMIT_QUEUE);
+        }
+        frames
+    }
+
+    /// How many frames [`Machine::net_receive`] would take now.
+    pub fn net_receive_room(&mut self) -> usize {
+        self.net().map_or(0, |n| n.receive_room())
+    }
+
+    /// Queues an Ethernet frame for the guest and delivers it if the guest has
+    /// a buffer for it. `false` (and the frame is dropped) if there is no
+    /// interface, the guest is not taking frames, or the frame is not one
+    /// the device carries.
+    pub fn net_receive(&mut self, frame: Vec<u8>) -> bool {
+        let Some(taken) = self.net().map(|n| n.push_received(frame)) else {
+            return false;
+        };
+        if taken {
+            let slot = self.net_slot.unwrap_or_default();
+            self.bus.kick_virtio(slot, net::RECEIVE_QUEUE);
+        }
+        taken
     }
 
     /// The current platform time, in ticks of [`TIMEBASE_HZ`].

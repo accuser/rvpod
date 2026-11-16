@@ -179,11 +179,18 @@ pub struct Board {
     pub disks: Vec<HostDisk>,
     /// Set by [`restore`] once the guest has been reseeded.
     pub reseeded: Option<Reseeded>,
+    /// The guest's network, host side, if it has one: pumped with every
+    /// slice [`Board::pump`] runs. A board has the interface either way (the
+    /// layout of a snapshot depends on it), and without this nothing answers
+    /// the guest on it.
+    #[cfg(not(target_family = "wasm"))]
+    pub net: Option<rvpod_relay::HostNet>,
 }
 
 impl Board {
     /// A machine with `ram_mib` MiB, the disks of `specs` in the first
-    /// slots, then an entropy source, then the agent channel: the layout a
+    /// slots, then an entropy source, then the agent channel, then the
+    /// network interface: the layout a
     /// snapshot taken here is restored into.
     ///
     /// # Errors
@@ -207,6 +214,11 @@ impl Board {
             Err(e) => eprintln!("rvpod: no virtio-rng device: /dev/urandom: {e}"),
         }
         machine.add_agent_channel().map_err(|e| e.to_string())?;
+        // The network interface is always there (the browser's machine has
+        // it whether or not networking is on), so snapshots agree on it.
+        machine
+            .add_net(rvpod_net::GUEST_MAC)
+            .map_err(|e| e.to_string())?;
         // A Linux guest makes its SBI calls to the host. A snapshot does not
         // carry this (it is the host's setting), so a restored board needs it
         // as much as a booted one.
@@ -215,6 +227,8 @@ impl Board {
             machine,
             disks,
             reseeded: None,
+            #[cfg(not(target_family = "wasm"))]
+            net: None,
         })
     }
 
@@ -225,6 +239,10 @@ impl Board {
     pub fn pump(&mut self) -> Result<Outcome, String> {
         let outcome = self.machine.run(SLICE, |_| {});
         serve_all(&self.disks, &mut self.machine)?;
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(net) = &mut self.net {
+            net.pump(&mut self.machine);
+        }
         Ok(outcome)
     }
 
@@ -271,6 +289,44 @@ impl Board {
                 Err(format!("the guest's agent could not reseed it: {message}"))
             }
             other => Err(format!("the agent answered a reseed with {other:?}")),
+        }
+    }
+
+    /// Sets the guest's clock to the host's, with the agent's `date` command,
+    /// and waits for it. A guest has no clock of its own, and a restored one
+    /// has the date it was snapshotted at, which TLS would refuse a
+    /// certificate over. Run the guest only through this, as with
+    /// [`Board::reseed`].
+    ///
+    /// # Errors
+    /// The guest did not answer in time, stopped, or ran no `date`.
+    pub fn set_clock(&mut self, unix_seconds: u64, limits: Limits) -> Result<(), String> {
+        const ID: u32 = 2;
+        let mut agent = Agent::default();
+        Agent::send(
+            &mut self.machine,
+            &Request::Run {
+                id: ID,
+                argv: ["date", "-u", "-s", &format!("@{unix_seconds}")]
+                    .map(str::to_owned)
+                    .into(),
+                timeout_ms: 10_000,
+            },
+        );
+        match wait_for_agent(self, &mut agent, limits, "date", &mut |_| {})? {
+            Response::Exited {
+                id: ID, status: 0, ..
+            } => Ok(()),
+            Response::Exited {
+                id: ID,
+                status,
+                stderr,
+                ..
+            } => Err(format!(
+                "setting the guest's clock failed ({status}): {}",
+                String::from_utf8_lossy(&stderr)
+            )),
+            other => Err(format!("the agent answered `date` with {other:?}")),
         }
     }
 
@@ -844,7 +900,8 @@ pub fn restore_unseeded(
     Ok(board)
 }
 
-/// [`restore_unseeded`], then reseeds the guest's kernel random-number
+/// [`restore_unseeded`], then sets the guest's clock (see
+/// [`Board::set_clock`]) and reseeds the guest's kernel random-number
 /// generator from the host's (see [`Board::reseed`]) before anything else
 /// talks to it. Use this for a guest that will run: otherwise every guest
 /// restored from the snapshot would produce the same "random" numbers, keys
@@ -873,6 +930,14 @@ pub fn restore(
         .reseed(&entropy, limits)
         .map_err(RestoreFailure::Failed)?;
     board.reseeded = Some(reseeded);
+    // The guest's calendar is the snapshot's: bring it up to date, as a TLS
+    // client needs.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if let Err(e) = board.set_clock(now, limits) {
+        eprintln!("rvpod: {e}");
+    }
     Ok(board)
 }
 

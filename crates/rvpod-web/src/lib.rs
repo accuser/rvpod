@@ -400,6 +400,12 @@ impl Vm {
         self.machine
             .add_agent_channel()
             .map_err(|e| e.to_string())?;
+        // The network interface is always there, like the snapshot builder's:
+        // the layout of a snapshot depends on it. Until the page gives it a
+        // relay nothing answers on it, and the guest's lookups just time out.
+        self.machine
+            .add_net(rvpod_net::GUEST_MAC)
+            .map_err(|e| e.to_string())?;
         // A Linux guest makes its SBI calls to the host. A snapshot does not
         // carry this (it is the host's setting), so a restored machine needs
         // it as much as a booted one, which gets it from `boot_linux`.
