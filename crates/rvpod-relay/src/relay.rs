@@ -555,7 +555,8 @@ fn write_loop(
     }
 }
 
-#[cfg(test)]
+// Threads and sockets: not on wasm (the relay is a host-only tool there, as it compiles but cannot run).
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
 
