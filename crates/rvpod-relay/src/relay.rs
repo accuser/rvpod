@@ -495,7 +495,13 @@ fn read_loop(
         match socket.read(&mut buffer[..n]) {
             Ok(0) => {
                 credit.give_back(n);
-                inner.emit(&Message::Shutdown { stream: id });
+                // An end of file that we caused (a reset, which removes the
+                // stream and then shuts its socket down) is not the far end
+                // closing: saying `Shutdown` for it would put a half-close
+                // ahead of the `Reset` the stack is about to be sent.
+                if inner.streams().contains_key(&id) {
+                    inner.emit(&Message::Shutdown { stream: id });
+                }
                 inner.finish(id, done, true);
                 return;
             }
@@ -555,7 +561,8 @@ fn write_loop(
     }
 }
 
-#[cfg(test)]
+// Threads and sockets: not on wasm (the relay is a host-only tool there, as it compiles but cannot run).
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
 

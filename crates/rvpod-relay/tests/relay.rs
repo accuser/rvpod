@@ -1,5 +1,7 @@
 //! The relay against real sockets on this machine.
 
+#![cfg(not(target_family = "wasm"))]
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc;
