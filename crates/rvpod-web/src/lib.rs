@@ -251,6 +251,10 @@ pub struct Vm {
     /// RAM may hold something: the machine has been booted, run or restored.
     /// A restore into RAM that has not need not clear it.
     ram_dirty: bool,
+    /// The guest's network, host side. Until [`Vm::net_start`] it has no
+    /// relay and no names: lookups fail and connections are reset at once, so
+    /// a guest that uses the interface is told rather than left waiting.
+    net: rvpod_net::NetStack,
 }
 
 impl core::fmt::Debug for Vm {
@@ -286,7 +290,74 @@ impl Vm {
             devices: false,
             agent: Deframer::default(),
             ram_dirty: false,
+            net: rvpod_net::NetStack::new(rvpod_relay_protocol::Policy::empty(), 0, 0),
         })
+    }
+
+    /// Turns the network on: the production allow-list (and `extra`, more
+    /// rules in the allow-list's own format, which only a development page
+    /// passes), with a relay to be connected: see [`Vm::net_connecting`].
+    ///
+    /// # Errors
+    /// A message if `extra` is not rules.
+    pub fn net_start(&mut self, extra: &str, seed: u64, now_ms: u64) -> Result<(), String> {
+        let text = format!("{}\n{extra}\n", rvpod_relay_protocol::ALLOWLIST);
+        let policy = rvpod_relay_protocol::Policy::parse(&text)
+            .map_err(|e| format!("not an allow-list rule: {}", e.0))?;
+        self.net = rvpod_net::NetStack::new(policy, seed, now_ms);
+        Ok(())
+    }
+
+    /// The transport to the relay is open and its `Hello` is awaited.
+    pub fn net_connecting(&mut self) {
+        self.net.relay_connecting();
+    }
+
+    /// The transport to the relay is gone: every connection is reset and
+    /// lookups fail until [`Vm::net_connecting`] again.
+    pub fn net_closed(&mut self) {
+        self.net.relay_closed();
+    }
+
+    /// One message from the relay.
+    ///
+    /// # Errors
+    /// A message if the relay broke the protocol (the stack is then closed:
+    /// close the transport).
+    pub fn net_message(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.net.relay_message(bytes).map_err(|e| e.to_string())
+    }
+
+    /// Moves frames between the guest's interface and the stack, and runs the
+    /// stack. Says whether any frame moved.
+    pub fn net_pump(&mut self, now_ms: u64) -> bool {
+        rvpod_net::pump(&mut self.net, &mut self.machine, now_ms)
+    }
+
+    /// What the stack has for the relay, each message preceded by its length
+    /// (a `u32`, little-endian). Empty when there is nothing.
+    pub fn net_take(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for message in self.net.take_relay_messages() {
+            out.extend_from_slice(&(message.len() as u32).to_le_bytes());
+            out.extend_from_slice(&message);
+        }
+        out
+    }
+
+    /// 0 with no relay, 1 awaiting its `Hello`, 2 up.
+    #[must_use]
+    pub fn net_state(&self) -> u32 {
+        match self.net.relay_state() {
+            rvpod_net::RelayState::Down => 0,
+            rvpod_net::RelayState::Waiting => 1,
+            rvpod_net::RelayState::Up { .. } => 2,
+        }
+    }
+
+    /// How long, in milliseconds, until the stack needs to run again, if it does.
+    pub fn net_poll_delay(&mut self, now_ms: u64) -> Option<u64> {
+        self.net.poll_delay(now_ms)
     }
 
     /// Attaches `disk` as the guest's root disk, the first virtio-blk device

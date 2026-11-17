@@ -11,6 +11,7 @@
  * the numbering in `schedule.ts` must match it (a Rust test checks).
  */
 
+import { Network } from "./net.ts";
 import init, { lastPanic, stateIdentity, WebVm } from "../pkg/rvpod_web.js";
 import {
   type Adopted,
@@ -116,6 +117,12 @@ const UNCLAIMED_LIMIT = 4096;
 let run: ContainerRun | undefined;
 /** Something was sent to the agent since the last slice: the guest must run before it sleeps. */
 let agentActivity = false;
+/** The guest's network, if it has one. */
+let network: Network | undefined;
+/** The guest's clock is set (once, when the agent is up), because TLS needs the date. */
+let clockSet = false;
+/** The agent request id the clock's `date` uses (the container's are from 100). */
+const CLOCK_ID = 2;
 
 function post(message: FromWorker, transfer: Transferable[] = []): void {
   scope.postMessage(message, transfer);
@@ -307,6 +314,8 @@ function serveAgent(vm: WebVm): void {
         break;
     }
     if (!message) continue;
+    // The answer to the clock's `date` is the worker's own business.
+    if ("id" in message && message.id === CLOCK_ID) continue;
     if (run) guard(() => run?.handle(message));
     else if (unclaimed.length < UNCLAIMED_LIMIT) unclaimed.push(message);
   }
@@ -640,8 +649,47 @@ async function boot(message: StartMessage): Promise<WebVm | undefined> {
     return undefined;
   }
   liveVm = vm;
+  startNetwork(vm, message);
   post({ type: "started", bootMs: performance.now() - begun, disk: diskInfo, boot: report });
   return vm;
+}
+
+/**
+ * Turns the guest's network on, if the page asked: the stack gets the
+ * allow-list and the WebSocket to the relay is opened. Never fatal: without
+ * it the guest simply has no network, and the page's indicator says why.
+ */
+function startNetwork(vm: WebVm, message: StartMessage): void {
+  if (!message.network) {
+    post({ type: "network", state: "off" });
+    return;
+  }
+  try {
+    network = new Network(message.network, {
+      state: (state, detail) => post({ type: "network", state, detail }),
+      activity: () => {
+        kicked = true;
+        wake?.();
+      },
+    });
+    network.start(vm);
+  } catch (error) {
+    network = undefined;
+    post({ type: "network", state: "failed", detail: String(error instanceof Error ? error.message : error) });
+  }
+}
+
+/** Sets the guest's calendar to ours, once its agent is up (a guest has no clock of its own). */
+function setClockOnce(vm: WebVm): void {
+  if (!network || !agentLive || clockSet) return;
+  clockSet = true;
+  try {
+    vm.agentRun(CLOCK_ID, ["date", "-u", "-s", `@${Math.floor(Date.now() / 1000)}`].join("\0"), 10_000);
+    agentActivity = true;
+  } catch {
+    // A full channel: the clock is wrong, which only TLS minds. Try again next slice.
+    clockSet = false;
+  }
 }
 
 /** Starts fetching the root disk's chunks (and the image disk's, if any) for `vm`. */
@@ -943,6 +991,8 @@ async function supervise(vm: WebVm): Promise<void> {
   fetcher?.close();
   imageFetcher?.close();
   liveVm = undefined;
+  network?.stop();
+  network = undefined;
   if (!diskFailure) {
     try {
       vm.flushDisk();
@@ -986,6 +1036,18 @@ async function runLoop(
     }
     progress.busyMs += took;
     if (watchAgent || agentLive) serveAgent(vm);
+    setClockOnce(vm);
+    // The network: what the relay said goes in, what the guest sent goes out.
+    // A frame that moved may need the guest to run, so it counts as activity.
+    let netMoved = false;
+    try {
+      netMoved = network?.service(vm) ?? false;
+    } catch (error) {
+      console.error("rvpod: the network failed:", error);
+      network?.stop();
+      network = undefined;
+      post({ type: "network", state: "failed", detail: String(error instanceof Error ? error.message : error) });
+    }
     startContainerIfWanted(vm);
     if (status === Status.Slice) {
       // Aim for TARGET_SLICE_MS, changing by at most a factor of two a time
@@ -995,7 +1057,7 @@ async function runLoop(
     }
 
     deliverOutput(vm);
-    const delivered = deliverInput(vm) || agentActivity;
+    const delivered = deliverInput(vm) || agentActivity || netMoved;
     agentActivity = false;
 
     const waitMs = status === Status.Waiting ? vm.waitMs() : 0;
@@ -1011,7 +1073,9 @@ async function runLoop(
       // up to whole ticks and caps it at the deadline, so a full wait costs
       // no extra round trip and a late wake cannot skip a timer.
       const waitStart = performance.now();
-      await sleep(action.ms);
+      // The stack has timers of its own (TCP retransmission, say).
+      const netDelay = network?.pollDelay(vm);
+      await sleep(netDelay === undefined ? action.ms : Math.min(action.ms ?? Infinity, netDelay));
       if (status === Status.Waiting) vm.advanceTime(performance.now() - waitStart);
       deliverInput(vm);
     } else {

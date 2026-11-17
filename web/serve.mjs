@@ -1,7 +1,7 @@
 // A small dev server: the page, the bundles, the wasm and the boot assets,
 // with the headers that make the page cross-origin isolated.
 //
-//   node serve.mjs [--port 4173] [--no-isolation] [--assets DIR] [--disk DIR] [--snapshot DIR] [--image DIR]
+//   node serve.mjs [--port 4173] [--no-isolation] [--relay] [--assets DIR] [--disk DIR] [--snapshot DIR] [--image DIR]
 //
 // `--disk DIR` is the chunked root disk `scripts/chunk-rootfs.sh` makes
 // (`manifest.json` and `chunks/<sha-256>`), served under /disk/. Chunks are
@@ -19,6 +19,9 @@
 // container running in `snapshot/` (`scripts/build-image-web.sh`), served under
 // /image/. Without one the page offers only the Alpine shell.
 //
+// `--relay` adds `POST /relay/token` and the WebSocket `/relay`, the Worker's
+// relay session with a far end of its own (relay-dev.mjs): the tests' network.
+//
 // `--no-isolation` leaves out Cross-Origin-Opener-Policy and
 // Cross-Origin-Embedder-Policy, so the page cannot use SharedArrayBuffer and
 // falls back to postMessage. The tests use it to cover that path.
@@ -27,6 +30,8 @@ import { createReadStream, statSync } from "node:fs";
 import { createServer } from "node:http";
 import { dirname, extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { attachRelay, handleToken, serveNetTest } from "./relay-dev.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -47,6 +52,7 @@ export function startServer({
   snapshot = join(here, "..", "target", "web", "snapshot"),
   image = join(here, "..", "target", "web", "images", "python"),
   host = "127.0.0.1",
+  relay = false,
 } = {}) {
   const routes = [
     { prefix: "/dist/", root: join(here, "dist") },
@@ -70,13 +76,16 @@ export function startServer({
       only: (name) => /^[a-z0-9-]+\/snapshot\.(json|bin)$/.test(name),
     },
   ];
-  const server = createServer((request, response) => {
+  const server = createServer(async (request, response) => {
     const headers = { "Cache-Control": "no-store" };
     if (isolated) {
       headers["Cross-Origin-Opener-Policy"] = "same-origin";
       headers["Cross-Origin-Embedder-Policy"] = "require-corp";
     }
     const url = new URL(request.url ?? "/", "http://localhost");
+    // With `--relay`: the Worker's relay session behind a WebSocket, and the
+    // one far end the tests may reach (see relay-dev.mjs).
+    if (relay && ((await handleToken(request, response, headers)) || serveNetTest(url, response, headers))) return;
     let file;
     if (url.pathname === "/" || url.pathname === "/index.html") {
       file = join(here, "index.html");
@@ -115,7 +124,10 @@ export function startServer({
   });
   return new Promise((resolveListening, reject) => {
     server.once("error", reject);
-    server.listen(port, host, () => resolveListening(server));
+    server.listen(port, host, () => {
+      if (relay) attachRelay(server, server.address().port);
+      resolveListening(server);
+    });
   });
 }
 
@@ -134,6 +146,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     disk: option("--disk"),
     snapshot: option("--snapshot"),
     image: option("--image"),
+    relay: args.includes("--relay"),
   });
   console.log(
     `rvpod: http://127.0.0.1:${port}/ (${isolated ? "cross-origin isolated" : "NOT cross-origin isolated"})`,

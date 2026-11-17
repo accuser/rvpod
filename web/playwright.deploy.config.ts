@@ -11,6 +11,9 @@ if (!url) throw new Error("RVPOD_URL must be set to the address of the deploymen
 
 export default defineConfig({
   testDir: "deploy-tests",
+  // The smoke test, or (`RVPOD_NETWORK=1`, its own job) the guest's network on the live site: minutes
+  // of emulated TLS and package installs, which a deploy's smoke test should not wait for.
+  testMatch: process.env.RVPOD_NETWORK === "1" ? "network.spec.ts" : "deployed.spec.ts",
   timeout: 240_000,
   workers: 1,
   // A deployment that is down should fail the run, not pass the second time.

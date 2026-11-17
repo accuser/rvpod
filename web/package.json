@@ -10,7 +10,7 @@
     "typecheck": "tsc --noEmit",
     "serve": "node serve.mjs",
     "test": "playwright test",
-    "test:unit": "node --test tests/schedule.unit.ts tests/ring.unit.ts tests/snapshot.unit.ts tests/params.unit.ts tests/container.unit.ts",
+    "test:unit": "node --test tests/schedule.unit.ts tests/ring.unit.ts tests/snapshot.unit.ts tests/params.unit.ts tests/container.unit.ts tests/net.unit.ts",
     "bench": "playwright test --config playwright.bench.config.ts",
     "test:deployed": "playwright test --config playwright.deploy.config.ts"
   },
@@ -21,7 +21,9 @@
   "devDependencies": {
     "@playwright/test": "1.63.0",
     "@types/node": "22.20.5",
+    "@types/ws": "8.18.2",
     "esbuild": "0.28.2",
-    "typescript": "7.0.2"
+    "typescript": "7.0.2",
+    "ws": "8.23.0"
   }
 }

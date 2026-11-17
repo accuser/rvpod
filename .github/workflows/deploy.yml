@@ -419,6 +419,49 @@ jobs:
             web/playwright-report-deployed/
           if-no-files-found: ignore
 
+  # Phase 8's exit criterion on the live site: `apk add`, `git clone` and
+  # `pip install` in the browser, through the Worker's relay to the real far
+  # ends. A job of its own, not a step of `smoke`, and not a reason to roll
+  # back (`rollback` looks only at `smoke`): a PyPI or GitHub outage is not the
+  # release's fault, and an unset RELAY_TOKEN_KEY is a configuration step. It
+  # still turns the run red, which is what says the relay is not working.
+  network-smoke:
+    name: The guest's network on the live site (pip, git, apk)
+    needs: [gate, build, publish, smoke]
+    if: needs.publish.outputs.deployed == 'true' && needs.smoke.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      RVPOD_URL: ${{ vars.RVPOD_URL || 'https://rvpod.agilearn.co.uk' }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install the web package and Chromium
+        working-directory: web
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: pip install and git clone, through the relay
+        working-directory: web
+        env:
+          RVPOD_NETWORK: "1"
+        run: npx playwright test --config playwright.deploy.config.ts
+      - name: Upload traces and screenshots
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-results-deployed-network
+          path: |
+            web/test-results-deployed/
+            web/playwright-report-deployed/
+          if-no-files-found: ignore
+
   # A failed smoke test leaves a broken release serving, so put the previous
   # version back. It needs the token, so it is a job with the environment. It
   # acts only if the newest deployment is still the version this run made: it
