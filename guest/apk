@@ -1,0 +1,27 @@
+#!/bin/sh
+# /usr/local/bin/apk: Alpine's apk, with one difference. The image keeps
+# Alpine's https repositories (the guest reaches them through the relay), and
+# apk-tools 3 opens every repository for `apk info`, even to list what is
+# installed: with no network, or no relay, that is a fetch that fails and a
+# WARNING per repository for a question the installed database answers alone.
+# (apk has no option for it: --no-network warns that the cache is missing,
+# --cache-max-age only decides when a cached index is stale, and -q does not
+# silence warnings.) So `apk info` that asks only about what is installed (no
+# package names, or names that all are installed) is run without
+# repositories. A name that is not installed (`apk info -d git`) is a question
+# for the repositories, which are used, and every other command, `update` and
+# `add` included, is apk's own.
+if [ "${1:-}" = info ]; then
+    local_only=1
+    for arg in "$@"; do
+        case "$arg" in
+            -* | info) ;;
+            *) /sbin/apk --repositories-file /dev/null info -e "$arg" > /dev/null || local_only=0 ;;
+        esac
+    done
+    if [ "$local_only" = 1 ]; then
+        shift
+        exec /sbin/apk --repositories-file /dev/null info "$@"
+    fi
+fi
+exec /sbin/apk "$@"

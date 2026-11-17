@@ -159,7 +159,12 @@ pinned packages, and then boots the image once in rvpod so that Alpine's own
 `apk` installs them: their install scripts run and `apk info` knows about
 them. The image's apk repositories are Alpine's own, over https; the guest
 reaches them through the relay ("Networking"), and `provision` installs from the
-staged files with `--no-network`, so building the image needs no network.
+staged files with `--no-network`, so building the image needs no network. apk-tools 3 opens every repository even
+for `apk info`, and offline that is a failed fetch and a warning per repository
+for a question the installed database answers; `guest/apk`, installed as
+`/usr/local/bin/apk` ahead of `/sbin/apk`, runs an `apk info` that asks only about
+what is installed without repositories and leaves every other command, `apk
+update` and `apk add` included, to apk.
 
 The root disk also carries the guest agent, `/sbin/rvpod-agent`, which init
 starts on the virtio-console port (`/dev/hvc1`) the host adds with
