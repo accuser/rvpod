@@ -33,6 +33,8 @@
  * keeps a chunk fetch to one R2 read.
  */
 
+import { relayRoute, type RelayDeps, type RelayEnv } from "./relay-route.ts";
+
 /** What the Worker needs from R2: a subset of `R2Bucket`, so tests can fake it. */
 export interface Bucket {
   get(key: string, options?: { range?: Headers; onlyIf?: Headers }): Promise<BlobBody | BlobHead | null>;
@@ -50,7 +52,7 @@ export interface BlobBody extends BlobHead {
   body: ReadableStream;
 }
 
-export interface Env {
+export interface Env extends RelayEnv {
   BUCKET: Bucket;
   /** The release `/` serves: 16 lower-case hex digits. */
   RELEASE_ID: string;
@@ -82,11 +84,13 @@ const PAGE_CACHE = "no-cache, no-transform";
  * `frame-ancestors 'none'` stops another site embedding the page, which COOP
  * does not.
  */
-const CSP = [
+const CSP = (origin: string): string => [
   "default-src 'self'",
   "script-src 'self' 'wasm-unsafe-eval'",
   "worker-src 'self'",
-  "connect-src 'self'",
+  // `'self'` is enough for a WebSocket to the same host in current browsers;
+  // Safari (before 15.4) does not count `wss:` as `'self'`, so it is named.
+  `connect-src 'self' ${origin.replace(/^http/, "ws")}`,
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data:",
   "object-src 'none'",
@@ -106,7 +110,6 @@ const COMMON: Record<string, string> = {
   "Cross-Origin-Resource-Policy": "same-origin",
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "no-referrer",
-  "Content-Security-Policy": CSP,
 };
 
 /**
@@ -132,6 +135,12 @@ const MAX_MISSING = 1000;
 
 function respond(status: number, extra: Record<string, string>, body: BodyInit | null = null): Response {
   return new Response(body, { status, headers: { ...COMMON, ...extra } });
+}
+
+/** The same response with this site's Content-Security-Policy, which names its own `wss:` origin. */
+function withCsp(response: Response, origin: string): Response {
+  response.headers.set("Content-Security-Policy", CSP(origin));
+  return response;
 }
 
 function plain(status: number, text: string, extra: Record<string, string> = {}): Response {
@@ -297,8 +306,28 @@ async function serveBlob(
   return respond(200, { ...base, "Content-Length": String(object.size) }, object.body);
 }
 
-/** Handles one request. Exported so the tests can call it with a fake bucket. */
-export async function handle(request: Request, env: Env): Promise<Response> {
+/**
+ * Handles one request. Exported so the tests can call it with a fake bucket
+ * (and, for the relay, fake `connect()` and WebSocket dependencies).
+ */
+export async function handle(request: Request, env: Env, relay?: () => Promise<RelayDeps>): Promise<Response> {
+  const origin = new URL(request.url).origin;
+  const path = new URL(request.url).pathname;
+  if (path === "/relay" || path === "/relay/token") {
+    const answer = relay ? await relayRoute(request, env, await relay()) : null;
+    // The upgrade's own response is left as it is: its headers are not ours to set.
+    return answer ? (answer.status === 101 ? answer : withCsp(addCommon(answer), origin)) : plain(404, "not found");
+  }
+  return withCsp(await handleStatic(request, env), origin);
+}
+
+/** The isolation headers, on a response that was made without them. */
+function addCommon(response: Response): Response {
+  for (const [name, value] of Object.entries(COMMON)) response.headers.set(name, value);
+  return response;
+}
+
+async function handleStatic(request: Request, env: Env): Promise<Response> {
   if (request.method !== "GET" && request.method !== "HEAD") {
     return plain(405, "method not allowed", { Allow: "GET, HEAD" });
   }
@@ -339,11 +368,11 @@ export async function handle(request: Request, env: Env): Promise<Response> {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     try {
-      return await handle(request, env);
+      return await handle(request, env, async () => (await import("./relay-platform.ts")).workerDeps());
     } catch (error) {
       // R2 or the runtime failed: say so, and do not let a cache keep it.
       console.error("rvpod worker:", error);
-      return plain(502, "storage is unavailable, try again");
+      return withCsp(plain(502, "storage is unavailable, try again"), new URL(request.url).origin);
     }
   },
 };

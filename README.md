@@ -1714,6 +1714,42 @@ isolates, which the Worker's own bounds cannot. A page load makes a dozen
 requests and a cold boot about 20 more, so a limit of that order does not touch
 a visitor.
 
+**The relay (`/relay`).** The same Worker carries the guest's network (see
+"Networking"): `POST /relay/token` gives a same-origin page a token, and
+`GET /relay` upgrades to a WebSocket that is one `Session` (`src/relay.ts`) per
+guest, opening each TCP connection with Cloudflare's `connect()` (plain TCP:
+TLS runs in the guest).
+
+- **One-off:** create a secret `RELAY_TOKEN_KEY` on the GitHub `production`
+  environment (any long random string, for example `openssl rand -base64 48`).
+  `deploy.yml` passes it to `wrangler secret put` on every deploy, on standard
+  input. By hand: `npx wrangler secret put RELAY_TOKEN_KEY`. Until it is set,
+  both routes answer 503 and the page runs without networking. Changing it
+  invalidates tokens already issued (they last an hour).
+- **Tokens:** `{v, exp, ip}` signed with HMAC-SHA256, the address held only as
+  a keyed hash; presented in `Sec-WebSocket-Protocol` next to `rvpod.relay.1`.
+  The upgrade also needs `Origin` to be the site's own, and the token to have
+  been issued to the same address. A token is not a login (the page is
+  public): it ties a connection to an address and an hour. The allow-list and
+  the limits are what stop the relay being an open proxy.
+- **Allow-list:** `src/allowlist.ts`, a copy of
+  `crates/rvpod-relay-protocol/allowlist.txt` that a test compares rule for
+  rule. By name and port; no address in any notation.
+- **Limits (per session):** 16 streams at once, 512 in all, 1 GiB both ways,
+  120 s of silence, one hour, 10 s to connect, and credit flow control
+  (64 KiB a stream a direction). Stream numbers must increase.
+- **CSP:** `connect-src` names the site's own `wss://` origin as well as
+  `'self'`, for Safari.
+- **Per-address rate limit:** not configured. The Worker uses a rate-limiting
+  binding named `RELAY_LIMITER` on the token and upgrade routes if there is
+  one; add `"ratelimits": [{"name": "RELAY_LIMITER", "namespace_id": "<a number
+  unique in the account>", "simple": {"limit": 10, "period": 60}}]` to
+  `wrangler.jsonc` to turn it on. Without it, one address can open as many
+  sessions as it likes, each within the limits above (the "rate-limiting rule"
+  above, on `/relay*`, does the same job in the dashboard).
+- `connect()` cannot reach private or Cloudflare-proxied addresses, which is
+  a second guard under the name check, not one this code relies on.
+
 ### Comparing against Spike
 
 `scripts/lockstep.sh <elf>` runs a bare-metal program on Spike and on rvpod

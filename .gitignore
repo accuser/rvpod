@@ -11,3 +11,6 @@ __pycache__/
 /web/bench-results/
 /web/test-results-deployed/
 /web/playwright-report-deployed/
+
+# Local secrets for `wrangler dev` (a throwaway RELAY_TOKEN_KEY), never committed.
+.dev.vars
